@@ -1,0 +1,563 @@
+<script setup lang="ts">
+import { ref, computed, nextTick, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Search,
+  Star,
+  Folder,
+  FolderOpen,
+  RefreshCw,
+  Sun,
+  Moon,
+  Monitor,
+  Play,
+  Square,
+  RotateCw,
+  Globe,
+  Terminal,
+  Trash2,
+  ArrowDownToLine,
+  Boxes,
+  Layers,
+  CodeXml,
+  ChevronRight,
+  Activity,
+  PanelTop,
+  ShoppingBag,
+  Maximize2,
+  Minimize2,
+  Pencil,
+} from "lucide-vue-next";
+import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
+import { version, type Options } from "./tools";
+import ProjectDialog from "./ProjectDialog.vue";
+import { useLogSearch } from "./LogSearch";
+import logo from "../logo.svg";
+type Mod = { id: string; port: number | null };
+type Snap = { states: Record<string, string>; lines: string[] };
+const modules = ref<Mod[]>([]),
+  states = ref<Snap["states"]>({}),
+  lines = ref<string[]>([]);
+const group = (m: Mod) => (m.id.startsWith("/") ? m.id : m.id.split("/")[0]),
+  name = (m: Mod) => m.id.split("/").pop()!;
+const aliases = ref<Record<string, string>>(
+  JSON.parse(localStorage.aliases || "{}"),
+);
+const label = (p: string) =>
+  aliases.value[p] || (p.startsWith("/") ? p.split("/").pop()! : p);
+const project = ref(localStorage.project || "河北省大众拍卖平台升级项目"),
+  current = ref(""),
+  query = ref(""),
+  theme = ref(localStorage.theme || "auto");
+const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
+const busy = ref(""),
+  loading = ref(false),
+  warning = ref(""),
+  large = ref(false),
+  editing = ref(false),
+  draft = ref("");
+const list = computed(() =>
+  modules.value
+    .filter((m) => group(m) === project.value)
+    .sort(
+      (a, b) => Number(/frame/i.test(name(b))) - Number(/frame/i.test(name(a))),
+    ),
+);
+const projects = computed(() => [...new Set(modules.value.map(group))]);
+const visible = computed(() =>
+  projects.value.filter((p) =>
+    modules.value.some(
+      (m) =>
+        group(m) === p &&
+        (label(p) + " " + m.id)
+          .toLowerCase()
+          .includes(query.value.trim().toLowerCase()),
+    ),
+  ),
+);
+const groups = computed(() =>
+  [true, false].map((star) => ({
+    title: star ? "收藏" : "项目",
+    items: visible.value.filter((p) => favorites.value.includes(p) === star),
+  })),
+);
+const active = (id: string) =>
+  ["运行中", "启动中", "启动异常"].includes(states.value[id]);
+const running = computed(() => modules.value.filter((m) => active(m.id)));
+function star() {
+  const p = project.value;
+  favorites.value = favorites.value.includes(p)
+    ? favorites.value.filter((x) => x !== p)
+    : [...favorites.value, p];
+  localStorage.favorites = JSON.stringify(favorites.value);
+}
+function rename() {
+  aliases.value[project.value] = draft.value.trim();
+  localStorage.aliases = JSON.stringify(aliases.value);
+  editing.value = false;
+}
+function select(id: string) {
+  if (current.value !== id) {
+    closeFind();
+    current.value = id;
+    follow.value = true;
+    lines.value = [];
+    void poll();
+  }
+}
+function choose(p: string) {
+  project.value = p;
+  localStorage.project = p;
+  editing.value = false;
+  large.value = false;
+  warning.value = "";
+  select(list.value[0]?.id || "");
+  void nextTick(() =>
+    document
+      .querySelector("nav .selected")
+      ?.scrollIntoView({ block: "nearest" }),
+  );
+}
+const options = ref<Options>();
+async function loadTools() {
+  try {
+    options.value = await invoke<Options>("tool_options");
+  } catch (e) {
+    warning.value = String(e);
+  }
+}
+async function scan() {
+  void loadTools();
+  loading.value = true;
+  try {
+    modules.value = await invoke<Mod[]>("scan");
+    choose(
+      projects.value.includes(project.value)
+        ? project.value
+        : projects.value[0] || "",
+    );
+  } catch (e) {
+    warning.value = String(e);
+  } finally {
+    loading.value = false;
+  }
+}
+const log = ref<HTMLElement>(),
+  follow = ref(true);
+const menu = ref<{ key: string; x: number; y: number }>();
+const dialog = ref<{ mode: "add" | "edit" | "remove"; key: string }>();
+function context(e: MouseEvent, key: string) {
+  if (loading.value) return;
+  menu.value = {
+    key,
+    x: Math.min(e.clientX, innerWidth - 184),
+    y: Math.min(e.clientY, innerHeight - 94),
+  };
+}
+function showDialog(mode: "add" | "edit" | "remove") {
+  dialog.value = { mode, key: menu.value?.key || "" };
+  menu.value = undefined;
+}
+function forget(key: string) {
+  delete aliases.value[key];
+  localStorage.aliases = JSON.stringify(aliases.value);
+  favorites.value = favorites.value.filter((p) => p !== key);
+  localStorage.favorites = JSON.stringify(favorites.value);
+}
+async function saved(id: string, name: string) {
+  const { mode, key } = dialog.value!;
+  dialog.value = undefined;
+  if (mode === "remove") {
+    forget(key);
+    modules.value = modules.value.filter((m) => group(m) !== key);
+    if (project.value === key)
+      choose(visible.value[0] || projects.value[0] || "");
+    return;
+  }
+  if (mode === "edit" && id === key) {
+    await loadTools();
+    aliases.value[key] = name;
+    localStorage.aliases = JSON.stringify(aliases.value);
+    return;
+  }
+  const wasFavorite = favorites.value.includes(key);
+  if (mode === "edit") forget(key);
+  query.value = "";
+  await scan();
+  const m = modules.value.find((m) => m.id === id);
+  if (!m) return;
+  choose(group(m));
+  select(id);
+  if (wasFavorite && !favorites.value.includes(project.value)) star();
+  if (name) {
+    draft.value = name;
+    rename();
+  }
+}
+window.addEventListener("blur", () => (menu.value = undefined));
+window.addEventListener("resize", () => (menu.value = undefined));
+const { searching, term, findInput, hit, results, move, openFind, closeFind } =
+  useLogSearch(lines, log);
+window.addEventListener("keydown", (e) => {
+  if (menu.value) {
+    menu.value = undefined;
+    return;
+  }
+  if (dialog.value || !current.value) return;
+  if (e.metaKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    openFind();
+  }
+  if (e.key === "Escape" && searching.value) closeFind();
+});
+function updateFollow() {
+  if (searching.value) return;
+  const el = log.value;
+  if (!el || el.scrollHeight <= el.clientHeight) return;
+  const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+  if (follow.value === atBottom) return;
+  follow.value = atBottom;
+  if (atBottom) void poll();
+}
+function toggleFollow() {
+  closeFind();
+  follow.value = !follow.value;
+  if (follow.value) void poll();
+}
+async function poll() {
+  const id = current.value;
+  if (!id) return;
+  try {
+    const s = await invoke<Snap>("snapshot", { id });
+    if (id !== current.value) return;
+    states.value = s.states;
+    // 暂停时保留当前快照，避免后台滚动淘汰旧日志时改变阅读位置。
+    if (!follow.value || (searching.value && term.value && lines.value.length))
+      return;
+    lines.value = s.lines;
+    await nextTick();
+    const el = log.value;
+    if (el && follow.value && !term.value && id === current.value)
+      el.scrollTop = el.scrollHeight;
+  } catch (e) {
+    warning.value = String(e);
+  }
+}
+async function run(op: string, id = current.value) {
+  if (busy.value) return;
+  busy.value = id;
+  warning.value = "";
+  select(id);
+  try {
+    await invoke("action", { op, id });
+    if (id === current.value && ["clear", "start", "restart"].includes(op)) {
+      closeFind();
+      follow.value = true;
+    }
+    await poll();
+  } catch (e) {
+    warning.value = String(e);
+  } finally {
+    busy.value = "";
+  }
+}
+watch(theme, (v) => (localStorage.theme = v));
+void scan();
+setInterval(() => {
+  if (!busy.value) void poll();
+}, 1000);
+</script>
+<template>
+  <div
+    class="shell"
+    :data-theme="theme"
+    @pointerdown="menu = undefined"
+    @wheel="menu = undefined"
+  >
+    <ProjectDialog
+      v-if="dialog"
+      :options="options"
+      :mode="dialog.mode"
+      :project="dialog.key"
+      :title="label(dialog.key)"
+      :count="modules.filter((m) => group(m) === dialog?.key).length"
+      @done="saved"
+      @cancel="dialog = undefined"
+    />
+    <div
+      v-if="menu"
+      class="project-menu"
+      :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+      @pointerdown.stop
+      @contextmenu.prevent
+    >
+      <button @click="showDialog('edit')"><Pencil />编辑项目</button>
+      <button class="red" @click="showDialog('remove')">
+        <Trash2 />删除项目
+      </button>
+    </div>
+    <aside>
+      <header><img :src="logo" width="35" />QuickLauncher</header>
+      <label class="search"
+        ><Search /><input
+          v-model="query"
+          placeholder="搜索项目或应用"
+          type="search"
+          @keydown.enter="visible[0] && choose(visible[0])"
+      /></label>
+      <button
+        class="add-project"
+        @click="showDialog('add')"
+        :disabled="loading"
+      >
+        <Plus />添加项目
+      </button>
+      <nav>
+        <template v-for="g in groups" :key="g.title">
+          <strong v-if="g.items.length"
+            >{{ g.title }} <small>{{ g.items.length }}</small></strong
+          >
+          <button
+            v-for="p in g.items"
+            :key="p"
+            :title="p"
+            :class="{ selected: project === p }"
+            @click="choose(p)"
+            @contextmenu.prevent="context($event, p)"
+          >
+            <Star v-if="favorites.includes(p)" fill="currentColor" /><Folder
+              v-else
+              fill="currentColor"
+            /><span>{{ label(p) }}</span
+            ><i v-if="running.some((m) => group(m) === p)" class="green" />
+          </button>
+        </template>
+        <p v-if="!visible.length">
+          {{ loading ? "正在扫描…" : "没有匹配的项目" }}
+        </p>
+      </nav>
+      <footer>
+        <Activity />{{ running.length }} 个活动进程
+        <button title="重新扫描" :disabled="loading" @click="scan">
+          <RefreshCw :class="{ spin: loading }" />
+        </button>
+      </footer>
+    </aside>
+    <main>
+      <div class="bar">
+        <Boxes /> 本地项目 <ChevronRight /> {{ modules.length }} 个应用
+        <button class="quick-open" title="快捷启动" @click="invoke('quick')">
+          <Search /> 快捷启动　⌥ Space
+        </button>
+        <div class="themes">
+          <button
+            v-for="(icon, t) in { auto: Monitor, light: Sun, dark: Moon }"
+            :key="t"
+            :title="t === 'auto' ? '跟随系统' : t === 'light' ? '浅色' : '深色'"
+            :class="{ on: theme === t }"
+            @click="theme = t"
+          >
+            <component :is="icon" />
+          </button>
+        </div>
+      </div>
+      <div v-if="warning" class="warn">
+        {{ warning }} <button @click="warning = ''">关闭</button>
+      </div>
+      <template v-if="current">
+        <section v-if="!large">
+          <div class="heading">
+            <h1 v-if="!editing" :title="project">{{ label(project) }}</h1>
+            <form v-else @submit.prevent="rename">
+              <input
+                v-model="draft"
+                placeholder="留空恢复目录名"
+                @keydown.esc="editing = false"
+              /><button>保存</button>
+            </form>
+            <button
+              title="设置项目别名"
+              @click="
+                draft = label(project);
+                editing = true;
+              "
+            >
+              <Pencil />
+            </button>
+            <button
+              title="收藏项目"
+              :class="{ gold: favorites.includes(project) }"
+              @click="star"
+            >
+              <Star
+                :fill="favorites.includes(project) ? 'currentColor' : 'none'"
+              />
+            </button>
+            <button
+              class="idea"
+              title="在 IntelliJ IDEA 中打开"
+              @click="run('idea')"
+            >
+              <CodeXml /> 打开 IDEA
+            </button>
+          </div>
+          <div class="path">
+            {{
+              project.startsWith("/")
+                ? project
+                : "~/work/epoint_project_jy/" + project
+            }}
+          </div>
+          <div class="sub">
+            <Layers /> 应用 <small>{{ list.length }}</small>
+            <button
+              v-if="options"
+              class="environment"
+              title="编辑项目启动环境，下次启动生效"
+              @click="dialog = { mode: 'edit', key: project }"
+            >
+              JDK {{ version(options, project, "jdk") }}　·　Maven
+              {{ version(options, project, "maven") }} <Pencil />
+            </button>
+          </div>
+          <article
+            v-for="m in list"
+            :key="m.id"
+            :class="{ focus: current === m.id }"
+            @click="select(m.id)"
+            :title="m.id"
+          >
+            <div
+              class="icon"
+              :class="{ violet: !name(m).toLowerCase().includes('frame') }"
+            >
+              <PanelTop v-if="/frame/i.test(name(m))" /><ShoppingBag v-else />
+            </div>
+            <div class="desc">
+              <b>{{ name(m) }}</b>
+              <div>
+                <i
+                  :class="{
+                    green: states[m.id] === '运行中',
+                    orange: states[m.id] === '启动中',
+                    red: states[m.id]?.includes('异常'),
+                  }"
+                />{{ states[m.id] || "已停止" }}
+                <code>{{ m.port ? ":" + m.port : "默认端口" }}</code>
+              </div>
+            </div>
+            <button title="在 Finder 中显示" @click="run('folder', m.id)">
+              <FolderOpen />
+            </button>
+            <button
+              title="打开浏览器"
+              :disabled="states[m.id] !== '运行中'"
+              @click="run('browser', m.id)"
+            >
+              <Globe />
+            </button>
+            <button
+              v-if="active(m.id)"
+              title="重启"
+              :disabled="!!busy"
+              @click="run('restart', m.id)"
+            >
+              <RotateCw />
+            </button>
+            <button
+              class="primary"
+              :class="{ stop: active(m.id) }"
+              :disabled="!!busy"
+              @click="run(active(m.id) ? 'stop' : 'start', m.id)"
+            >
+              <Square v-if="active(m.id)" fill="currentColor" /><Play
+                v-else
+                fill="currentColor"
+              />{{ busy === m.id ? "处理中" : active(m.id) ? "停止" : "启动" }}
+            </button>
+          </article>
+        </section>
+        <div class="console" :class="{ large }">
+          <div class="tools">
+            <Terminal />运行日志
+            <select
+              :value="current"
+              @change="select(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="m in list" :key="m.id" :value="m.id">
+                {{ name(m) }} · {{ m.port }}
+              </option>
+            </select>
+            <button
+              title="搜索日志 ⌘F"
+              :class="{ blue: searching }"
+              @click="openFind"
+            >
+              <Search />
+            </button>
+            <button
+              :title="follow ? '暂停跟随' : '跟随最新日志'"
+              :aria-pressed="follow"
+              :class="{ blue: follow }"
+              @click="toggleFollow"
+            >
+              <ArrowDownToLine />
+            </button>
+            <button title="清空日志" @click="run('clear')"><Trash2 /></button
+            ><button title="切换大小" @click="large = !large">
+              <Minimize2 v-if="large" /><Maximize2 v-else />
+            </button>
+          </div>
+          <div v-if="searching" class="findbar">
+            <input
+              ref="findInput"
+              v-model="term"
+              placeholder="搜索日志"
+              @keydown.enter.prevent="
+                !$event.isComposing && move($event.shiftKey ? -1 : 1)
+              "
+              @keydown.up.prevent="move(-1)"
+              @keydown.down.prevent="move(1)"
+            />
+            <span>{{ hit }} / {{ results.count }}</span>
+            <button title="上一个" :disabled="!results.count" @click="move(-1)">
+              <ChevronUp />
+            </button>
+            <button title="下一个" :disabled="!results.count" @click="move(1)">
+              <ChevronDown />
+            </button>
+            <button title="关闭搜索" @click="closeFind"><X /></button>
+          </div>
+          <div class="output" ref="log" @scroll="updateFollow">
+            <div v-if="!lines.length" class="empty">
+              <Terminal />等待应用输出
+            </div>
+            <div
+              v-for="(line, i) in lines"
+              :key="i"
+              :class="
+                /ERROR|Exception|FAILURE/.test(line)
+                  ? 'red'
+                  : /WARN/.test(line)
+                    ? 'orange'
+                    : ''
+              "
+            >
+              <template v-if="term"
+                ><template v-for="(part, j) in results.rows[i]" :key="j"
+                  ><mark v-if="part.id" :class="{ current: part.id === hit }">{{
+                    part.text
+                  }}</mark
+                  ><template v-else>{{ part.text }}</template></template
+                ></template
+              ><template v-else>{{ line }}</template>
+            </div>
+          </div>
+        </div>
+      </template>
+      <p v-else>
+        {{ loading ? "正在读取 IDEA 运行配置…" : "未发现可启动的 Maven 应用" }}
+      </p>
+    </main>
+  </div>
+</template>

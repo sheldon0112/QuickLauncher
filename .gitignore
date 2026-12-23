@@ -1,0 +1,9 @@
+/target
+
+/node_modules
+/dist
+/src-tauri/target
+/src-tauri/gen
+.DS_Store
+
+/工作目录解析.md

@@ -1,0 +1,234 @@
+<script setup lang="ts">
+import { computed, ref, nextTick, watch, onMounted } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { Search, Play, RotateCw, PanelTop, Square } from "lucide-vue-next";
+type Module = { id: string; port: number | null };
+const input = ref<HTMLInputElement>(),
+  query = ref(""),
+  selected = ref(0),
+  theme = ref("auto"),
+  warning = ref(""),
+  busy = ref(false);
+const items = ref<Module[]>([]),
+  states = ref<Record<string, string>>({}),
+  aliases = ref<Record<string, string>>({});
+const project = (m: Module) =>
+  m.id.startsWith("/") ? m.id : m.id.split("/")[0];
+const label = (m: Module) =>
+  aliases.value[project(m)] || project(m).split("/").pop()!;
+const active = (m: Module) =>
+  ["运行中", "启动中", "启动异常"].includes(states.value[m.id]);
+const results = computed(() =>
+  items.value.filter((m) => {
+    const text = (label(m) + " " + m.id + " " + (m.port ?? "")).toLowerCase();
+    return query.value
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .every((term) => text.includes(term));
+  }),
+);
+const dismiss = () => invoke("dismiss");
+async function refresh() {
+  const s = await invoke<{ states: Record<string, string> }>("snapshot", {
+    id: "",
+  });
+  states.value = s.states;
+}
+async function open() {
+  theme.value = localStorage.theme || "auto";
+  aliases.value = JSON.parse(localStorage.aliases || "{}");
+  query.value = "";
+  selected.value = 0;
+  warning.value = "";
+  input.value?.focus();
+  try {
+    const favorites: string[] = JSON.parse(localStorage.favorites || "[]");
+    const rank = (m: Module) =>
+      project(m) === localStorage.project
+        ? 0
+        : favorites.includes(project(m))
+          ? 1
+          : 2;
+    items.value = (await invoke<Module[]>("modules")).sort(
+      (a, b) => rank(a) - rank(b),
+    );
+    await refresh();
+  } catch (e) {
+    warning.value = String(e);
+  }
+}
+async function run(m?: Module, stop = false) {
+  if (!m || busy.value || (stop && !active(m))) return;
+  busy.value = true;
+  warning.value = "";
+  try {
+    await invoke("action", {
+      id: m.id,
+      op: stop ? "stop" : active(m) ? "restart" : "start",
+    });
+    await dismiss();
+  } catch (e) {
+    warning.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+function move(n: number) {
+  const len = results.value.length;
+  if (len) selected.value = (selected.value + n + len) % len;
+}
+watch(query, () => {
+  selected.value = 0;
+  warning.value = "";
+});
+watch([selected, results], () =>
+  nextTick(() =>
+    document.querySelector(".hit")?.scrollIntoView({ block: "nearest" }),
+  ),
+);
+window.addEventListener("quick-open", open);
+onMounted(() => {
+  if (document.hasFocus()) void open();
+});
+setInterval(() => {
+  if (document.hasFocus() && !busy.value) {
+    if (items.value.length) void refresh();
+    else void open();
+  }
+}, 1200);
+</script>
+<template>
+  <div
+    class="quick shell"
+    :data-theme="theme"
+    @keydown.esc="dismiss"
+    @keydown.down.prevent="move(1)"
+    @keydown.up.prevent="move(-1)"
+  >
+    <label
+      ><Search /><input
+        ref="input"
+        v-model="query"
+        placeholder="搜索项目、应用或端口"
+        @keydown.enter.prevent="
+          !$event.isComposing &&
+          !$event.repeat &&
+          run(results[selected], $event.shiftKey)
+        "
+      /><kbd>⌥ Space</kbd></label
+    >
+    <div class="matches">
+      <button
+        v-for="(m, i) in results"
+        :key="m.id"
+        :class="{ hit: i === selected }"
+        :disabled="busy"
+        @mousedown.prevent
+        @click="run(m)"
+        :title="m.id"
+      >
+        <PanelTop />
+        <div>
+          <b>{{ label(m) }} · {{ m.id.split("/").pop() }}</b
+          ><small
+            >{{ m.id.split("/").slice(1, -1).join("/") || project(m) }}　:{{
+              m.port ?? "默认"
+            }}</small
+          >
+        </div>
+        <span>{{ states[m.id] }}</span><RotateCw v-if="active(m)" /><Play
+          v-else
+        />{{ active(m) ? "重启" : "启动" }}
+      </button>
+      <p v-if="!results.length">
+        {{ items.length ? "没有匹配的应用" : "正在等待主窗口扫描项目…" }}
+      </p>
+    </div>
+    <footer v-if="warning" class="red">{{ warning }}</footer>
+    <footer v-else>
+      {{ busy ? "处理中…" : "↑ ↓ 选择　 ↵ 执行　 Esc 收起"
+      }}<button
+        v-if="results[selected] && active(results[selected]!)"
+        @mousedown.prevent
+        @click="run(results[selected], true)"
+      >
+        <Square />停止 ⇧↵
+      </button>
+    </footer>
+  </div>
+</template>
+<style scoped>
+.quick {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+}
+label {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 22px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--edge);
+}
+label svg {
+  width: 22px;
+  height: 22px;
+}
+input {
+  flex: 1;
+  outline: none;
+  color: var(--ink);
+  font-size: 19px;
+}
+kbd {
+  font: 12px -apple-system;
+  padding: 4px 7px;
+  background: var(--side);
+  border-radius: 5px;
+}
+.matches {
+  padding: 8px;
+  overflow: auto;
+  flex: 1;
+}
+.matches button {
+  width: 100%;
+  padding: 10px 14px;
+  text-align: left;
+  gap: 9px;
+  color: var(--ink);
+}
+.matches button.hit {
+  background: var(--soft);
+  color: var(--accent);
+}
+.matches button div {
+  min-width: 0;
+  flex: 1;
+}
+.matches button svg:first-child {
+  width: 21px;
+  height: 21px;
+  margin-right: 6px;
+  color: var(--accent);
+}
+span,
+small {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 8px 0 0;
+}
+small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+footer {
+  padding: 0 20px;
+  height: 40px;
+  overflow: auto;
+}
+</style>

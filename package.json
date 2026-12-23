@@ -1,0 +1,18 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "app": "tauri build --bundles app"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "lucide-vue-next": "^0.577.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.3",
+    "vue": "^3.5.48",
+    "vue-tsc": "^3.4.4"
+  }
+}

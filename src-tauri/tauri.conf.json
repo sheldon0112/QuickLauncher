@@ -1,0 +1,52 @@
+{
+  "productName": "QuickLauncher",
+  "version": "0.1.0",
+  "identifier": "local.daichen.quicklauncher",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "QuickLauncher",
+        "width": 1080,
+        "height": 740,
+        "minWidth": 900,
+        "minHeight": 650,
+        "center": true
+      },
+      {
+        "label": "quick",
+        "title": "快捷启动",
+        "url": "index.html?quick",
+        "width": 640,
+        "height": 425,
+        "center": true,
+        "visible": false,
+        "focus": false,
+        "alwaysOnTop": true,
+        "decorations": false,
+        "resizable": false,
+        "visibleOnAllWorkspaces": true,
+        "skipTaskbar": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app"
+    ],
+    "icon": [
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "signingIdentity": "-"
+    }
+  }
+}
