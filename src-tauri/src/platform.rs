@@ -1,0 +1,417 @@
+use crate::{Result, error};
+use std::path::{Path, PathBuf};
+
+pub fn decode_output_line(bytes: &[u8]) -> String {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => {
+            #[cfg(windows)]
+            {
+                decode_windows_ansi(bytes)
+                    .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+            }
+            #[cfg(not(windows))]
+            {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
+    };
+    text.trim_end_matches('\r').to_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let wide_len =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), wide_len) };
+    if written <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+pub fn resolve_idea_path(input: &Path) -> Result<PathBuf> {
+    if !input.is_absolute() {
+        return Err("IntelliJ IDEA 路径必须为绝对路径".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let canonical = quicklauncher::canonicalize_clean(input)
+            .map_err(|_| "IntelliJ IDEA 路径不存在或不可访问")?;
+        let is_app = canonical.is_dir()
+            && canonical
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if is_app || quicklauncher::toolchain::executable(&canonical) {
+            return Ok(canonical);
+        }
+        Err("请选择 IntelliJ IDEA.app 或可执行文件".into())
+    }
+    #[cfg(windows)]
+    {
+        let canonical = quicklauncher::canonicalize_clean(input)
+            .map_err(|_| "IntelliJ IDEA 路径不存在或不可访问")?;
+        if canonical.is_file() {
+            return Ok(canonical);
+        }
+        if canonical.is_dir() {
+            for rel in [r"bin\idea64.exe", "idea64.exe"] {
+                let candidate = canonical.join(rel);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err("未找到有效的 IntelliJ IDEA 程序（请选择 idea64.exe 或安装目录）".into())
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let canonical = quicklauncher::canonicalize_clean(input)
+            .map_err(|_| "IntelliJ IDEA 路径不存在或不可访问")?;
+        if quicklauncher::toolchain::executable(&canonical) {
+            return Ok(canonical);
+        }
+        Err("请选择有效的 IntelliJ IDEA 可执行文件".into())
+    }
+}
+
+pub fn open_folder(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let ok = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .status()
+            .map_err(error)?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err("打开失败".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(error)?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let ok = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(error)?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err("打开失败".into())
+        }
+    }
+}
+
+pub fn reveal_path(target: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let ok = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(target)
+            .status()
+            .map_err(error)?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err("无法在 Finder 中定位".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let canonical =
+            quicklauncher::canonicalize_clean(target).unwrap_or_else(|_| target.to_path_buf());
+        if canonical.parent().is_none() {
+            return open_folder(&canonical);
+        }
+        let text = canonical.to_string_lossy().replace('/', "\\");
+        if text.contains('"') {
+            return Err("路径包含非法字符，无法定位".into());
+        }
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{text}\""))
+            .spawn()
+            .map_err(error)?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let dir = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(target)
+        };
+        open_folder(dir)
+    }
+}
+
+pub fn open_url(url: &str) -> Result<()> {
+    if !url.starts_with("http://localhost:") {
+        return Err("仅支持打开本机 Tomcat 地址".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ok = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .map_err(error)?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err("打开失败".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        const SW_SHOWNORMAL: i32 = 1;
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret as isize) > 32 {
+            Ok(())
+        } else {
+            Err("打开浏览器失败".into())
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let ok = std::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .map_err(error)?
+            .success();
+        if ok {
+            Ok(())
+        } else {
+            Err("打开失败".into())
+        }
+    }
+}
+
+pub fn open_idea(project_dir: &Path, configured: Option<&Path>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = if let Some(custom) = configured {
+            let resolved = resolve_idea_path(custom)?;
+            if resolved.is_dir() {
+                let mut c = std::process::Command::new("/usr/bin/open");
+                c.arg("-a").arg(resolved).arg(project_dir);
+                c
+            } else {
+                let mut c = std::process::Command::new(resolved);
+                c.arg(project_dir);
+                c
+            }
+        } else {
+            let mut c = std::process::Command::new("/usr/bin/open");
+            c.args(["-a", "IntelliJ IDEA"]).arg(project_dir);
+            c
+        };
+        if !cmd.status().map_err(error)?.success() {
+            return Err("打开 IntelliJ IDEA 失败".into());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let exe = match configured {
+            Some(custom) => resolve_idea_path(custom)?,
+            None => find_windows_idea()
+                .ok_or("未找到 IntelliJ IDEA，请在「扫描管理 → 扫描设置」中配置 IDEA 路径")?,
+        };
+        std::process::Command::new(exe)
+            .arg(project_dir)
+            .spawn()
+            .map_err(error)?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let exe = match configured {
+            Some(custom) => resolve_idea_path(custom)?,
+            None => PathBuf::from("idea"),
+        };
+        std::process::Command::new(exe)
+            .arg(project_dir)
+            .spawn()
+            .map_err(error)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn find_windows_idea() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("idea64.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut bases = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        bases.push(PathBuf::from(local).join("Programs"));
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(key) {
+            bases.push(PathBuf::from(pf).join("JetBrains"));
+        }
+    }
+    for base in bases {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("intellij idea")
+            {
+                continue;
+            }
+            let exe = entry.path().join("bin").join("idea64.exe");
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn copy_with_command(cmd: &mut std::process::Command, path: &Path) -> Result<bool> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    let written = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(path.as_os_str().as_encoded_bytes());
+    let status = child.wait().map_err(error)?;
+    written.map_err(error)?;
+    Ok(status.success())
+}
+
+pub fn copy_to_clipboard(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if copy_with_command(&mut std::process::Command::new("/usr/bin/pbcopy"), path)? {
+            Ok(())
+        } else {
+            Err("复制路径失败".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock},
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("无法打开剪贴板".into());
+            }
+            let result = (|| -> Result<()> {
+                if EmptyClipboard() == 0 {
+                    return Err("清空剪贴板失败".into());
+                }
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if hmem.is_null() {
+                    return Err("分配剪贴板内存失败".into());
+                }
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if ptr.is_null() {
+                    GlobalFree(hmem);
+                    return Err("锁定剪贴板内存失败".into());
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                GlobalUnlock(hmem);
+                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                    GlobalFree(hmem);
+                    return Err("写入剪贴板失败".into());
+                }
+                Ok(())
+            })();
+            CloseClipboard();
+            result
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = path;
+        Err("当前平台暂不支持复制路径".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_output_line_handles_utf8_and_crlf() {
+        assert_eq!(decode_output_line(b"hello\r"), "hello");
+        assert_eq!(decode_output_line("中文日志\r".as_bytes()), "中文日志");
+        assert_eq!(decode_output_line(b"plain"), "plain");
+    }
+
+    #[test]
+    fn open_url_rejects_non_localhost() {
+        assert!(open_url("https://example.com").is_err());
+        assert!(open_url("http://127.0.0.1:8080").is_err());
+        assert!(open_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn resolve_idea_path_rejects_invalid_inputs() {
+        assert!(resolve_idea_path(Path::new("relative/idea")).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        assert!(resolve_idea_path(&dir.join("missing")).is_err());
+        assert!(resolve_idea_path(&dir).is_err());
+    }
+}

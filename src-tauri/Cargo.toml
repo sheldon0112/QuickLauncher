@@ -1,14 +1,15 @@
 [package]
-name="quicklauncher-desktop"
-version="0.2.0"
-edition="2024"
+name = "quicklauncher-desktop"
+version = "0.2.0"
+edition = "2024"
+
 [build-dependencies]
-tauri-build= { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-serde= {version="1",features= ["derive"] }
-libc="0.2"
-quicklauncher= {path=".."}
+serde = { version = "1", features = ["derive"] }
+quicklauncher = { path = ".." }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2.9.0"
 serde_json = "1.0.157"
@@ -16,6 +17,23 @@ serde_json = "1.0.157"
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 semver = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

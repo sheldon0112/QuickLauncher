@@ -7,6 +7,7 @@ export type Module = {
 export type ScanSettings = {
   roots: { path: string; enabled: boolean }[];
   autoScan: boolean;
+  ideaPath?: string | null;
 };
 export type Snapshot = {
   catalog?: Module[];

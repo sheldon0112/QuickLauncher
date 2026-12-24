@@ -1,9 +1,11 @@
+pub mod path;
 mod reactor;
 pub mod toolchain;
+pub use path::{canonicalize_clean, user_home};
 use quick_xml::{Reader, events::Event};
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     io::BufRead,
     path::{Path, PathBuf},
     process::Command,
@@ -152,7 +154,7 @@ pub fn discover_visible(
         };
         for dir in dirs {
             let path = project.join(dir.replace("$PROJECT_DIR$", &project.to_string_lossy()));
-            match path.canonicalize() {
+            match canonicalize_clean(&path) {
                 Ok(dir) if !visible(&dir) => continue,
                 Ok(dir) if !dir.starts_with(root) => warnings.push(Diagnostic::new(
                     dir,
@@ -178,17 +180,17 @@ pub fn discover_visible(
 }
 pub fn desktop_root() -> Result<PathBuf> {
     let path = home()?.join("epoint_project_jy");
-    Ok(path.canonicalize().unwrap_or(path))
+    Ok(canonicalize_clean(&path).unwrap_or(path))
 }
-fn home() -> Result<PathBuf> {
-    Ok(PathBuf::from(env::var_os("HOME").ok_or("缺少 HOME")?).join("work"))
+pub(crate) fn home() -> Result<PathBuf> {
+    Ok(user_home()?.join("work"))
 }
 pub fn root() -> Result<PathBuf> {
-    Ok(home()?.join("epoint_project_jy").canonicalize()?)
+    Ok(canonicalize_clean(&home()?.join("epoint_project_jy"))?)
 }
 pub fn command(path: &Path) -> Result<Command> {
     let root = root()?;
-    let path = path.canonicalize()?;
+    let path = canonicalize_clean(path)?;
     if !path.starts_with(&root) || !path.join("pom.xml").is_file() {
         return Err("请选择工作目录内的 Maven 模块".into());
     }
@@ -199,7 +201,7 @@ pub fn command(path: &Path) -> Result<Command> {
     module_command(&path, &toolchain::Toolchain::default())
 }
 pub fn module_command(path: &Path, tools: &toolchain::Toolchain) -> Result<Command> {
-    if path.canonicalize()? != path || !path.join("pom.xml").is_file() {
+    if canonicalize_clean(path)? != path || !path.join("pom.xml").is_file() {
         return Err("模块路径已变化，请重新添加".into());
     }
     let mut mvn = tools.command()?;
@@ -232,7 +234,7 @@ pub use reactor::{module_port, validate_module};
 #[test]
 fn partial_scan() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = canonicalize_clean(tmp.path()).unwrap();
     fs::create_dir(root.join(".run")).unwrap();
     fs::write(root.join("pom.xml"), "<project/>").unwrap();
     fs::write(root.join(".run/bad.xml"), "<a></b>").unwrap();

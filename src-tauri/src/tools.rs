@@ -1,22 +1,24 @@
 use crate::{Result, error};
-use quicklauncher::toolchain::{Toolchain, executable};
+use quicklauncher::toolchain::{Toolchain, discover_jdks, discover_mavens, has_jdk, has_maven};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
+
 #[derive(Serialize)]
 struct Choice {
     path: PathBuf,
     version: String,
 }
+
 #[derive(Serialize)]
 pub struct Options {
     configured: std::collections::BTreeMap<String, Toolchain>,
     jdk: Vec<Choice>,
     maven: Vec<Choice>,
 }
+
 fn java_version(dir: &Path) -> String {
     fs::read_to_string(dir.join("release"))
         .ok()
@@ -28,6 +30,7 @@ fn java_version(dir: &Path) -> String {
         })
         .unwrap_or_else(|| "自定义".into())
 }
+
 fn maven_version(dir: &Path) -> String {
     fs::read_dir(dir.join("lib"))
         .into_iter()
@@ -42,26 +45,13 @@ fn maven_version(dir: &Path) -> String {
         })
         .unwrap_or_else(|| "自定义".into())
 }
+
 #[tauri::command]
 pub fn tool_options(app: tauri::AppHandle) -> Result<Options> {
     let (jdk, maven) = Toolchain::default().paths().map_err(error)?;
-    let user = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("缺少 HOME")?;
-    let mut jdks = BTreeSet::new();
-    let mut mavens = BTreeSet::from([
-        PathBuf::from("/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3"),
-        PathBuf::from("/opt/homebrew/opt/maven/libexec"),
-        PathBuf::from("/usr/local/opt/maven/libexec"),
-    ]);
-    for base in [
-        PathBuf::from("/Library/Java/JavaVirtualMachines"),
-        user.join("Library/Java/JavaVirtualMachines"),
-    ] {
-        for entry in fs::read_dir(base).into_iter().flatten().flatten() {
-            jdks.insert(entry.path().join("Contents/Home"));
-        }
-    }
+    let mut jdks = discover_jdks();
+    let mut mavens = discover_mavens();
+
     let configured = crate::projects::configured(&app)?;
     for t in configured.values().cloned() {
         jdks.extend(t.jdk);
@@ -70,21 +60,14 @@ pub fn tool_options(app: tauri::AppHandle) -> Result<Options> {
     jdks.remove(&jdk);
     mavens.remove(&maven);
     let jdk = std::iter::once(jdk)
-        .chain(
-            jdks.into_iter()
-                .filter(|p| executable(&p.join("bin/javac"))),
-        )
+        .chain(jdks.into_iter().filter(|p| has_jdk(p)))
         .map(|path| Choice {
             version: java_version(&path),
             path,
         })
         .collect();
     let maven = std::iter::once(maven)
-        .chain(
-            mavens
-                .into_iter()
-                .filter(|p| executable(&p.join("bin/mvn"))),
-        )
+        .chain(mavens.into_iter().filter(|p| has_maven(p)))
         .map(|path| Choice {
             version: maven_version(&path),
             path,

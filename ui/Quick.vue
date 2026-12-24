@@ -3,6 +3,7 @@ import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Play, RotateCw, PanelTop, Square } from "lucide-vue-next";
 import { syncPorts, type Module, type Snapshot } from "./modules";
+import { baseName, isAbsPath, pathSegments, quickShortcutLabel } from "./platform";
 const input = ref<HTMLInputElement>(),
   query = ref(""),
   selected = ref(0),
@@ -15,7 +16,15 @@ const items = ref<Module[]>([]),
   aliases = ref<Record<string, string>>({});
 const project = (m: Module) => m.project;
 const label = (m: Module) =>
-  aliases.value[project(m)] || project(m).split("/").pop()!;
+  aliases.value[project(m)] || baseName(project(m));
+const middlePath = (m: Module) => {
+  if (isAbsPath(m.id)) {
+    const trimmed = m.id.replace(/[\\/]+$/, "");
+    const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+    return cut > 0 ? trimmed.slice(0, cut) : project(m);
+  }
+  return pathSegments(m.id).slice(1, -1).join("/") || project(m);
+};
 const instances = ref<Snapshot["instances"]>({});
 const active = (m: Module) => Object.hasOwn(instances.value, m.id);
 const results = computed(() =>
@@ -186,7 +195,7 @@ setInterval(() => {
           !$event.repeat &&
           run(results[selected], $event.shiftKey)
         "
-      /><kbd>⌥ Space</kbd></label
+      /><kbd>{{ quickShortcutLabel }}</kbd></label
     >
     <div class="matches">
       <button
@@ -200,9 +209,9 @@ setInterval(() => {
       >
         <PanelTop />
         <div>
-          <b>{{ label(m) }} · {{ m.id.split("/").pop() }}</b
+          <b>{{ label(m) }} · {{ baseName(m.id) }}</b
           ><small
-            >{{ m.id.split("/").slice(1, -1).join("/") || project(m) }}　:{{
+            >{{ middlePath(m) }}　:{{
               m.port ?? "待定"
             }}</small
           >
@@ -261,7 +270,7 @@ input {
   font-size: 19px;
 }
 kbd {
-  font: 12px -apple-system;
+  font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   padding: 4px 7px;
   background: var(--side);
   border-radius: 5px;

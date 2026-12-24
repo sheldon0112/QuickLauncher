@@ -1,5 +1,8 @@
 use quicklauncher::{Result, command, root, scan};
-use std::{env, os::unix::process::CommandExt};
+use std::env;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 fn main() -> Result<()> {
     let root = root()?;
     let args: Vec<_> = env::args().skip(1).collect();
@@ -10,7 +13,18 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        [cmd, module] if cmd == "start" => Err(command(&root.join(module))?.exec().into()),
+        [cmd, module] if cmd == "start" => {
+            let mut cmd = command(&root.join(module))?;
+            #[cfg(unix)]
+            {
+                Err(cmd.exec().into())
+            }
+            #[cfg(not(unix))]
+            {
+                let status = cmd.status()?;
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
         _ => Err("用法：quicklauncher scan | start <模块相对路径>".into()),
     }
 }

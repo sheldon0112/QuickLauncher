@@ -42,17 +42,27 @@ import {
   type ScanNotice,
   type ScanSettings,
 } from "./modules";
+import {
+  baseName,
+  findShortcutLabel,
+  isAbsPath,
+  isMac,
+  joinDisplayPath,
+  pathSegments,
+  quickShortcutLabel,
+  revealLabel,
+} from "./platform";
 const modules = ref<Mod[]>([]),
   instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
   lines = ref<string[]>([]);
 const group = (m: Mod) => m.project,
-  name = (m: Mod) => m.id.split("/").pop()!;
+  name = (m: Mod) => baseName(m.id);
 const aliases = ref<Record<string, string>>(
   JSON.parse(localStorage.aliases || "{}"),
 );
 const label = (p: string) =>
-  aliases.value[p] || (p.startsWith("/") ? p.split("/").pop()! : p);
+  aliases.value[p] || (isAbsPath(p) ? baseName(p) : p);
 const project = ref(localStorage.project || "河北省大众拍卖平台升级项目"),
   current = ref(""),
   query = ref(""),
@@ -74,9 +84,13 @@ const list = computed(() =>
 const projects = computed(() => [...new Set(modules.value.map(group))]);
 function sidebarLabel(p: string) {
   const text = label(p);
-  if (!p.startsWith("/") || !projects.value.some((other) => other !== p && label(other) === text))
+  if (
+    !isAbsPath(p) ||
+    !projects.value.some((other) => other !== p && label(other) === text)
+  )
     return text;
-  return text + " · " + p.split("/").at(-2);
+  const parent = pathSegments(p).at(-2);
+  return parent ? text + " · " + parent : text;
 }
 const visible = computed(() =>
   projects.value.filter((p) =>
@@ -141,7 +155,11 @@ function choose(p: string) {
 }
 const options = ref<Options>();
 const diagnostics = ref<ScanNotice[]>([]);
-const settings = ref<ScanSettings>({ roots: [], autoScan: true });
+const settings = ref<ScanSettings>({
+  roots: [],
+  autoScan: true,
+  ideaPath: null,
+});
 const defaultRoot = ref("");
 const fromCache = ref(false);
 type ScanResult = {
@@ -277,7 +295,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (dialog.value || !current.value) return;
-  if (e.metaKey && e.key.toLowerCase() === "f") {
+  if ((isMac ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     openFind();
   }
@@ -468,7 +486,7 @@ setInterval(() => {
           @saved="settingsSaved"
         />
         <button class="quick-open" title="快捷启动" @click="invoke('quick')">
-          <Search /> 快捷启动　⌥ Space
+          <Search /> 快捷启动　{{ quickShortcutLabel }}
         </button>
         <div class="themes">
           <button
@@ -524,9 +542,9 @@ setInterval(() => {
           </div>
           <div class="path">
             {{
-              project.startsWith("/")
+              isAbsPath(project)
                 ? project
-                : "~/work/epoint_project_jy/" + project
+                : joinDisplayPath(defaultRoot, project)
             }}
           </div>
           <div class="sub">
@@ -567,7 +585,7 @@ setInterval(() => {
                 <code>{{ m.port ? ":" + m.port : "端口待 Maven 确定" }}</code>
               </div>
             </div>
-            <button title="在 Finder 中显示" @click="run('folder', m.id)">
+            <button :title="revealLabel" @click="run('folder', m.id)">
               <FolderOpen />
             </button>
             <button
@@ -610,7 +628,7 @@ setInterval(() => {
               </option>
             </select>
             <button
-              title="搜索日志 ⌘F"
+              :title="`搜索日志 ${findShortcutLabel}`"
               :class="{ blue: searching }"
               @click="openFind"
             >

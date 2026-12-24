@@ -11,8 +11,53 @@ use tauri_plugin_updater::UpdaterExt;
 const RELEASES: &str = "https://github.com/sheldon0112/QuickLauncher/releases/download";
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(windows))]
 pub fn installing() -> bool {
     INSTALLING.load(Ordering::Acquire)
+}
+
+#[cfg(any(windows, test))]
+fn is_dev_build_path(exe: &std::path::Path) -> bool {
+    let text = exe.to_string_lossy().to_ascii_lowercase();
+    text.contains(r"\target\debug\") || text.contains(r"\target\release\")
+}
+
+fn ensure_installed_binary() -> Result<()> {
+    let exe = std::env::current_exe().map_err(error)?;
+    #[cfg(target_os = "macos")]
+    {
+        if !exe.ends_with("QuickLauncher.app/Contents/MacOS/quicklauncher-desktop") {
+            return Err("请从已安装的 QuickLauncher.app 更新".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if is_dev_build_path(&exe) {
+            return Err("请从已安装的 QuickLauncher 更新".into());
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = exe;
+        return Err("当前平台暂不支持应用内更新".into());
+    }
+    Ok(())
+}
+
+fn expected_asset(version: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = version;
+        "QuickLauncher.app.tar.gz".into()
+    }
+    #[cfg(windows)]
+    {
+        format!("QuickLauncher_{version}_x64-setup.exe")
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        format!("QuickLauncher_{version}")
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,10 +109,7 @@ pub async fn check_update(window: WebviewWindow) -> Result<(String, Option<Strin
 #[tauri::command]
 pub async fn install_update(window: WebviewWindow, app: AppHandle, version: String) -> Result<()> {
     main_only(&window)?;
-    let exe = std::env::current_exe().map_err(error)?;
-    if !exe.ends_with("QuickLauncher.app/Contents/MacOS/quicklauncher-desktop") {
-        return Err("请从已安装的 QuickLauncher.app 更新".into());
-    }
+    ensure_installed_binary()?;
     process::ensure_idle(&app.state::<Jobs>())?;
     if latest(&app.package_info().version).await?.as_ref() != Some(&version) {
         return Err("发布版本已变化，请重新检查".into());
@@ -85,7 +127,7 @@ pub async fn install_update(window: WebviewWindow, app: AppHandle, version: Stri
         .map_err(error)?
         .ok_or("没有适用的更新")?;
     if update.version != version
-        || update.download_url.as_str() != format!("{base}/QuickLauncher.app.tar.gz")
+        || update.download_url.as_str() != format!("{base}/{}", expected_asset(&version))
     {
         return Err("更新清单与发布版本不符".into());
     }
@@ -99,6 +141,7 @@ pub async fn install_update(window: WebviewWindow, app: AppHandle, version: Stri
         });
         INSTALLING.store(false, Ordering::Release);
         result?;
+        #[cfg(not(windows))]
         app.request_restart();
         Ok(())
     })
@@ -120,6 +163,19 @@ mod tests {
             Some("0.10.0")
         );
         assert!(newer(&current, "v../test").is_err());
+    }
+    #[test]
+    fn platform_asset_name_and_dev_guard() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(expected_asset("0.2.1"), "QuickLauncher.app.tar.gz");
+        #[cfg(windows)]
+        assert_eq!(expected_asset("0.2.1"), "QuickLauncher_0.2.1_x64-setup.exe");
+        assert!(is_dev_build_path(std::path::Path::new(
+            r"C:\repo\src-tauri\target\debug\quicklauncher-desktop.exe"
+        )));
+        assert!(!is_dev_build_path(std::path::Path::new(
+            r"C:\Users\alice\AppData\Local\QuickLauncher\QuickLauncher.exe"
+        )));
     }
     #[test]
     #[ignore = "需要访问 GitHub"]

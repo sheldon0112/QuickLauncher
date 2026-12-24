@@ -1,7 +1,9 @@
-use crate::{Result, home};
+use crate::{Result, home, user_home};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
-    env,
-    os::unix::fs::PermissionsExt,
+    collections::BTreeSet,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,36 +13,269 @@ pub struct Toolchain {
     pub jdk: Option<PathBuf>,
     pub maven: Option<PathBuf>,
 }
+
 pub fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        path.is_file()
+    }
 }
+
+pub fn java_bin(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        dir.join("bin").join("java.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("bin/java")
+    }
+}
+
+pub fn javac_bin(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        dir.join("bin").join("javac.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("bin/javac")
+    }
+}
+
+pub fn maven_bin(dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for name in ["mvn.cmd", "mvn.bat"] {
+            let p = dir.join("bin").join(name);
+            if executable(&p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let p = dir.join("bin/mvn");
+        executable(&p).then_some(p)
+    }
+}
+
+pub fn has_jdk(dir: &Path) -> bool {
+    dir.is_absolute() && executable(&java_bin(dir)) && executable(&javac_bin(dir))
+}
+
+pub fn has_maven(dir: &Path) -> bool {
+    dir.is_absolute() && maven_bin(dir).is_some()
+}
+
+pub fn discover_jdks() -> BTreeSet<PathBuf> {
+    let mut jdks = BTreeSet::new();
+    let user = user_home().ok();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut bases = vec![PathBuf::from("/Library/Java/JavaVirtualMachines")];
+        if let Some(u) = user {
+            bases.push(u.join("Library/Java/JavaVirtualMachines"));
+        }
+        for base in bases {
+            for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+                jdks.insert(entry.path().join("Contents/Home"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(java_home) = env::var_os("JAVA_HOME") {
+            jdks.insert(PathBuf::from(java_home));
+        }
+        let mut roots = Vec::new();
+        if let Some(pf) = env::var_os("ProgramFiles") {
+            let pf = PathBuf::from(pf);
+            for sub in ["Java", "Eclipse Adoptium", "Microsoft", "Zulu"] {
+                roots.push(pf.join(sub));
+            }
+        }
+        if let Some(u) = user {
+            roots.push(u.join(".jdks"));
+        }
+        for base in roots {
+            for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+                jdks.insert(entry.path());
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = user;
+        if let Some(java_home) = env::var_os("JAVA_HOME") {
+            jdks.insert(PathBuf::from(java_home));
+        }
+    }
+
+    jdks
+}
+
+pub fn discover_mavens() -> BTreeSet<PathBuf> {
+    let mut mavens = BTreeSet::new();
+    let user = user_home().ok();
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = user;
+        mavens.extend([
+            PathBuf::from(
+                "/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3",
+            ),
+            PathBuf::from("/opt/homebrew/opt/maven/libexec"),
+            PathBuf::from("/usr/local/opt/maven/libexec"),
+        ]);
+    }
+
+    #[cfg(windows)]
+    {
+        for key in ["MAVEN_HOME", "M2_HOME"] {
+            if let Some(m) = env::var_os(key) {
+                mavens.insert(PathBuf::from(m));
+            }
+        }
+        if let Some(u) = user {
+            mavens.insert(u.join("work").join("maven"));
+        }
+        if let Some(pf) = env::var_os("ProgramFiles") {
+            let pf = PathBuf::from(pf);
+            for entry in fs::read_dir(pf.join("Apache"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                mavens.insert(entry.path());
+            }
+            for entry in fs::read_dir(pf.join("JetBrains"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                mavens.insert(entry.path().join(r"plugins\maven\lib\maven3"));
+            }
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            let programs = PathBuf::from(local).join("Programs");
+            for entry in fs::read_dir(programs).into_iter().flatten().flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("intellij idea")
+                {
+                    mavens.insert(entry.path().join(r"plugins\maven\lib\maven3"));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = user;
+        for key in ["MAVEN_HOME", "M2_HOME"] {
+            if let Some(m) = env::var_os(key) {
+                mavens.insert(PathBuf::from(m));
+            }
+        }
+    }
+
+    mavens
+}
+
+#[cfg(windows)]
+fn default_windows_jdk() -> PathBuf {
+    if let Some(java_home) = env::var_os("JAVA_HOME") {
+        let p = PathBuf::from(java_home);
+        if has_jdk(&p) {
+            return p;
+        }
+    }
+    discover_jdks()
+        .into_iter()
+        .find(|p| has_jdk(p))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Java\jdk1.8.0_201"))
+}
+
+#[cfg(windows)]
+fn default_windows_maven() -> Result<PathBuf> {
+    for key in ["MAVEN_HOME", "M2_HOME"] {
+        if let Some(val) = env::var_os(key) {
+            let p = PathBuf::from(val);
+            if has_maven(&p) {
+                return Ok(p);
+            }
+        }
+    }
+    let work_maven = home()?.join("maven");
+    if has_maven(&work_maven) {
+        return Ok(work_maven);
+    }
+    Ok(discover_mavens()
+        .into_iter()
+        .find(|p| has_maven(p))
+        .unwrap_or(work_maven))
+}
+
 impl Toolchain {
     pub fn paths(&self) -> Result<(PathBuf, PathBuf)> {
+        #[cfg(windows)]
+        let java = self.jdk.clone().unwrap_or_else(default_windows_jdk);
+        #[cfg(not(windows))]
         let java = self.jdk.clone().unwrap_or_else(|| {
             "/Library/Java/JavaVirtualMachines/jdk1.8.0_201.jdk/Contents/Home".into()
         });
+
+        #[cfg(windows)]
+        let maven = match &self.maven {
+            Some(m) => m.clone(),
+            None => default_windows_maven()?,
+        };
+        #[cfg(not(windows))]
         let maven = self.maven.clone().unwrap_or(home()?.join("maven"));
+
         Ok((java, maven))
     }
+
     pub fn command(&self) -> Result<Command> {
         let (java, maven) = self.paths()?;
-        for (dir, bin) in [
-            (&java, "bin/java"),
-            (&java, "bin/javac"),
-            (&maven, "bin/mvn"),
-        ] {
-            if !dir.is_absolute() || !executable(&dir.join(bin)) {
-                return Err(format!("未找到可执行文件 {}", dir.join(bin).display()).into());
+        for bin in [java_bin(&java), javac_bin(&java)] {
+            if !java.is_absolute() || !executable(&bin) {
+                return Err(format!("未找到可执行文件 {}", bin.display()).into());
             }
         }
+        let mvn_bin = if maven.is_absolute() {
+            maven_bin(&maven)
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            #[cfg(windows)]
+            let expected = maven.join("bin").join("mvn.cmd");
+            #[cfg(not(windows))]
+            let expected = maven.join("bin/mvn");
+            format!("未找到可执行文件 {}", expected.display())
+        })?;
+
         let old = env::var_os("PATH").unwrap_or_default();
         let path = env::join_paths(
             [java.join("bin"), maven.join("bin")]
                 .into_iter()
                 .chain(env::split_paths(&old)),
         )?;
-        let mut cmd = Command::new(maven.join("bin/mvn"));
+        let mut cmd = Command::new(mvn_bin);
         cmd.env("JAVA_HOME", java)
             .env("MAVEN_HOME", &maven)
             .env("M2_HOME", maven)
@@ -48,9 +283,9 @@ impl Toolchain {
         Ok(cmd)
     }
 }
+
 #[test]
 fn selects_only_child_environment() {
-    use std::fs;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("tool home");
     let bin = dir.join("bin");
@@ -60,11 +295,23 @@ fn selects_only_child_environment() {
         maven: Some(dir.clone()),
     };
     assert!(tools.command().is_err());
-    for n in ["java", "javac", "mvn"] {
-        std::os::unix::fs::symlink("/usr/bin/true", bin.join(n)).unwrap();
+    #[cfg(unix)]
+    {
+        for n in ["java", "javac", "mvn"] {
+            std::os::unix::fs::symlink("/usr/bin/true", bin.join(n)).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for n in ["java.exe", "javac.exe", "mvn.cmd"] {
+            fs::write(bin.join(n), b"").unwrap();
+        }
     }
     let cmd = tools.command().unwrap();
+    #[cfg(unix)]
     assert_eq!(cmd.get_program(), bin.join("mvn"));
+    #[cfg(windows)]
+    assert_eq!(cmd.get_program(), bin.join("mvn.cmd"));
     for key in ["JAVA_HOME", "MAVEN_HOME", "M2_HOME"] {
         assert!(
             cmd.get_envs()

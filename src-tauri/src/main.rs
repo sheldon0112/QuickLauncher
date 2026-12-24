@@ -1,6 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod catalog;
 mod desktop;
 mod diagnostics;
+mod platform;
 mod process;
 mod projects;
 mod tools;
@@ -10,7 +13,6 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read},
     path::PathBuf,
-    process::{Child, Command},
     sync::{Arc, Mutex},
     thread,
 };
@@ -44,7 +46,7 @@ impl Output {
 struct Job {
     module: Module,
     path: PathBuf,
-    child: Option<Child>,
+    child: Option<process::ManagedProcess>,
     busy: bool,
     instance: Option<u64>,
     pending: Option<u16>,
@@ -56,7 +58,7 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
             .split(b'\n')
             .map_while(std::result::Result::ok)
         {
-            let line = String::from_utf8_lossy(&bytes);
+            let line = platform::decode_output_line(&bytes);
             let mut out = output.lock().unwrap();
             if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
                 out.url = Some(format!(
@@ -267,44 +269,42 @@ async fn action(
             let j = entries.get(&id).ok_or("请重新扫描项目")?;
             (j.path.clone(), j.output.clone())
         };
-        let mut cmd = Command::new("/usr/bin/open");
         match op.as_str() {
             "idea" => {
-                cmd.args(["-a", "IntelliJ IDEA"]).arg(
-                    path.ancestors()
-                        .find(|p| p.join(".idea").is_dir())
-                        .unwrap_or(&path),
-                );
+                let target = path
+                    .ancestors()
+                    .find(|p| p.join(".idea").is_dir())
+                    .unwrap_or(&path);
+                let configured = projects::Projects::load(&projects::file(&app)?)?.idea_path();
+                platform::open_idea(target, configured.as_deref())
             }
-            "folder" => {
-                cmd.arg(path);
-            }
+            "folder" => platform::open_folder(&path),
             "browser" => {
-                cmd.arg(
-                    output
-                        .lock()
-                        .unwrap()
-                        .url
-                        .clone()
-                        .ok_or("未识别到 Tomcat 地址")?,
-                );
+                let url = output
+                    .lock()
+                    .unwrap()
+                    .url
+                    .clone()
+                    .ok_or("未识别到 Tomcat 地址")?;
+                platform::open_url(&url)
             }
             "clear" => {
                 output.lock().unwrap().lines.clear();
-                return Ok(());
+                Ok(())
             }
-            _ => return Err("未知操作".into()),
+            _ => Err("未知操作".into()),
         }
-        if !cmd.status().map_err(error)?.success() {
-            return Err("打开失败".into());
-        }
-        Ok(())
     })
     .await
     .map_err(error)?
 }
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        desktop::show(app, "main");
+    }));
+    builder
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -324,6 +324,7 @@ fn main() {
             projects::add_project,
             projects::remove_project,
             projects::pick_folder,
+            projects::pick_idea,
             projects::save_scan_settings,
             desktop::dismiss,
             desktop::quick,
@@ -332,6 +333,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("无法启动 QuickLauncher")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
             if matches!(
                 event,
                 tauri::RunEvent::Reopen {
@@ -341,6 +343,7 @@ fn main() {
             ) {
                 desktop::show(app, "main");
             }
+            #[cfg(not(windows))]
             if let tauri::RunEvent::ExitRequested { ref api, .. } = event
                 && updates::installing()
             {

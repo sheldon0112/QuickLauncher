@@ -2,6 +2,8 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 import { readFileSync } from "node:fs";
+const revealText =
+  process.platform === "darwin" ? "在 Finder 中显示" : "在资源管理器中显示";
 let browser;
 before(async () => {
   browser = await chromium.launch({ channel: "chrome" });
@@ -34,12 +36,24 @@ async function windowFor(t, scenario) {
     ];
     for (const item of items) item.project = item.id.split("/")[0];
     window.scans = 0;
-    const settings = { roots: [{path:"/default",enabled:true}], autoScan: s !== "offline-cache" };
+    const settings = {
+      roots: [{ path: "/default", enabled: true }],
+      autoScan: s !== "offline-cache",
+      ideaPath: null,
+    };
     let seq = 0,
       opens = 0;
     if (s === "groups") {
       localStorage.favorites = JSON.stringify(["Demo"]);
       items.push({ id: "Other/Web", project: "Other", port: 9082 });
+    }
+    if (s === "win-paths" || s === "quick-win-paths") {
+      items.length = 0;
+      items.push(
+        { id: "C:\\work\\Alpha\\Frame", project: "C:\\work\\Alpha", editable: true, port: 9080 },
+        { id: "D:\\other\\Alpha\\Bidder", project: "D:\\other\\Alpha", editable: true, port: 9081 },
+        { id: "/Users/alice/work/demo/web", project: "/Users/alice/work/demo", editable: true, port: 9082 },
+      );
     }
     const warnings = s.startsWith("diagnostics") ? [{
       key: { path: "/demo/旧目录：web", kind: "缺少 POM" },
@@ -73,6 +87,7 @@ async function windowFor(t, scenario) {
           return { ...result, modules: s === "warm-cache" ? [...items,...cached] : items };
         }
         if (cmd === "pick_folder" && a.kind === "scan") return "/other";
+        if (cmd === "pick_idea") return "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe";
         if (cmd === "save_scan_settings") {
           window.calls.push([cmd, a]);
           Object.assign(settings, JSON.parse(JSON.stringify(a.settings)));
@@ -299,7 +314,7 @@ test("扫描管理可定位、复制、忽略、恢复，关闭后仍能找到�
   await p.getByRole("button", { name: /扫描管理/ }).click();
   const dialog = p.locator("dialog");
   await dialog.getByText("/demo/旧目录：web").waitFor();
-  for (const name of ["在 Finder 中显示", "复制路径", "忽略"]) {
+  for (const name of [revealText, "复制路径", "忽略"]) {
     await dialog.getByRole("button", { name, exact: true }).click();
   }
   await dialog.getByText("没有待处理的扫描提示").waitFor();
@@ -372,10 +387,35 @@ test("扫描设置可增删、停用目录并保存启动开关", async (t) => {
   assert.equal(await p.getByLabel("/default").isChecked(), false);
   assert.equal(await p.getByLabel("/other").isChecked(), true);
   await p.getByTitle("移除扫描目录").last().click();
+  await p.getByRole("button", { name: "选择程序…" }).click();
   await p.getByText("保存设置").click();
   await p.waitForFunction(() => window.scans === 3);
-  assert.deepEqual(await p.evaluate(() => window.calls.at(-1)[1].settings),
-    { roots: [{path:"/default",enabled:false}], autoScan:false });
+  assert.deepEqual(await p.evaluate(() => window.calls.at(-1)[1].settings), {
+    roots: [{ path: "/default", enabled: false }],
+    autoScan: false,
+    ideaPath: "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe",
+  });
+});
+
+test("Windows 路径格式正确分组与展示", async (t) => {
+  const p = await windowFor(t, "win-paths");
+  await p.locator("nav").getByText("Alpha · work").waitFor();
+  await p.locator("nav").getByText("Alpha · other").waitFor();
+  await p.locator("article b").getByText("Frame").waitFor();
+});
+
+test("快捷窗口绝对路径保留完整父目录前缀", async (t) => {
+  const p = await windowFor(t, "quick-win-paths");
+  await p.locator(".matches small").filter({ hasText: "C:\\work\\Alpha" }).waitFor();
+  await p.locator(".matches small").filter({ hasText: "/Users/alice/work/demo" }).waitFor();
+});
+
+test("日志搜索快捷键按平台生效", async (t) => {
+  const p = await windowFor(t, "clear");
+  await p.getByText("结果 1").waitFor();
+  const combo = process.platform === "darwin" ? "Meta+f" : "Control+f";
+  await p.keyboard.press(combo);
+  await p.locator(".findbar input").waitFor();
 });
 
 test("刷新失败保留缓存并显示错误", async (t) => {

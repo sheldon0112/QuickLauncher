@@ -6,9 +6,7 @@ use quicklauncher::Diagnostic;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Mutex,
 };
 use tauri::Manager;
@@ -61,42 +59,11 @@ fn finder_target(path: &Path) -> Result<&Path> {
         .ok_or_else(|| "找不到可定位的上级目录".into())
 }
 
-fn copy_path(cmd: &mut Command, path: &Path) -> Result<bool> {
-    let mut child = cmd
-        .env("LC_ALL", "en_US.UTF-8")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
-    let written = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(path.as_os_str().as_encoded_bytes());
-    let status = child.wait().map_err(error)?;
-    written.map_err(error)?;
-    Ok(status.success())
-}
-
 fn system_action(op: &str, path: &Path) -> Result<()> {
-    let success = match op {
-        "reveal" => Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg(finder_target(path)?)
-            .status()
-            .map_err(error)?
-            .success(),
-        "copy" => copy_path(&mut Command::new("/usr/bin/pbcopy"), path)?,
-        _ => return Err("不支持的扫描操作".into()),
-    };
-    if success {
-        Ok(())
-    } else {
-        Err(if op == "copy" {
-            "复制路径失败"
-        } else {
-            "无法在 Finder 中定位"
-        }
-        .into())
+    match op {
+        "reveal" => crate::platform::reveal_path(finder_target(path)?),
+        "copy" => crate::platform::copy_to_clipboard(path),
+        _ => Err("不支持的扫描操作".into()),
     }
 }
 
@@ -164,7 +131,7 @@ mod tests {
     #[test]
     fn ignore_restore_and_rediscover() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
         let file = root.join("projects.json");
         fs::write(&file, r#"{"added":[],"hidden":["other"]}"#).unwrap();
         let web = root.join("demo/web");
@@ -246,15 +213,22 @@ mod tests {
         assert_eq!(finder_target(&missing).unwrap(), dir);
         assert_eq!(finder_target(&dir).unwrap(), dir);
         assert!(finder_target(Path::new("relative")).is_err());
-        let output = dir.join("copied");
-        let mut sink = Command::new("/usr/bin/tee");
-        sink.arg(&output).stdout(Stdio::null());
-        assert!(copy_path(&mut sink, &missing).unwrap());
-        assert_eq!(
-            fs::read_to_string(&output).unwrap(),
-            missing.to_str().unwrap()
-        );
-        assert_eq!(finder_target(&output).unwrap(), output);
-        assert!(!copy_path(&mut Command::new("/usr/bin/false"), &missing).unwrap_or(false));
+        #[cfg(unix)]
+        {
+            use std::process::{Command, Stdio};
+            let output = dir.join("copied");
+            let mut sink = Command::new("/usr/bin/tee");
+            sink.arg(&output).stdout(Stdio::null());
+            assert!(crate::platform::copy_with_command(&mut sink, &missing).unwrap());
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                missing.to_str().unwrap()
+            );
+            assert_eq!(finder_target(&output).unwrap(), output);
+            assert!(
+                !crate::platform::copy_with_command(&mut Command::new("/usr/bin/false"), &missing)
+                    .unwrap_or(false)
+            );
+        }
     }
 }

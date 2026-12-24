@@ -45,7 +45,8 @@ impl Catalog {
                                 && roots.iter().any(|base| path.starts_with(base))
                                 && config.visible(root, &path)
                                 && path.join("pom.xml").is_file()
-                                && path.canonicalize().as_ref().ok() == Some(&path)
+                                && quicklauncher::canonicalize_clean(&path).as_ref().ok()
+                                    == Some(&path)
                             {
                                 paths.insert(path.clone());
                                 ports.insert(path, port);
@@ -61,7 +62,7 @@ impl Catalog {
         } else {
             for base in &roots {
                 if !base.is_absolute()
-                    || base.canonicalize().as_ref().ok() != Some(base)
+                    || quicklauncher::canonicalize_clean(base).as_ref().ok() != Some(base)
                     || !base.is_dir()
                 {
                     warnings.push(Diagnostic::new(
@@ -161,7 +162,7 @@ mod tests {
     #[test]
     fn cached_start_then_refresh() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
+        let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
         let root = dir.join("work");
         let file = dir.join("projects.json");
         let web = fixture(&root, "one");
@@ -192,7 +193,7 @@ mod tests {
     #[test]
     fn cache_boundary_and_manual_registration() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
+        let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
         let root = dir.join("root");
         let file = dir.join("projects.json");
         let web = fixture(&root, "auto");
@@ -246,7 +247,7 @@ mod tests {
 fn active_module_survives_background_refresh() {
     use crate::{Jobs, diagnostics::Report, load_catalog};
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().canonicalize().unwrap();
+    let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let root = dir.join("work");
     let file = dir.join("projects.json");
     let web = root.join("demo/web");

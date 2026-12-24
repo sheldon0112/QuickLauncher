@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-vue-next";
 import type { ScanNotice, ScanSettings } from "./modules";
+import { isMac, revealLabel } from "./platform";
 
 const notices = defineModel<ScanNotice[]>({ required: true });
 const props = defineProps<{
@@ -20,15 +21,28 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ saved: [settings: ScanSettings] }>();
 const editing = ref(false);
-const draft = ref<ScanSettings>({ roots: [], autoScan: true });
+const draft = ref<ScanSettings>({ roots: [], autoScan: true, ideaPath: null });
 function configure() {
   if (editing.value) return;
   tab(false);
   draft.value = {
     autoScan: props.settings.autoScan,
     roots: props.settings.roots.map((r) => ({ ...r })),
+    ideaPath: props.settings.ideaPath ?? null,
   };
   editing.value = true;
+}
+async function pickIdea() {
+  busy.value = true;
+  error.value = "";
+  try {
+    const path = await invoke<string | null>("pick_idea");
+    if (path) draft.value.ideaPath = path;
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
 }
 async function addRoot() {
   busy.value = true;
@@ -51,8 +65,13 @@ async function save() {
   busy.value = true;
   error.value = "";
   try {
+    const ideaPath = draft.value.ideaPath?.trim() || null;
     const settings = await invoke<ScanSettings>("save_scan_settings", {
-      settings: draft.value,
+      settings: {
+        roots: draft.value.roots,
+        autoScan: draft.value.autoScan,
+        ideaPath,
+      },
     });
     dialog.value?.close();
     emit("saved", settings);
@@ -191,6 +210,33 @@ async function act(
         </div>
         <p v-if="!draft.roots.length">未设置扫描目录，仅显示手动登记的应用。</p>
       </div>
+      <div class="row idea-row">
+        <b>IntelliJ IDEA 路径（选填）</b>
+        <button
+          v-if="draft.ideaPath"
+          type="button"
+          :disabled="busy"
+          @click="draft.ideaPath = null"
+        >
+          恢复自动探测
+        </button>
+      </div>
+      <div class="row idea-input">
+        <input
+          type="text"
+          :value="draft.ideaPath ?? ''"
+          :disabled="busy"
+          :placeholder="
+            isMac
+              ? '留空自动查找 IntelliJ IDEA.app'
+              : '留空自动查找 idea64.exe，或填入安装目录 / 可执行文件'
+          "
+          @input="draft.ideaPath = ($event.target as HTMLInputElement).value"
+        />
+        <button type="button" class="blue" :disabled="busy" @click="pickIdea">
+          选择程序…
+        </button>
+      </div>
       <div class="row bottom">
         <button
           v-if="defaultRoot && !draft.roots.some((r) => r.path === defaultRoot)"
@@ -221,7 +267,7 @@ async function act(
         <div class="detail">{{ item.detail ?? "本轮未发现此问题" }}</div>
         <div class="actions">
           <button :disabled="busy" @click="act('reveal', [item])">
-            <FolderOpen />在 Finder 中显示
+            <FolderOpen />{{ revealLabel }}
           </button>
           <button :disabled="busy" @click="act('copy', [item])">
             <Copy />复制路径
@@ -346,6 +392,22 @@ input[type="checkbox"] {
 }
 .bottom {
   margin-top: 14px;
+}
+.idea-row {
+  margin-top: 14px;
+}
+.idea-input {
+  margin-top: 8px;
+}
+.idea-input input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  padding: 6px 10px;
+  background: var(--side);
+  color: var(--ink);
+  font-size: 12px;
 }
 .save {
   margin-left: auto;

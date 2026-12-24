@@ -16,11 +16,49 @@ pub async fn pick_folder(app: AppHandle, kind: Option<String>) -> Result<Option<
         .file()
         .set_title(match kind.as_deref() {
             Some("scan") => "选择用于发现 IDEA 项目的工作目录",
-            Some("jdk") => "选择 JDK 目录或 Contents/Home",
-            Some("maven") => "选择包含 bin/mvn 的 Maven 目录",
+            Some("jdk") => {
+                #[cfg(target_os = "macos")]
+                {
+                    "选择 JDK 目录或 Contents/Home"
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "选择包含 bin/javac 的 JDK 目录"
+                }
+            }
+            Some("maven") => {
+                #[cfg(windows)]
+                {
+                    "选择包含 bin/mvn.cmd 的 Maven 目录"
+                }
+                #[cfg(not(windows))]
+                {
+                    "选择包含 bin/mvn 的 Maven 目录"
+                }
+            }
             _ => "选择包含 pom.xml 的 Maven 应用目录",
         })
         .blocking_pick_folder()
+        .map(|p| p.into_path().map_err(error))
+        .transpose()
+}
+
+#[tauri::command]
+pub async fn pick_idea(window: tauri::WebviewWindow) -> Result<Option<PathBuf>> {
+    if window.label() != "main" {
+        return Err("请在主窗口设置扫描目录".into());
+    }
+    let app = window.app_handle();
+    let dialog = app.dialog().file().set_title(
+        #[cfg(windows)]
+        "选择 IntelliJ IDEA 程序（idea64.exe）",
+        #[cfg(not(windows))]
+        "选择 IntelliJ IDEA 应用或可执行文件",
+    );
+    #[cfg(windows)]
+    let dialog = dialog.add_filter("可执行文件", &["exe", "cmd", "bat"]);
+    dialog
+        .blocking_pick_file()
         .map(|p| p.into_path().map_err(error))
         .transpose()
 }
@@ -41,6 +79,8 @@ pub struct ScanRoot {
 pub struct Settings {
     pub roots: Vec<ScanRoot>,
     pub auto_scan: bool,
+    #[serde(default)]
+    pub idea_path: Option<PathBuf>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Projects {
@@ -49,6 +89,8 @@ pub(crate) struct Projects {
     #[serde(default)]
     auto_scan: Option<bool>,
     #[serde(default)]
+    idea_path: Option<PathBuf>,
+    #[serde(default)]
     pub ignored: BTreeSet<Key>,
     added: BTreeSet<PathBuf>,
     hidden: BTreeSet<String>,
@@ -56,13 +98,16 @@ pub(crate) struct Projects {
     tools: BTreeMap<String, Toolchain>,
 }
 pub fn group(id: &str) -> &str {
-    if id.starts_with('/') {
+    if Path::new(id).is_absolute() {
         id
     } else {
-        id.split('/').next().unwrap_or(id)
+        id.split(['/', '\\']).next().unwrap_or(id)
     }
 }
 impl Projects {
+    pub fn idea_path(&self) -> Option<PathBuf> {
+        self.idea_path.clone()
+    }
     pub fn settings(&self, root: &Path) -> Settings {
         Settings {
             roots: self.roots.clone().unwrap_or_else(|| {
@@ -72,6 +117,7 @@ impl Projects {
                 }]
             }),
             auto_scan: self.auto_scan.unwrap_or(true),
+            idea_path: self.idea_path.clone(),
         }
     }
     fn configure(&mut self, root: &Path, mut settings: Settings) -> Result<Settings> {
@@ -82,7 +128,7 @@ impl Projects {
                 return Err("扫描目录必须为绝对路径".into());
             }
             if item.path.is_dir() {
-                item.path = item.path.canonicalize().map_err(error)?;
+                item.path = quicklauncher::canonicalize_clean(&item.path).map_err(error)?;
             } else if item.path != root && !previous.roots.iter().any(|old| old.path == item.path) {
                 return Err(format!("目录不存在或不可访问：{}", item.path.display()));
             }
@@ -90,8 +136,15 @@ impl Projects {
                 return Err(format!("扫描目录重复：{}", item.path.display()));
             }
         }
+        settings.idea_path = match settings.idea_path {
+            Some(path) if !path.as_os_str().is_empty() => {
+                Some(crate::platform::resolve_idea_path(&path)?)
+            }
+            _ => None,
+        };
         self.roots = Some(settings.roots.clone());
         self.auto_scan = Some(settings.auto_scan);
+        self.idea_path = settings.idea_path.clone();
         Ok(settings)
     }
     // 默认工作区继续使用原有相对键，其他工作区按一级目录的绝对路径隔离同名项目。
@@ -119,6 +172,7 @@ impl Projects {
     }
 
     fn set_tools(&mut self, key: &str, mut t: Toolchain) -> Result<()> {
+        #[cfg(target_os = "macos")]
         if let Some(jdk) = &mut t.jdk
             && jdk.join("Contents/Home/bin/javac").is_file()
         {
@@ -174,7 +228,7 @@ impl Projects {
             .into_iter()
             .filter(|path| self.project(root, path) != key)
             .collect();
-        if !key.starts_with('/') || self.custom_root(Path::new(key)).is_some() {
+        if !Path::new(key).is_absolute() || self.custom_root(Path::new(key)).is_some() {
             self.hidden.insert(key.into());
         }
     }
@@ -182,7 +236,7 @@ impl Projects {
         if self
             .hidden
             .iter()
-            .any(|k| k.starts_with('/') && path.starts_with(k))
+            .any(|k| Path::new(k).is_absolute() && path.starts_with(k))
         {
             return false;
         }
@@ -202,7 +256,9 @@ impl Projects {
             if !self.visible(root, path) {
                 continue;
             }
-            if path.join("pom.xml").is_file() && path.canonicalize().as_ref().ok() == Some(path) {
+            if path.join("pom.xml").is_file()
+                && quicklauncher::canonicalize_clean(path).as_ref().ok() == Some(path)
+            {
                 paths.insert(path.clone());
             } else {
                 warnings.push(Diagnostic::new(
@@ -215,18 +271,18 @@ impl Projects {
     }
 }
 pub fn id(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .ok()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
+    if let Ok(rel) = path.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    path.to_string_lossy().into_owned()
 }
 fn validate(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err("请输入绝对路径".into());
     }
-    let path = path.canonicalize().map_err(|_| "目录不存在或不可访问")?;
+    let path = quicklauncher::canonicalize_clean(path).map_err(|_| "目录不存在或不可访问")?;
     quicklauncher::validate_module(&path).map_err(error)?;
     Ok(path)
 }
@@ -301,7 +357,7 @@ pub fn remove_project(
 fn removes_only_launcher_records() {
     let dir = std::env::temp_dir().join(format!("ql-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let root = dir.canonicalize().unwrap();
+    let root = quicklauncher::canonicalize_clean(&dir).unwrap();
     let module = root.join("示例/web");
     let other = root.join("示例二/web");
     let file = root.join("projects.json");
@@ -321,7 +377,9 @@ fn removes_only_launcher_records() {
         .merge(&root, &mut paths, &mut vec![]);
     assert_eq!(paths, BTreeSet::from([other]));
     assert_eq!(fs::read_to_string(pom).unwrap(), contents);
-    assert_eq!(group("/external/project"), "/external/project");
+    let abs = root.join("external/project");
+    let abs_str = abs.to_str().unwrap();
+    assert_eq!(group(abs_str), abs_str);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -357,8 +415,13 @@ fn tool_selection_is_scoped_and_resettable() {
         maven: Some(dir.clone()),
     };
     assert!(data.set_tools("河北", tools.clone()).is_err());
+    #[cfg(unix)]
     for file in ["java", "javac", "mvn"] {
         std::os::unix::fs::symlink("/usr/bin/true", bin.join(file)).unwrap();
+    }
+    #[cfg(windows)]
+    for file in ["java.exe", "javac.exe", "mvn.cmd"] {
+        fs::write(bin.join(file), b"").unwrap();
     }
     data.set_tools("河北", tools.clone()).unwrap();
     let file = dir.join("projects.json");
@@ -379,7 +442,7 @@ pub static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[test]
 fn external_without_workspace() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().canonicalize().unwrap();
+    let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let root = dir.join("missing");
     let file = dir.join("projects.json");
     let mut data = Projects::default();
@@ -419,7 +482,7 @@ fn external_without_workspace() {
 #[test]
 fn scan_keeps_modules_with_unknown_or_invalid_ports() {
     let tmp = tempfile::tempdir().unwrap();
-    let web = tmp.path().canonicalize().unwrap();
+    let web = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let config = web.join("projects.json");
     fs::write(&config, serde_json::to_vec(&[&web]).unwrap()).unwrap();
     let jobs = crate::Jobs::default();
@@ -438,7 +501,7 @@ fn scan_keeps_modules_with_unknown_or_invalid_ports() {
 #[test]
 fn hidden_projects_emit_no_diagnostics() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let file = root.join("projects.json");
     fs::create_dir_all(root.join("demo/.idea")).unwrap();
     fs::write(root.join("demo/.idea/workspace.xml"), "<bad>").unwrap();
@@ -462,7 +525,7 @@ fn hidden_projects_emit_no_diagnostics() {
 #[test]
 fn multiple_scan_roots() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let root = base.join("default");
     let other = base.join("other");
     for dir in [&root, &other] {
@@ -535,12 +598,41 @@ pub async fn save_scan_settings(
 #[test]
 fn scan_settings_round_trip() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().canonicalize().unwrap();
+    let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
     let file = dir.join("projects.json");
     let other = dir.join("other");
     fs::create_dir(&other).unwrap();
-    let link = dir.join("alias");
-    std::os::unix::fs::symlink(&other, &link).unwrap();
+    #[cfg(unix)]
+    let alias_path = {
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let alias_path = other.clone();
+
+    #[cfg(target_os = "macos")]
+    let fake_idea = {
+        let app = dir.join("IntelliJ IDEA.app");
+        fs::create_dir(&app).unwrap();
+        app
+    };
+    #[cfg(windows)]
+    let fake_idea = {
+        let idea_dir = dir.join("IDEA");
+        let bin = idea_dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("idea64.exe");
+        fs::write(&exe, b"").unwrap();
+        idea_dir
+    };
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    let fake_idea = {
+        let exe = dir.join("idea");
+        std::os::unix::fs::symlink("/usr/bin/true", &exe).unwrap();
+        exe
+    };
+
     for old in ["[]", r#"{"added":[],"hidden":["demo"]}"#] {
         fs::write(&file, old).unwrap();
         let mut cfg = Projects::load(&file).unwrap();
@@ -548,17 +640,20 @@ fn scan_settings_round_trip() {
         let mut settings = cfg.settings(&root);
         assert!(settings.auto_scan && settings.roots[0].enabled);
         assert_eq!(settings.roots[0].path, root);
+        assert!(settings.idea_path.is_none());
         settings.auto_scan = false;
         settings.roots[0].enabled = false;
         settings.roots.push(ScanRoot {
-            path: link.clone(),
+            path: alias_path.clone(),
             enabled: true,
         });
+        settings.idea_path = Some(fake_idea.clone());
         cfg.configure(&root, settings.clone()).unwrap();
         cfg.write(&file).unwrap();
         let saved = Projects::load(&file).unwrap().settings(&root);
         assert!(!saved.auto_scan && !saved.roots[0].enabled);
         assert_eq!(saved.roots[1].path, other);
+        assert!(saved.idea_path.is_some());
         settings.roots.push(ScanRoot {
             path: other.clone(),
             enabled: true,
