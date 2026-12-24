@@ -1,5 +1,7 @@
 # QuickLauncher
 
+[开发协作约定](AGENTS.md) · [贡献指南](CONTRIBUTING.md) · [界面规范](docs/ui-ux-spec.zh-CN.md) · [工程验证指南](docs/invariants.zh-CN.md) · [技术架构](技术架构.md)
+
 在当前 Mac 上用 Rust 查找 IDEA 的 Maven 启动项，并在前台运行 Tomcat。
 
 ```sh
