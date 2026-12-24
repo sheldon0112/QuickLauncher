@@ -2,7 +2,21 @@
 
 [开发协作约定](AGENTS.md) · [贡献指南](CONTRIBUTING.md) · [界面规范](docs/ui-ux-spec.zh-CN.md) · [工程验证指南](docs/invariants.zh-CN.md) · [技术架构](技术架构.md)
 
-在当前 Mac 上用 Rust 查找 IDEA 的 Maven 启动项，并在前台运行 Tomcat。
+QuickLauncher 在 Mac 上发现 IDEA 的 Maven 启动配置，支持从桌面或命令行启动 Tomcat。
+
+## 下载并安装 macOS 桌面版
+
+[下载 v0.1.0 DMG（Apple 芯片）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.1.0/QuickLauncher_0.1.0_aarch64.dmg) · [查看最新版本](https://github.com/sheldon0112/QuickLauncher/releases/latest)
+
+当前安装包仅支持 Apple 芯片 Mac。启动 Java 项目还需要本机安装 JDK 和 Maven。
+
+1. 下载 DMG 和同一版本的 [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.1.0/QuickLauncher_0.1.0_aarch64.dmg.sha256)。在下载目录运行 `shasum -a 256 -c QuickLauncher_0.1.0_aarch64.dmg.sha256`，确认结果为 `OK`。
+2. 双击 DMG，将 QuickLauncher 拖到「应用程序」。升级前先停止服务并从菜单栏退出旧版。若旧版位于 `~/Applications`，请拖到该目录替换，避免安装两份。
+3. 推出磁盘映像，从安装目录打开 QuickLauncher。进入「扫描管理」设置项目目录，右键项目选择「编辑项目」配置 JDK 和 Maven。
+
+v0.1.0 使用临时签名，未经 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和校验结果。确认信任后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+
+## 从源码运行命令行版
 
 ```sh
 ~/.cargo/bin/cargo build --release
@@ -35,7 +49,7 @@
 
 ## macOS 桌面版
 
-双击 `~/Applications/QuickLauncher.app`。点击左侧「收藏」或「项目」标题可分别折叠和展开。搜索时临时展开匹配分组，清空搜索后恢复原状。左侧可搜索模块名、项目目录和自定义别名，项目标题旁可改名、收藏。右上角依次为跟随系统、浅色、深色。选中应用行可切换日志，右侧按钮可打开目录、访问 Tomcat、启动、重启或停止。退出应用会停止它启动的服务。
+点击左侧「收藏」或「项目」标题可分别折叠和展开。搜索时临时展开匹配分组，清空搜索后恢复原状。左侧可搜索模块名、项目目录和自定义别名，项目标题旁可改名、收藏。右上角依次为跟随系统、浅色、深色。选中应用行可切换日志，右侧按钮可打开目录、访问 Tomcat、启动、重启或停止。退出应用会停止它启动的服务。
 
 状态根据 Maven 进程和 Tomcat 启动日志判断，运行中仅表示已观察到 Tomcat 连接器启动，不代表登录或业务接口验证通过。每个模块保留最近 600 行以内的进程输出，退出后清空。详细构建命令及模块边界见[技术架构](技术架构.md)。
 
