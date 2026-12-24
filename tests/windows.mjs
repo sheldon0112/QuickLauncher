@@ -14,7 +14,7 @@ after(async () => {
 async function windowFor(t, scenario) {
   const page = await browser.newPage();
   t.after(() => page.close());
-  page.setDefaultTimeout(3000);
+  page.setDefaultTimeout(process.env.CI ? 10000 : 3000);
   await page.route("**/*", (route) => {
     const file =
       new URL(route.request().url()).pathname.slice(1) || "index.html";

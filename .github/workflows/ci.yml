@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "0.*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -12,6 +12,8 @@ concurrency:
 
 jobs:
   verify:
+    # 版本发布提交由 Release 工作流（v*.*.* 标签）统一执行完整双端测试与打包，避免重复触发抢占 Runner。
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: 发布 ')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
