@@ -25,8 +25,8 @@
 
 | 平台 | 下载地址 | 校验文件 |
 | --- | --- | --- |
-| **macOS（Apple 芯片）** | [下载 v0.2.1 DMG（Apple 芯片）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.1/QuickLauncher_0.2.1_aarch64.dmg) | [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.1/QuickLauncher_0.2.1_aarch64.dmg.sha256) |
-| **Windows（x64）** | [下载 v0.2.1 安装包（x64）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.1/QuickLauncher_0.2.1_x64-setup.exe) | [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.1/QuickLauncher_0.2.1_x64-setup.exe.sha256) |
+| **macOS（Apple 芯片）** | [下载 v0.2.2 DMG（Apple 芯片）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.2/QuickLauncher_0.2.2_aarch64.dmg) | [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.2/QuickLauncher_0.2.2_aarch64.dmg.sha256) |
+| **Windows（x64）** | [下载 v0.2.2 安装包（x64）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.2/QuickLauncher_0.2.2_x64-setup.exe) | [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.2/QuickLauncher_0.2.2_x64-setup.exe.sha256) |
 
 查看全部发布版本：[GitHub Releases](https://github.com/sheldon0112/QuickLauncher/releases/latest)
 
@@ -34,12 +34,12 @@
 
 1. 下载 DMG 与同名 SHA-256 校验文件，在下载目录执行校验并确认结果为 `OK`：
    ```sh
-   shasum -a 256 -c QuickLauncher_0.2.1_aarch64.dmg.sha256
+   shasum -a 256 -c QuickLauncher_0.2.2_aarch64.dmg.sha256
    ```
 2. 双击 DMG，将 `QuickLauncher.app` 拖入「应用程序」目录（升级前请先停止服务并从菜单栏退出旧版；若旧版位于 `~/Applications`，请拖至该目录覆盖，避免双份共存）。
 3. 推出磁盘映像，从安装目录打开应用。
 
-> v0.2.1 使用临时签名，未经 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256 校验结果；确认信任后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+> v0.2.2 使用临时签名，未经 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256 校验结果；确认信任后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
 ### Windows 安装步骤
 
@@ -50,7 +50,7 @@
 
 - 从桌面版 v0.2.0 起，每次打开应用会在后台静默检查 GitHub Releases 最新正式版；仅发现新版时，左上角标题旁才会显示更新图标。右键点击左上角 QuickLauncher 标题选择「检查更新」可手动触发。
 - 发现新版后，请先停止所有运行中的服务，再点击「下载、安装并重启」。应用会校验更新包签名并在原位置替换自身；下载期间若有服务启动，安装会自动取消。请从已安装位置运行更新，勿直接在 DMG 内执行。
-- v0.1.0 用户请手动下载安装上方的 v0.2.1 DMG，之后即可直接使用应用内自动更新。
+- v0.1.0 用户请手动下载安装上方的 v0.2.2 DMG，之后即可直接使用应用内自动更新。
 
 ---
 
