@@ -15,6 +15,15 @@ export type Snapshot = {
   instances: Record<string, number>;
   states: Record<string, string>;
   lines: string[];
+  log_epoch?: number;
+  log_end?: number;
+  log_reset?: boolean;
+};
+
+export type LogRow = {
+  id: number;
+  text: string;
+  level: "" | "red" | "orange";
 };
 
 // 只更新已展示的模块，保留选择和排序。null 表示端口交给 Maven 确定。

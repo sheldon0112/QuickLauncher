@@ -40,5 +40,3 @@
 ## 维护
 
 改变可见行为时同步更新 README 和对应规范。新增跨模块约束时记录可复现反例及验证方法。工具命令以仓库的 npm 脚本和两个 Cargo 清单为准。
-
-本规范参考 [desktop-cc-gui 的协作约定](https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/385764b61f3aa4eec0ab763e01dc8374895cacb4/AGENTS.md)，针对 QuickLauncher 的 macOS、Vue 和 Maven 工作流编写。

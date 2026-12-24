@@ -125,7 +125,7 @@ async function act(
 </script>
 
 <template>
-  <button class="manage" :disabled="loading" @click="open">
+  <button class="manage" @click="open">
     <AlertTriangle v-if="count" class="orange" /><ScanSearch v-else /> 扫描管理
     <b v-if="count">{{ count }}</b>
   </button>
@@ -171,7 +171,7 @@ async function act(
       <button
         v-if="!editing && rows.length > 1"
         class="blue"
-        :disabled="busy"
+        :disabled="busy || loading"
         @click="act(ignored ? 'restore' : 'ignore', rows)"
       >
         {{ ignored ? "全部恢复" : "全部忽略" }}
@@ -257,7 +257,7 @@ async function act(
           <b>{{ item.key.kind }}</b>
           <button
             class="blue"
-            :disabled="busy"
+            :disabled="busy || loading"
             @click="act(ignored ? 'restore' : 'ignore', [item])"
           >
             {{ ignored ? "恢复" : "忽略" }}

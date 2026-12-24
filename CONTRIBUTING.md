@@ -62,5 +62,3 @@ npm run release -- 0.2.1 --dry-run
 ## 安全反馈
 
 发现凭据泄露或意外命令执行等风险时，请通过维护者提供的私密渠道联系。公开讨论仅描述影响和脱敏复现条件，不附密钥、完整配置、内网地址或客户日志。
-
-参考 [desktop-cc-gui 贡献指南](https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/385764b61f3aa4eec0ab763e01dc8374895cacb4/CONTRIBUTING.md)。

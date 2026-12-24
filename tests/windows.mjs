@@ -86,6 +86,16 @@ async function windowFor(t, scenario) {
           if (s === "warm-cache") await new Promise((r) => (window.finish = r));
           return { ...result, modules: s === "warm-cache" ? [...items,...cached] : items };
         }
+        if (cmd === "add_project") {
+          window.calls.push([cmd, a]);
+          return a.path.startsWith("/default/")
+            ? a.path.slice("/default/".length)
+            : a.path;
+        }
+        if (cmd === "remove_project") {
+          window.calls.push([cmd, a]);
+          return null;
+        }
         if (cmd === "pick_folder" && a.kind === "scan") return "/other";
         if (cmd === "pick_idea") return "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe";
         if (cmd === "save_scan_settings") {
@@ -119,6 +129,38 @@ async function windowFor(t, scenario) {
           if (["stale", "error"].includes(s) && n === 1) {
             await new Promise((r) => (window.finish = r));
             if (s === "error") throw new Error("旧错误");
+          }
+          if (s === "delta-logs") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              states: { "Demo/Frame": "运行中", "Demo/Bidder": "已停止" },
+              instances: { "Demo/Frame": 1 },
+              lines:
+                n === 1
+                  ? ["WARN 初始警告"]
+                  : n === 2
+                    ? ["ERROR 增量错误"]
+                    : n === 3
+                      ? ["重置后新日志"]
+                      : [],
+              log_epoch: n >= 3 ? 8 : 7,
+              log_end: n >= 3 ? 1 : n >= 2 ? 2 : 1,
+              log_reset: n === 1 || n === 3,
+            };
+          }
+          if (s === "static-logs") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              states: { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" },
+              instances: {},
+              lines:
+                n === 1
+                  ? Array.from({ length: 80 }, (_, i) => "历史日志行 " + (i + 1))
+                  : [],
+              log_epoch: 1,
+              log_end: 80,
+              log_reset: n === 1,
+            };
           }
           return {
             catalog: s === "quick-cache" && n > 1 ? items.slice(1) : undefined,
@@ -466,4 +508,80 @@ test("检查中和已是最新版时隐藏更新图标，标题菜单可复查",
   await p.getByRole("button", { name: "检查更新" }).click();
   await p.getByText("v0.2.0 已是最新版").waitFor();
   assert.equal(await icon.count(), 0);
+});
+
+test("后台扫描期间可打开扫描设置保存 IDEA 路径并继续完成扫描", async (t) => {
+  const p = await windowFor(t, "warm-cache");
+  await p.locator('nav [title="Cached"]').waitFor();
+  await p.getByRole("button", { name: /扫描管理/ }).click();
+  await p.getByText("扫描设置").click();
+  await p.getByRole("button", { name: "选择程序…" }).click();
+  await p.getByText("保存设置").click();
+  // settingsSaved 在 loading 期间会重新触发一次 scan，finish 解除挂起后完成刷新
+  await p.evaluate(() => window.finish());
+  await p.locator('nav [title="Demo"]').waitFor();
+  assert.equal(await p.evaluate(() => window.scans), 2);
+});
+
+test("手动添加外部项目不触发全量扫描，添加工作区内项目触发全量刷新", async (t) => {
+  const p = await windowFor(t, "offline-cache");
+  await p.locator('nav [title="Cached"]').waitFor();
+  assert.equal(await p.evaluate(() => window.scans), 0);
+  await p.getByRole("button", { name: "添加项目" }).click();
+  await p.locator("dialog[open] input").first().fill("/external/app");
+  await p.locator("dialog[open] .primary").click();
+  await p.locator("dialog[open]").waitFor({ state: "detached" });
+  assert.equal(await p.evaluate(() => window.scans), 0);
+
+  await p.getByRole("button", { name: "添加项目" }).click();
+  await p.locator("dialog[open] input").first().fill("/default/Demo/Frame");
+  await p.locator("dialog[open] .primary").click();
+  await p.locator('nav [title="Demo"]').waitFor();
+  assert.equal(await p.evaluate(() => window.scans), 1);
+});
+
+test("增量日志追加保留既有行、正确着色并支持 log_reset 重置", async (t) => {
+  const p = await windowFor(t, "delta-logs");
+  await p.locator(".output .orange").filter({ hasText: "WARN 初始警告" }).waitFor();
+  await p.locator(".output .red").filter({ hasText: "ERROR 增量错误" }).waitFor();
+  await p.locator(".output .orange").filter({ hasText: "WARN 初始警告" }).waitFor();
+  await p.locator(".output").getByText("重置后新日志").waitFor();
+  assert.equal(await p.locator(".output").getByText("WARN 初始警告").count(), 0);
+});
+
+test("无新日志时点击跟随最新日志仍会滚回底部", async (t) => {
+  const p = await windowFor(t, "static-logs");
+  await p.locator(".output").getByText("历史日志行 80").waitFor();
+  const output = p.locator(".output");
+  await output.evaluate((el) => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await p.getByTitle("跟随最新日志").click();
+  const atBottom = await output.evaluate(
+    (el) => el.scrollHeight - el.clientHeight - el.scrollTop <= 2,
+  );
+  assert.equal(atBottom, true);
+});
+
+test("窗口隐藏时暂停轮询，恢复可见后立即补拉快照", async (t) => {
+  const p = await windowFor(t, "static-logs");
+  await p.locator(".output").getByText("历史日志行 80").waitFor();
+  await p.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+  });
+  const before = await p.evaluate(() => window.seq);
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.equal(await p.evaluate(() => window.seq), before);
+  await p.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => false,
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await p.waitForFunction((last) => window.seq > last, before);
 });

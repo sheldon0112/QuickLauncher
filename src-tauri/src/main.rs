@@ -26,21 +26,76 @@ struct Module {
     id: String,
     port: Option<u16>,
 }
-#[derive(Default)]
+static NEXT_LOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct Output {
-    lines: VecDeque<String>,
+    epoch: u64,
+    next_seq: u64,
+    lines: VecDeque<(u64, String)>,
     ready: bool,
     url: Option<String>,
     failed: bool,
     stop_failed: bool,
     process_issue: Option<&'static str>,
 }
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            epoch: NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            next_seq: 0,
+            lines: VecDeque::new(),
+            ready: false,
+            url: None,
+            failed: false,
+            stop_failed: false,
+            process_issue: None,
+        }
+    }
+}
+
+const MAX_LOG_LINES: usize = 600;
+
 impl Output {
     fn push_line(&mut self, line: String) {
-        if self.lines.len() >= 600 {
+        if self.lines.len() >= MAX_LOG_LINES {
             self.lines.pop_front();
         }
-        self.lines.push_back(line);
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.lines.push_back((self.next_seq, line));
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.next_seq = 0;
+        self.epoch = NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn slice_since(&self, epoch: Option<u64>, since: Option<u64>) -> (Vec<String>, bool) {
+        if epoch == Some(self.epoch)
+            && let Some(cursor) = since
+        {
+            if cursor >= self.next_seq {
+                return (Vec::new(), false);
+            }
+            if self
+                .lines
+                .front()
+                .is_some_and(|(first, _)| *first <= cursor.saturating_add(1))
+            {
+                let delta = self
+                    .lines
+                    .iter()
+                    .filter(|(seq, _)| *seq > cursor)
+                    .map(|(_, line)| line.clone())
+                    .collect();
+                return (delta, false);
+            }
+        }
+        (
+            self.lines.iter().map(|(_, line)| line.clone()).collect(),
+            true,
+        )
     }
 }
 struct Job {
@@ -52,27 +107,78 @@ struct Job {
     pending: Option<u16>,
     output: Arc<Mutex<Output>>,
 }
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+
+/// 有界按行读取，避免超长无换行日志撑爆内存；超出上限的尾部字节会被安全丢弃直到换行符。
+/// 截断发生时自动修剪末尾不完整的 UTF-8 字节序列，避免 Windows 下误判为 ANSI 导致整行乱码。
+fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let room = MAX_LOG_LINE_BYTES.saturating_sub(buf.len());
+            if pos > room {
+                truncated = true;
+            }
+            buf.extend_from_slice(&available[..pos.min(room)]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let room = MAX_LOG_LINE_BYTES.saturating_sub(buf.len());
+        if available.len() > room {
+            truncated = true;
+        }
+        buf.extend_from_slice(&available[..available.len().min(room)]);
+        let len = available.len();
+        reader.consume(len);
+    }
+    if truncated
+        && let Err(e) = std::str::from_utf8(buf)
+        && e.error_len().is_none()
+    {
+        buf.truncate(e.valid_up_to());
+    }
+    Ok(saw_any)
+}
+
+const PUMP_BATCH_LIMIT: usize = 32;
+
 fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
     thread::spawn(move || {
-        for bytes in BufReader::new(pipe)
-            .split(b'\n')
-            .map_while(std::result::Result::ok)
-        {
-            let line = platform::decode_output_line(&bytes);
+        let mut reader = BufReader::new(pipe);
+        let mut bytes = Vec::with_capacity(512);
+        let mut batch = Vec::with_capacity(PUMP_BATCH_LIMIT);
+        while matches!(read_bounded_line(&mut reader, &mut bytes), Ok(true)) {
+            batch.push(platform::decode_output_line(&bytes));
+            // 仅在内核已把后续完整行送入缓冲区时顺手合并微批，单行输出保持零等待。
+            while batch.len() < PUMP_BATCH_LIMIT
+                && reader.buffer().contains(&b'\n')
+                && matches!(read_bounded_line(&mut reader, &mut bytes), Ok(true))
+            {
+                batch.push(platform::decode_output_line(&bytes));
+            }
             let mut out = output.lock().unwrap();
-            if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
-                out.url = Some(format!(
-                    "http://localhost:{}/",
-                    url.trim().trim_end_matches('/')
-                ));
+            for line in batch.drain(..) {
+                if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
+                    out.url = Some(format!(
+                        "http://localhost:{}/",
+                        url.trim().trim_end_matches('/')
+                    ));
+                }
+                if line.contains("Starting ProtocolHandler") {
+                    out.ready = true;
+                }
+                if line.contains("BUILD FAILURE") || line.contains("startup failed") {
+                    out.failed = true;
+                }
+                out.push_line(line.chars().take(3000).collect());
             }
-            if line.contains("Starting ProtocolHandler") {
-                out.ready = true;
-            }
-            if line.contains("BUILD FAILURE") || line.contains("startup failed") {
-                out.failed = true;
-            }
-            out.push_line(line.chars().take(3000).collect());
         }
     });
 }
@@ -86,17 +192,41 @@ struct Scan {
     settings: projects::Settings,
     default_root: PathBuf,
 }
+#[derive(Default)]
+pub(crate) struct ScanCancel(std::sync::atomic::AtomicU64);
+
+impl ScanCancel {
+    fn begin(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self, ticket: u64) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) != ticket
+    }
+}
+
 #[tauri::command]
 async fn scan(app: tauri::AppHandle, cached: Option<bool>) -> Result<Scan> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = quicklauncher::desktop_root().map_err(error)?;
         let jobs = app.state::<Jobs>();
-        let (warnings, settings) = load_catalog(
+        let cached = cached.unwrap_or(false);
+        let cancel_state = app.state::<ScanCancel>();
+        let ticket = (!cached).then(|| cancel_state.begin());
+        let is_cancelled = || ticket.is_some_and(|t| cancel_state.is_cancelled(t));
+        let (warnings, settings) = load_catalog_with_cancel(
             &jobs,
             &root,
             &projects::file(&app)?,
             &app.state::<diagnostics::Report>(),
-            cached.unwrap_or(false),
+            cached,
+            &is_cancelled,
         )?;
         Ok(Scan {
             modules: modules(jobs),
@@ -118,6 +248,7 @@ fn collect(
     load_catalog(jobs, root, file, report, false).map(|(warnings, _)| warnings)
 }
 
+#[cfg(test)]
 fn load_catalog(
     jobs: &Jobs,
     root: &std::path::Path,
@@ -125,11 +256,22 @@ fn load_catalog(
     report: &diagnostics::Report,
     cached: bool,
 ) -> Result<(Vec<diagnostics::Notice>, projects::Settings)> {
+    load_catalog_with_cancel(jobs, root, file, report, cached, &|| false)
+}
+
+fn load_catalog_with_cancel(
+    jobs: &Jobs,
+    root: &std::path::Path,
+    file: &std::path::Path,
+    report: &diagnostics::Report,
+    cached: bool,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<(Vec<diagnostics::Notice>, projects::Settings)> {
     use std::sync::atomic::Ordering;
     let revision = projects::REVISION.load(Ordering::SeqCst);
     let config = projects::Projects::load(file).map_err(|e| format!("{}：{e}", file.display()))?;
-    let mut catalog = catalog::Catalog::load(&config, root, file, cached);
-    if revision != projects::REVISION.load(Ordering::SeqCst) {
+    let mut catalog = catalog::Catalog::load_with_cancel(&config, root, file, cached, is_cancelled);
+    if is_cancelled() || revision != projects::REVISION.load(Ordering::SeqCst) {
         return Err("项目配置已变化，请重新扫描".into());
     }
     if let Err(e) = catalog.save(file) {
@@ -143,7 +285,7 @@ fn load_catalog(
     let warnings = catalog.warnings;
     let warnings = diagnostics::notices(root, &config, warnings);
     let mut entries = jobs.lock().unwrap();
-    if revision != projects::REVISION.load(Ordering::SeqCst) {
+    if is_cancelled() || revision != projects::REVISION.load(Ordering::SeqCst) {
         return Err("项目配置已变化，请重新扫描".into());
     }
     entries.retain(|id, j| j.active() || candidates.contains_key(id));
@@ -188,18 +330,41 @@ struct Snapshot {
     instances: HashMap<String, u64>,
     states: HashMap<String, String>,
     lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_reset: Option<bool>,
 }
 #[tauri::command]
-async fn snapshot(jobs: State<'_, Jobs>, id: String) -> Result<Snapshot> {
-    Ok(read_snapshot(&jobs, &id))
+async fn snapshot(
+    app: tauri::AppHandle,
+    id: String,
+    since: Option<u64>,
+    epoch: Option<u64>,
+) -> Result<Snapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let jobs = app.state::<Jobs>();
+        read_snapshot_since(&jobs, &id, epoch, since)
+    })
+    .await
+    .map_err(error)
 }
+#[cfg(test)]
 fn read_snapshot(jobs: &Jobs, id: &str) -> Snapshot {
+    read_snapshot_since(jobs, id, None, None)
+}
+fn read_snapshot_since(jobs: &Jobs, id: &str, epoch: Option<u64>, since: Option<u64>) -> Snapshot {
     let mut data = Snapshot {
         catalog: id.is_empty().then(Vec::new),
         ports: HashMap::new(),
         instances: HashMap::new(),
         states: HashMap::new(),
         lines: vec![],
+        log_epoch: None,
+        log_end: None,
+        log_reset: None,
     };
     for (key, j) in jobs.lock().unwrap().iter_mut() {
         j.refresh();
@@ -232,7 +397,11 @@ fn read_snapshot(jobs: &Jobs, id: &str) -> Snapshot {
         };
         data.states.insert(key.clone(), status.into());
         if key == id {
-            data.lines = out.lines.iter().cloned().collect();
+            let (lines, reset) = out.slice_since(epoch, since);
+            data.lines = lines;
+            data.log_epoch = Some(out.epoch);
+            data.log_end = Some(out.next_seq);
+            data.log_reset = Some(reset);
         }
     }
     if let Some(list) = data.catalog.as_mut() {
@@ -289,7 +458,7 @@ async fn action(
                 platform::open_url(&url)
             }
             "clear" => {
-                output.lock().unwrap().lines.clear();
+                output.lock().unwrap().clear();
                 Ok(())
             }
             _ => Err("未知操作".into()),
@@ -312,6 +481,7 @@ fn main() {
         .on_window_event(desktop::window_event)
         .manage(Jobs::default())
         .manage(diagnostics::Report::default())
+        .manage(ScanCancel::default())
         .invoke_handler(tauri::generate_handler![
             scan,
             diagnostics::scan_action,
@@ -353,4 +523,135 @@ fn main() {
                 process::shutdown(&app.state::<Jobs>());
             }
         });
+}
+
+#[test]
+fn read_bounded_line_caps_oversized_lines() {
+    // 故意在 MAX_LOG_LINE_BYTES 边界制造半个三字节中文字符，验证截断不会破坏 UTF-8 合法性。
+    let mut raw = vec![b'a'; MAX_LOG_LINE_BYTES - 1];
+    raw.extend_from_slice("中文日志超长尾部".as_bytes());
+    raw.push(b'\n');
+    raw.extend_from_slice(b"second line\r\n");
+    let mut reader = BufReader::new(raw.as_slice());
+    let mut buf = Vec::new();
+    assert!(read_bounded_line(&mut reader, &mut buf).unwrap());
+    assert!(buf.len() <= MAX_LOG_LINE_BYTES);
+    assert!(std::str::from_utf8(&buf).is_ok());
+    assert!(read_bounded_line(&mut reader, &mut buf).unwrap());
+    assert_eq!(platform::decode_output_line(&buf), "second line");
+    assert!(!read_bounded_line(&mut reader, &mut buf).unwrap());
+}
+
+#[test]
+fn scan_cancel_invalidates_previous_ticket() {
+    let cancel = ScanCancel::default();
+    let t1 = cancel.begin();
+    assert!(!cancel.is_cancelled(t1));
+    let t2 = cancel.begin();
+    assert!(cancel.is_cancelled(t1));
+    assert!(!cancel.is_cancelled(t2));
+    cancel.cancel();
+    assert!(cancel.is_cancelled(t2));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+    let file = root.join("projects.json");
+    let jobs = Jobs::default();
+    let err = load_catalog_with_cancel(
+        &jobs,
+        &root,
+        &file,
+        &diagnostics::Report::default(),
+        false,
+        &|| cancel.is_cancelled(t2),
+    );
+    assert!(err.is_err());
+    assert!(jobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn incremental_snapshot_returns_delta_and_handles_clear_and_eviction() {
+    let jobs = Jobs::default();
+    let job = process::test_job("demo/web", PathBuf::from("/tmp/demo/web"), Some(9080));
+    let output = job.output.clone();
+    jobs.lock().unwrap().insert("demo/web".into(), job);
+
+    {
+        let mut out = output.lock().unwrap();
+        out.push_line("line 1".into());
+        out.push_line("line 2".into());
+    }
+    let first = read_snapshot_since(&jobs, "demo/web", None, None);
+    assert_eq!(first.lines, ["line 1", "line 2"]);
+    assert_eq!(first.log_reset, Some(true));
+    assert_eq!(first.log_end, Some(2));
+    let epoch = first.log_epoch;
+
+    // 无新日志时返回空数组
+    let idle = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end);
+    assert!(idle.lines.is_empty());
+    assert_eq!(idle.log_reset, Some(false));
+    assert_eq!(idle.log_end, Some(2));
+
+    // 新增 2 行时只返回增量
+    {
+        let mut out = output.lock().unwrap();
+        out.push_line("line 3".into());
+        out.push_line("line 4".into());
+    }
+    let delta = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end);
+    assert_eq!(delta.lines, ["line 3", "line 4"]);
+    assert_eq!(delta.log_reset, Some(false));
+    assert_eq!(delta.log_end, Some(4));
+
+    // 超过 600 行淘汰导致游标断层时自动全量回退
+    {
+        let mut out = output.lock().unwrap();
+        for i in 5..=610 {
+            out.push_line(format!("line {i}"));
+        }
+    }
+    let evicted = read_snapshot_since(&jobs, "demo/web", epoch, delta.log_end);
+    assert_eq!(evicted.lines.len(), 600);
+    assert_eq!(evicted.lines.first().map(String::as_str), Some("line 11"));
+    assert_eq!(evicted.log_reset, Some(true));
+
+    // 清屏后 epoch 改变，旧游标自动重置为空
+    output.lock().unwrap().clear();
+    let cleared = read_snapshot_since(&jobs, "demo/web", evicted.log_epoch, evicted.log_end);
+    assert!(cleared.lines.is_empty());
+    assert_eq!(cleared.log_reset, Some(true));
+    assert_ne!(cleared.log_epoch, evicted.log_epoch);
+}
+
+#[test]
+fn pump_micro_batch_detects_signals_and_caps_lines() {
+    let mut payload = String::new();
+    payload.push_str("Running war on http://localhost:9080/demo\n");
+    payload.push_str("Starting ProtocolHandler\n");
+    for i in 3..=620 {
+        payload.push_str(&format!("batch line {i}\n"));
+    }
+    payload.push_str("BUILD FAILURE\n");
+    let output = Arc::new(Mutex::new(Output::default()));
+    pump(std::io::Cursor::new(payload.into_bytes()), output.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let out = output.lock().unwrap();
+        if out.failed && out.lines.len() == MAX_LOG_LINES {
+            assert!(out.ready);
+            assert_eq!(out.url.as_deref(), Some("http://localhost:9080/demo/"));
+            assert_eq!(
+                out.lines.back().map(|(_, s)| s.as_str()),
+                Some("BUILD FAILURE")
+            );
+            break;
+        }
+        drop(out);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pump 未在超时前消费完毕"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

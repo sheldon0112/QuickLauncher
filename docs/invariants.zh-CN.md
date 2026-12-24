@@ -74,8 +74,6 @@ git diff --cached --check
 - 性能结论须在相同机器和输入下比较。分开记录扫描、编译、连接器启动和首次 HTTP 响应耗时。
 - 打包后核对实际打开的路径。可用 `codesign --verify --deep --strict src-tauri/target/release/bundle/macos/QuickLauncher.app` 检查本地签名。Apple 公证需另行核实。
 
-参考 [desktop-cc-gui 工程验证指南](https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/385764b61f3aa4eec0ab763e01dc8374895cacb4/docs/invariants.zh-CN.md)。
-
 ## 自动更新与发布验证
 
 按[一键发布](../CONTRIBUTING.md#一键发布)执行。修改发布脚本后运行 `node --test tests/release.mjs`，再用高于当前版本的测试版本执行 `npm run release -- <版本号> --dry-run`。确认历史版本说明不变，附件齐全，工作区版本及本机应用未变化。演练不覆盖远端写入和本机真实替换。

@@ -37,6 +37,7 @@ import { useLogSearch } from "./LogSearch";
 import logo from "../logo.svg";
 import {
   syncPorts,
+  type LogRow,
   type Module as Mod,
   type Snapshot as Snap,
   type ScanNotice,
@@ -55,7 +56,19 @@ import {
 const modules = ref<Mod[]>([]),
   instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
-  lines = ref<string[]>([]);
+  lines = ref<LogRow[]>([]);
+const MAX_LOG_LINES = 600;
+let nextRowId = 1,
+  logEpoch: number | undefined,
+  logEnd: number | undefined;
+function toLogRow(text: string): LogRow {
+  const level = /ERROR|Exception|FAILURE/.test(text)
+    ? "red"
+    : /WARN/.test(text)
+      ? "orange"
+      : "";
+  return { id: nextRowId++, text, level };
+}
 const group = (m: Mod) => m.project,
   name = (m: Mod) => baseName(m.id);
 const aliases = ref<Record<string, string>>(
@@ -137,6 +150,8 @@ function select(id: string) {
     current.value = id;
     follow.value = true;
     lines.value = [];
+    logEpoch = undefined;
+    logEnd = undefined;
     void poll();
   }
 }
@@ -173,11 +188,14 @@ let toolsRequest = 0,
   selection = 0,
   request = 0,
   pending = 0;
-async function loadTools() {
+async function loadTools(refresh = false) {
   const ticket = ++toolsRequest;
   options.value = undefined;
   try {
-    const data = await invoke<Options>("tool_options");
+    const data = await invoke<Options>(
+      "tool_options",
+      refresh ? { refresh: true } : undefined,
+    );
     if (ticket === toolsRequest) options.value = data;
   } catch (e) {
     if (ticket === toolsRequest) warning.value = String(e);
@@ -201,17 +219,17 @@ function applyScan(result: ScanResult, cached: boolean) {
     choose(p);
   }
 }
-async function scan(startup = false) {
+async function scan(startup = false, cachedOnly = false) {
   const ticket = ++scanRequest;
   loading.value = true;
   warning.value = "";
-  void loadTools();
+  void loadTools(!startup && !cachedOnly);
   try {
-    if (startup) {
+    if (startup || cachedOnly) {
       const cached = await invoke<ScanResult>("scan", { cached: true });
       if (ticket !== scanRequest) return;
-      applyScan(cached, true);
-      if (!cached.settings.autoScan) return;
+      applyScan(cached, cachedOnly ? fromCache.value : true);
+      if (cachedOnly || !cached.settings.autoScan) return;
     }
     const result = await invoke<ScanResult>("scan", { cached: false });
     if (ticket === scanRequest) applyScan(result, false);
@@ -224,7 +242,7 @@ async function scan(startup = false) {
 function settingsSaved(next: ScanSettings) {
   const changed = JSON.stringify(settings.value.roots) !== JSON.stringify(next.roots);
   settings.value = next;
-  if (changed) void scan();
+  if (changed || loading.value) void scan();
 }
 const log = ref<HTMLElement>(),
   follow = ref(true);
@@ -262,7 +280,7 @@ async function saved(id: string, name: string) {
     modules.value = modules.value.filter((m) => group(m) !== key);
     if (project.value === key)
       choose(visible.value[0] || projects.value[0] || "");
-    await scan();
+    await scan(false, true);
     return;
   }
   if (mode === "edit" && id === key) {
@@ -274,7 +292,20 @@ async function saved(id: string, name: string) {
   const wasFavorite = favorites.value.includes(key);
   if (mode === "edit") forget(key);
   query.value = "";
-  await scan();
+  const inScanRoot =
+    !isAbsPath(id) ||
+    settings.value.roots.some((r) => {
+      if (!r.enabled) return false;
+      if (r.path.endsWith("/") || r.path.endsWith("\\"))
+        return id.startsWith(r.path);
+      return (
+        id === r.path ||
+        id.startsWith(r.path + "/") ||
+        id.startsWith(r.path + "\\")
+      );
+    });
+  // 工作区内重新添加可能解除 hidden 并恢复同项目其他 IDEA 模块，需要全量刷新；外部项目仅增量合并缓存。
+  await scan(false, !inScanRoot);
   const m = modules.value.find((m) => m.id === id);
   if (!m) return;
   choose(group(m));
@@ -313,7 +344,10 @@ function updateFollow() {
 function toggleFollow() {
   closeFind();
   follow.value = !follow.value;
-  if (follow.value) void poll();
+  if (follow.value) {
+    if (log.value) log.value.scrollTop = log.value.scrollHeight;
+    void poll();
+  }
 }
 async function poll() {
   const id = current.value;
@@ -321,7 +355,11 @@ async function poll() {
   const ticket = ++request;
   pending = ticket;
   try {
-    const s = await invoke<Snap>("snapshot", { id });
+    const s = await invoke<Snap>("snapshot", {
+      id,
+      since: logEnd,
+      epoch: logEpoch,
+    });
     if (ticket !== request || id !== current.value) return;
     syncPorts(modules.value, s.ports);
     instances.value = s.instances;
@@ -329,7 +367,16 @@ async function poll() {
     // 暂停时保留当前快照，避免后台滚动淘汰旧日志时改变阅读位置。
     if (!follow.value || (searching.value && term.value && lines.value.length))
       return;
-    lines.value = s.lines;
+    logEpoch = s.log_epoch;
+    logEnd = s.log_end;
+    if (s.log_reset === false) {
+      if (!s.lines.length) return;
+      const merged = [...lines.value, ...s.lines.map(toLogRow)];
+      lines.value =
+        merged.length > MAX_LOG_LINES ? merged.slice(-MAX_LOG_LINES) : merged;
+    } else {
+      lines.value = s.lines.map(toLogRow);
+    }
     await nextTick();
     const el = log.value;
     if (
@@ -370,8 +417,12 @@ async function run(op: string, id = current.value) {
 }
 watch(theme, (v) => (localStorage.theme = v));
 void scan(true);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && current.value && !busy.value.has(current.value) && !pending)
+    void poll();
+});
 setInterval(() => {
-  if (!busy.value.has(current.value) && !pending) void poll();
+  if (!document.hidden && !busy.value.has(current.value) && !pending) void poll();
 }, 1000);
 </script>
 <template>
@@ -678,14 +729,8 @@ setInterval(() => {
             </div>
             <div
               v-for="(line, i) in lines"
-              :key="i"
-              :class="
-                /ERROR|Exception|FAILURE/.test(line)
-                  ? 'red'
-                  : /WARN/.test(line)
-                    ? 'orange'
-                    : ''
-              "
+              :key="line.id"
+              :class="line.level"
             >
               <template v-if="term"
                 ><template v-for="(part, j) in results.rows[i]" :key="j"
@@ -694,7 +739,7 @@ setInterval(() => {
                   }}</mark
                   ><template v-else>{{ part.text }}</template></template
                 ></template
-              ><template v-else>{{ line }}</template>
+              ><template v-else>{{ line.text }}</template>
             </div>
           </div>
         </div>

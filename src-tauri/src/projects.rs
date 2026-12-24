@@ -207,15 +207,15 @@ impl Projects {
         serde_json::from_slice(&bytes).map_err(error)
     }
     pub(crate) fn write(&self, file: &Path) -> Result<()> {
-        fs::create_dir_all(file.parent().unwrap()).map_err(error)?;
-        let tmp = file.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(error)?).map_err(error)?;
-        fs::rename(tmp, file).map_err(error)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self).map_err(error)?;
+        quicklauncher::atomic_write(file, &bytes).map_err(error)
     }
-    fn publish(&self, file: &Path) -> Result<()> {
+    fn publish(&self, app: &AppHandle, file: &Path) -> Result<()> {
         self.write(file)?;
         mark_changed();
+        if let Some(cancel) = app.try_state::<crate::ScanCancel>() {
+            cancel.cancel();
+        }
         Ok(())
     }
     fn move_project(&mut self, root: &Path, old: &str, key: &str, preserve_tools: bool) {
@@ -320,7 +320,7 @@ pub fn add_project(
     }
     data.hidden.remove(&project);
     data.added.insert(path);
-    data.publish(&file)?;
+    data.publish(&app, &file)?;
     if let Some(old) = previous.filter(|id| id != &key) {
         entries.remove(&old);
     }
@@ -353,7 +353,7 @@ pub fn remove_project(
     let file = file(&app)?;
     let mut data = Projects::load(&file)?;
     data.remove(&root, &key);
-    data.publish(&file)?;
+    data.publish(&app, &file)?;
     entries.retain(|_, j| j.module.project != key);
     Ok(())
 }
@@ -404,7 +404,7 @@ pub fn set_tools(
     let file = file(&app)?;
     let mut data = Projects::load(&file)?;
     data.set_tools(&key, tools)?;
-    data.publish(&file)
+    data.publish(&app, &file)
 }
 
 #[test]
@@ -592,7 +592,7 @@ pub async fn save_scan_settings(
         if revision != REVISION.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("项目配置已变化，请重试".into());
         }
-        data.publish(&file)?;
+        data.publish(&app, &file)?;
         Ok(settings)
     })
     .await

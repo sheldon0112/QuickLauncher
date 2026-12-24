@@ -79,6 +79,16 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
         }
         return Err(format!("端口 {port} 不可用：{e}"));
     }
+    if let Err(e) = TcpListener::bind(("::1", port))
+        && e.kind() == io::ErrorKind::AddrInUse
+    {
+        if let Some(child) = owner
+            && child.owns_port_listeners(port)
+        {
+            return Ok(());
+        }
+        return Err(format!("端口 {port} 不可用：{e}"));
+    }
     Ok(())
 }
 
@@ -265,5 +275,14 @@ mod tests {
         job.instance = None;
         job.pending = None;
         assert!(!job.reserves(9080) && !job.reserves(9090));
+    }
+
+    #[test]
+    fn check_port_rejects_ipv6_loopback_conflict() {
+        let Ok(listener) = TcpListener::bind(("::1", 0)) else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        assert!(check_port(port, None).is_err());
     }
 }

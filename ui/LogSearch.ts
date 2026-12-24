@@ -1,6 +1,7 @@
 import { computed, ref, nextTick, watch, type Ref } from "vue";
+import type { LogRow } from "./modules";
 export function useLogSearch(
-  lines: Ref<string[]>,
+  lines: Ref<LogRow[]>,
   log: Ref<HTMLElement | undefined>,
 ) {
   const searching = ref(false),
@@ -15,7 +16,7 @@ export function useLogSearch(
     );
     const rows = term.value
       ? lines.value.map((line) =>
-          line
+          line.text
             .split(pattern)
             .map((text, i) => ({ text, id: i % 2 ? ++count : 0 })),
         )

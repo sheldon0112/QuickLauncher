@@ -24,7 +24,13 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn load(config: &Projects, root: &Path, file: &Path, cached: bool) -> Self {
+    pub fn load_with_cancel(
+        config: &Projects,
+        root: &Path,
+        file: &Path,
+        cached: bool,
+        is_cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Self {
         let settings = config.settings(root);
         let roots: BTreeSet<_> = settings
             .roots
@@ -61,6 +67,9 @@ impl Catalog {
             }
         } else {
             for base in &roots {
+                if is_cancelled() {
+                    break;
+                }
                 if !base.is_absolute()
                     || quicklauncher::canonicalize_clean(base).as_ref().ok() != Some(base)
                     || !base.is_dir()
@@ -72,11 +81,22 @@ impl Catalog {
                     ));
                     continue;
                 }
-                let (found, issues) =
-                    quicklauncher::discover_visible(base, |path| config.visible(root, path));
+                let (found, issues) = quicklauncher::discover_visible_with_cancel(
+                    base,
+                    |path| config.visible(root, path),
+                    is_cancelled,
+                );
                 paths.extend(found);
                 warnings.extend(issues);
             }
+        }
+        if is_cancelled() {
+            return Self {
+                modules: HashMap::new(),
+                warnings: Vec::new(),
+                settings,
+                cache: None,
+            };
         }
         let discovered = paths.clone();
         config.merge(root, &mut paths, &mut warnings);
@@ -137,10 +157,8 @@ impl Catalog {
             return Ok(());
         };
         let path = file.with_file_name("scan-cache.json");
-        let tmp = path.with_extension("tmp");
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&tmp, serde_json::to_vec(cache)?)?;
-        fs::rename(tmp, path)
+        let bytes = serde_json::to_vec(cache)?;
+        quicklauncher::atomic_write(&path, &bytes)
     }
 }
 
