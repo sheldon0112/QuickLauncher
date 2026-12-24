@@ -171,7 +171,11 @@ impl Projects {
         self.added.contains(path) && !path.starts_with(root) && self.custom_root(path).is_none()
     }
 
-    fn set_tools(&mut self, key: &str, mut t: Toolchain) -> Result<()> {
+    fn set_tools(
+        &mut self,
+        key: &str,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] mut t: Toolchain,
+    ) -> Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(jdk) = &mut t.jdk
             && jdk.join("Contents/Home/bin/javac").is_file()
