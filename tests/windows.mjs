@@ -51,6 +51,16 @@ async function windowFor(t, scenario) {
     window.calls = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (cmd, a) => {
+        if (cmd === "check_update") {
+          window.checks = (window.checks || 0) + 1;
+          if (s === "latest" && window.checks === 1) await new Promise((r) => (window.finish = r));
+          if (s === "offline") throw "网络不可用";
+          return ["0.2.0", s === "update" ? "0.3.0" : null];
+        }
+        if (cmd === "install_update") {
+          window.calls.push([cmd, a]);
+          throw "请先停止所有服务";
+        }
         if (cmd === "scan") {
           const result = { settings: structuredClone(settings), default_root: "/default", warnings: structuredClone(warnings) };
           const cached = ["First", "Second"].map((name) => ({
@@ -383,4 +393,37 @@ test("快捷窗口缓存目标被刷新移除后，回车不能启动另一模�
   await p.locator("input").press("ArrowDown");
   await p.locator("input").press("Enter");
   assert.equal(await p.evaluate(() => window.calls[0][1].id), "Demo/Bidder");
+});
+test("启动检查仅提示，确认后才安装，失败可以重试", async (t) => {
+  const p = await windowFor(t, "update");
+  const install = p.getByText("下载、安装并重启");
+  await install.waitFor();
+  await p.getByTitle("关闭更新提示").click();
+  await p.getByRole("button", { name: "查看新版本" }).click();
+  await install.waitFor();
+  assert.deepEqual(await p.evaluate(() => [window.checks, window.calls]), [1, []]);
+  await install.click();
+  await p.getByText(/更新失败：请先停止所有服务/).waitFor();
+  assert.deepEqual(await p.evaluate(() => window.calls), [["install_update", {version: "0.3.0"}]]);
+  assert.ok(await install.isEnabled());
+});
+test("断网时启动静默，手动检查显示错误", async (t) => {
+  const p = await windowFor(t, "offline");
+  await p.waitForFunction(() => window.checks === 1);
+  assert.equal(await p.getByText(/网络不可用/).count(), 0);
+  assert.equal(await p.locator("header button").count(), 0);
+  await p.locator("header").click({ button: "right" });
+  await p.getByRole("button", { name: "检查更新" }).click();
+  await p.getByText(/检查失败：网络不可用/).waitFor();
+});
+test("检查中和已是最新版时隐藏更新图标，标题菜单可复查", async (t) => {
+  const p = await windowFor(t, "latest");
+  await p.waitForFunction(() => window.checks === 1);
+  const icon = p.locator("header button");
+  assert.equal(await icon.count(), 0);
+  await p.evaluate(() => window.finish());
+  await p.locator("header").click({ button: "right" });
+  await p.getByRole("button", { name: "检查更新" }).click();
+  await p.getByText("v0.2.0 已是最新版").waitFor();
+  assert.equal(await icon.count(), 0);
 });

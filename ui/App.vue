@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import UpdateControl from "./UpdateControl.vue";
 import { ref, computed, nextTick, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -209,12 +210,13 @@ function settingsSaved(next: ScanSettings) {
 }
 const log = ref<HTMLElement>(),
   follow = ref(true);
-const menu = ref<{ kind: "project" | "log"; key: string; x: number; y: number }>();
+const updates = ref<InstanceType<typeof UpdateControl>>();
+const menu = ref<{ kind: "project" | "log" | "update"; key: string; x: number; y: number }>();
 const dialog = ref<{ mode: "add" | "edit" | "remove"; key: string }>();
-function context(e: MouseEvent, projectKey?: string) {
+function context(e: MouseEvent, kind: "project" | "log" | "update", projectKey?: string) {
   if (projectKey && loading.value) return;
   menu.value = {
-    kind: projectKey ? "project" : "log",
+    kind,
     key: projectKey ?? current.value,
     x: Math.min(e.clientX, innerWidth - 184),
     y: Math.min(e.clientY, innerHeight - (projectKey ? 94 : 56)),
@@ -380,7 +382,14 @@ setInterval(() => {
       @contextmenu.prevent
     >
       <button
-        v-if="menu.kind === 'log'"
+        v-if="menu.kind === 'update'"
+        :disabled="updates?.busy"
+        @click="menu = undefined; updates?.check(true)"
+      >
+        <RefreshCw />检查更新
+      </button>
+      <button
+        v-else-if="menu.kind === 'log'"
         :disabled="busy.has(menu.key)"
         @click="clearLog(menu.key)"
       >
@@ -394,7 +403,7 @@ setInterval(() => {
       </template>
     </div>
     <aside>
-      <header><img :src="logo" width="35" />QuickLauncher</header>
+      <UpdateControl ref="updates" @contextmenu="context($event, 'update')"><img :src="logo" width="35" />QuickLauncher</UpdateControl>
       <label class="search"
         ><Search /><input
           v-model="query"
@@ -427,7 +436,7 @@ setInterval(() => {
             :title="p"
             :class="{ selected: project === p }"
             @click="choose(p)"
-            @contextmenu.prevent="context($event, p)"
+            @contextmenu.prevent="context($event, 'project', p)"
           >
             <Star v-if="favorites.includes(p)" fill="currentColor" /><Folder
               v-else
@@ -644,7 +653,7 @@ setInterval(() => {
             class="output"
             ref="log"
             @scroll="updateFollow"
-            @contextmenu.prevent="context($event)"
+            @contextmenu.prevent="context($event, 'log')"
           >
             <div v-if="!lines.length" class="empty">
               <Terminal />等待应用输出

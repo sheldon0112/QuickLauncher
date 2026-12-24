@@ -4,6 +4,7 @@ mod diagnostics;
 mod process;
 mod projects;
 mod tools;
+mod updates;
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -305,6 +306,7 @@ async fn action(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(desktop::setup)
         .on_window_event(desktop::window_event)
@@ -313,6 +315,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             scan,
             diagnostics::scan_action,
+            updates::check_update,
+            updates::install_update,
             snapshot,
             action,
             tools::tool_options,
@@ -336,6 +340,11 @@ fn main() {
                 }
             ) {
                 desktop::show(app, "main");
+            }
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
+                && updates::installing()
+            {
+                api.prevent_exit();
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 process::shutdown(&app.state::<Jobs>());

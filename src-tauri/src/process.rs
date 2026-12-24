@@ -263,6 +263,34 @@ pub fn perform(
     j.busy = false;
     result
 }
+pub fn ensure_idle(jobs: &Jobs) -> Result<()> {
+    if jobs.lock().unwrap().values_mut().any(|job| {
+        job.refresh();
+        job.active()
+    }) {
+        return Err("请先停止所有服务，再安装更新".into());
+    }
+    Ok(())
+}
+
+pub fn install_if_idle(jobs: &Jobs, install: impl FnOnce() -> Result<()>) -> Result<()> {
+    {
+        let mut closing = CLOSING
+            .try_write()
+            .map_err(|_| "服务正在操作，请稍后重试")?;
+        if *closing {
+            return Err("应用正在退出".into());
+        }
+        ensure_idle(jobs)?;
+        *closing = true;
+    }
+    let result = install();
+    if result.is_err() {
+        *CLOSING.write().unwrap() = false;
+    }
+    result
+}
+
 pub fn shutdown(jobs: &Jobs) {
     *CLOSING.write().unwrap() = true;
     let entries = std::mem::take(&mut *jobs.lock().unwrap());
@@ -378,6 +406,38 @@ time.sleep(10)"#,
             pending: None,
             output: Default::default(),
         }
+    }
+
+    #[test]
+    fn update_requires_idle_jobs() {
+        let mut job = test_job("Demo", Default::default(), None);
+        job.busy = true;
+        let jobs = Jobs::new([("Demo".into(), job)].into());
+        assert!(ensure_idle(&jobs).is_err());
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        {
+            let mut jobs = jobs.lock().unwrap();
+            let job = jobs.get_mut("Demo").unwrap();
+            job.busy = false;
+            job.child = Some(child);
+        }
+        let blocked = ensure_idle(&jobs).is_err();
+        child = jobs
+            .lock()
+            .unwrap()
+            .get_mut("Demo")
+            .unwrap()
+            .child
+            .take()
+            .unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(blocked);
+        assert!(ensure_idle(&jobs).is_ok());
     }
 
     #[test]

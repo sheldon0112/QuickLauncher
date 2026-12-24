@@ -6,15 +6,23 @@ QuickLauncher 在 Mac 上发现 IDEA 的 Maven 启动配置，支持从桌面或
 
 ## 下载并安装 macOS 桌面版
 
-[下载 v0.1.0 DMG（Apple 芯片）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.1.0/QuickLauncher_0.1.0_aarch64.dmg) · [查看最新版本](https://github.com/sheldon0112/QuickLauncher/releases/latest)
+[下载 v0.2.0 DMG（Apple 芯片）](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.0/QuickLauncher_0.2.0_aarch64.dmg) · [查看最新版本](https://github.com/sheldon0112/QuickLauncher/releases/latest)
 
 当前安装包仅支持 Apple 芯片 Mac。启动 Java 项目还需要本机安装 JDK 和 Maven。
 
-1. 下载 DMG 和同一版本的 [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.1.0/QuickLauncher_0.1.0_aarch64.dmg.sha256)。在下载目录运行 `shasum -a 256 -c QuickLauncher_0.1.0_aarch64.dmg.sha256`，确认结果为 `OK`。
+1. 下载 DMG 和同一版本的 [SHA-256 校验文件](https://github.com/sheldon0112/QuickLauncher/releases/download/v0.2.0/QuickLauncher_0.2.0_aarch64.dmg.sha256)。在下载目录运行 `shasum -a 256 -c QuickLauncher_0.2.0_aarch64.dmg.sha256`，确认结果为 `OK`。
 2. 双击 DMG，将 QuickLauncher 拖到「应用程序」。升级前先停止服务并从菜单栏退出旧版。若旧版位于 `~/Applications`，请拖到该目录替换，避免安装两份。
 3. 推出磁盘映像，从安装目录打开 QuickLauncher。进入「扫描管理」设置项目目录，右键项目选择「编辑项目」配置 JDK 和 Maven。
 
-v0.1.0 使用临时签名，未经 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和校验结果。确认信任后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+v0.2.0 使用临时签名，未经 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和校验结果。确认信任后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+
+### 检查和安装更新
+
+从桌面版 v0.2.0 起，每次打开应用时会在后台检查 GitHub Releases 的最新正式版。仅发现新版时，左上角 QuickLauncher 旁才会出现下载图标。点击图标可重新查看更新提示。右键点击 QuickLauncher 标题，选择「检查更新」可手动检查。自动检查失败不会打断启动，手动检查会显示错误。
+
+发现新版后，先停止所有服务，再点击「下载、安装并重启」。应用会校验更新包签名并在原位置替换自身。下载期间若有服务启动，安装会取消，服务继续运行。请从已安装的应用更新，勿直接在 DMG 内运行。
+
+v0.1.0 用户请手动下载安装上方的 v0.2.0 DMG。此后可在应用内升级，无需单独下载更新归档、签名文件或更新清单。
 
 ## 从源码运行命令行版
 

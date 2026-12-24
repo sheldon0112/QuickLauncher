@@ -1,6 +1,6 @@
 [package]
 name="quicklauncher-desktop"
-version="0.1.0"
+version="0.2.0"
 edition="2024"
 [build-dependencies]
 tauri-build= { version = "2", features = [] }
@@ -13,5 +13,10 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2.9.0"
 serde_json = "1.0.157"
 
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+semver = "1"
+
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tempfile = "3.27.0"

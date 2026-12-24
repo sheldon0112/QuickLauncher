@@ -4,6 +4,7 @@
   "scripts": {
     "build": "vue-tsc --noEmit && vite build",
     "app": "tauri build --bundles app",
+    "app:update": "node scripts/update-package.mjs",
     "test:ui": "npm run build && node --test tests/windows.mjs"
   },
   "dependencies": {

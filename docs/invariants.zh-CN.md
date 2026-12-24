@@ -75,3 +75,11 @@ git diff --cached --check
 - 打包后核对实际打开的路径。可用 `codesign --verify --deep --strict src-tauri/target/release/bundle/macos/QuickLauncher.app` 检查本地签名。Apple 公证需另行核实。
 
 参考 [desktop-cc-gui 工程验证指南](https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/385764b61f3aa4eec0ab763e01dc8374895cacb4/docs/invariants.zh-CN.md)。
+
+## 自动更新与发布验证
+
+- 快捷窗口在下载期间启动服务时，安装必须取消。停止服务后可重试。不得在服务操作或更新期间长时间持有服务表锁。
+- 旧版、同版本和预发布版不提示安装。若确认后最新标签发生变化、签名绑定的版本与清单不符或归档被修改，禁止重启。
+- 发布 Apple 芯片版时同步修改 `src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号并更新锁文件。使用原始签名密钥对 `~/.tauri/quicklauncher.key` 和对应的 `.pub` 文件，私钥只允许所有者读取和写入，需单独安全备份。禁止提交或上传私钥。普通开发使用 `npm run app`，无需私钥。
+- 执行 `npm run app:update`，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored`。联网测试读取 GitHub 公开版本，安装测试使用回环地址和临时应用副本，检查版本签名、篡改拒绝与正常替换。
+- 获得发布授权后，在同一份 `v<版本号>` GitHub Release 草稿中上传 `src-tauri/target/release/bundle/macos/` 下的 `latest.json`、`QuickLauncher.app.tar.gz` 和 `QuickLauncher.app.tar.gz.sig`，以及手动下载安装用的 DMG 和校验文件。确认附件齐全再发布为最新正式版。发布后使用上一版在独立安装目录验证升级与重启。

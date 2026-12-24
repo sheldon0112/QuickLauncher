@@ -45,3 +45,7 @@
 | 快捷窗口打开 | `ui/Quick.vue`、`src-tauri/src/desktop.rs` | 已登记模块、运行状态、主题和别名 |
 
 参考 [desktop-cc-gui 界面规范](https://github.com/zhukunpenglinyutong/desktop-cc-gui/blob/385764b61f3aa4eec0ab763e01dc8374895cacb4/docs/ui-ux-spec.zh-CN.md)。
+
+## 应用更新
+
+主窗口左上角标题的右键菜单提供「检查更新」。仅发现新版时显示下载图标，点击可重新展示提示。检查中、已是最新版或检查失败时隐藏图标。快捷窗口不重复请求。启动检查静默处理无更新和网络错误，手动检查显示结果。发现新版时展示版本号及「下载、安装并重启」，关闭提示后可再次检查。下载和安装期间禁用重复操作，失败保留提示与重试入口。运行中的服务由用户主动停止。
