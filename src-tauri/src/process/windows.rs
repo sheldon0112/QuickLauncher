@@ -309,12 +309,19 @@ mod tests {
         let mut cmd = Command::new("cmd.exe");
         cmd.args([
             "/C",
-            "powershell -NoProfile -Command \"$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,0);$l.Start();[Console]::Out.WriteLine($l.LocalEndpoint.Port);[Console]::Out.Flush();Start-Sleep -Seconds 15\"",
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,0);$l.Start();[Console]::Out.WriteLine($l.LocalEndpoint.Port);[Console]::Out.Flush();Start-Sleep -Seconds 15",
         ]);
         let (mut proc, stdout, _) = ManagedProcess::spawn_piped(cmd).unwrap();
         let mut line = String::new();
         BufReader::new(stdout).read_line(&mut line).unwrap();
-        let port: u16 = line.trim().parse().unwrap();
+        let port: u16 = line
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .parse()
+            .unwrap_or_else(|e| panic!("解析端口失败（输出={line:?}）：{e}"));
 
         let foreign = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let foreign_port = foreign.local_addr().unwrap().port();

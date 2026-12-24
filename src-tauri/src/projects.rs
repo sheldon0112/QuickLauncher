@@ -550,7 +550,7 @@ fn multiple_scan_roots() {
     let entries = jobs.lock().unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.contains_key("same/web"));
-    let custom = other.join("same/web");
+    let custom = other.join("same").join("web");
     let key = other.join("same").to_string_lossy().into_owned();
     assert_eq!(entries[custom.to_str().unwrap()].module.project, key);
     assert_eq!(entries["same/web"].module.project, "same");
