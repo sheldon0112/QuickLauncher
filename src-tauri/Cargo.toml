@@ -12,3 +12,6 @@ quicklauncher= {path=".."}
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2.9.0"
 serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,24 +1,25 @@
+mod catalog;
 mod desktop;
+mod diagnostics;
+mod process;
 mod projects;
 mod tools;
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
-    fs,
     io::{BufRead, BufReader, Read},
-    net::TcpListener,
-    os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 use tauri::{Manager, State};
 type Result<T> = std::result::Result<T, String>;
 type Jobs = Mutex<HashMap<String, Job>>;
 #[derive(Clone, Serialize)]
 struct Module {
+    project: String,
+    editable: bool,
     id: String,
     port: Option<u16>,
 }
@@ -28,11 +29,24 @@ struct Output {
     ready: bool,
     url: Option<String>,
     failed: bool,
+    stop_failed: bool,
+    process_issue: Option<&'static str>,
+}
+impl Output {
+    fn push_line(&mut self, line: String) {
+        if self.lines.len() >= 600 {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
 }
 struct Job {
     module: Module,
     path: PathBuf,
     child: Option<Child>,
+    busy: bool,
+    instance: Option<u64>,
+    pending: Option<u16>,
     output: Arc<Mutex<Output>>,
 }
 fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
@@ -55,83 +69,102 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
             if line.contains("BUILD FAILURE") || line.contains("startup failed") {
                 out.failed = true;
             }
-            if out.lines.len() >= 600 {
-                out.lines.pop_front();
-            }
-            out.lines.push_back(line.chars().take(3000).collect());
+            out.push_line(line.chars().take(3000).collect());
         }
     });
-}
-impl Job {
-    fn refresh(&mut self) {
-        if let Some(c) = self.child.as_mut()
-            && let Ok(Some(status)) = c.try_wait()
-        {
-            self.child = None;
-            let mut out = self.output.lock().unwrap();
-            out.failed |= !status.success();
-            out.lines.push_back(format!("进程已退出 · {status}"));
-        }
-    }
-    fn stop(&mut self) {
-        self.refresh();
-        if let Some(mut c) = self.child.take() {
-            // 子进程单独建组，负 PID 只作用于本次启动的进程组。
-            unsafe {
-                libc::kill(-(c.id() as i32), libc::SIGTERM);
-            }
-            for _ in 0..50 {
-                if matches!(c.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            if matches!(c.try_wait(), Ok(None)) {
-                unsafe {
-                    libc::kill(-(c.id() as i32), libc::SIGKILL);
-                }
-                let _ = c.wait();
-            }
-            self.output
-                .lock()
-                .unwrap()
-                .lines
-                .push_back("已停止服务".into());
-        }
-    }
 }
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+#[derive(Serialize)]
+struct Scan {
+    modules: Vec<Module>,
+    warnings: Vec<diagnostics::Notice>,
+    settings: projects::Settings,
+    default_root: PathBuf,
+}
 #[tauri::command]
-async fn scan(app: tauri::AppHandle, jobs: State<'_, Jobs>) -> Result<Vec<Module>> {
-    let root = quicklauncher::root().map_err(error)?;
-    let mut paths = quicklauncher::scan(&root).map_err(error)?;
+async fn scan(app: tauri::AppHandle, cached: Option<bool>) -> Result<Scan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = quicklauncher::desktop_root().map_err(error)?;
+        let jobs = app.state::<Jobs>();
+        let (warnings, settings) = load_catalog(
+            &jobs,
+            &root,
+            &projects::file(&app)?,
+            &app.state::<diagnostics::Report>(),
+            cached.unwrap_or(false),
+        )?;
+        Ok(Scan {
+            modules: modules(jobs),
+            warnings,
+            settings,
+            default_root: root,
+        })
+    })
+    .await
+    .map_err(error)?
+}
+#[cfg(test)]
+fn collect(
+    jobs: &Jobs,
+    root: &std::path::Path,
+    file: &std::path::Path,
+    report: &diagnostics::Report,
+) -> Result<Vec<diagnostics::Notice>> {
+    load_catalog(jobs, root, file, report, false).map(|(warnings, _)| warnings)
+}
+
+fn load_catalog(
+    jobs: &Jobs,
+    root: &std::path::Path,
+    file: &std::path::Path,
+    report: &diagnostics::Report,
+    cached: bool,
+) -> Result<(Vec<diagnostics::Notice>, projects::Settings)> {
+    use std::sync::atomic::Ordering;
+    let revision = projects::REVISION.load(Ordering::SeqCst);
+    let config = projects::Projects::load(file).map_err(|e| format!("{}：{e}", file.display()))?;
+    let mut catalog = catalog::Catalog::load(&config, root, file, cached);
+    if revision != projects::REVISION.load(Ordering::SeqCst) {
+        return Err("项目配置已变化，请重新扫描".into());
+    }
+    if let Err(e) = catalog.save(file) {
+        catalog.warnings.push(quicklauncher::Diagnostic::new(
+            file.with_file_name("scan-cache.json"),
+            "项目缓存写入失败",
+            e,
+        ));
+    }
+    let candidates = catalog.modules;
+    let warnings = catalog.warnings;
+    let warnings = diagnostics::notices(root, &config, warnings);
     let mut entries = jobs.lock().unwrap();
-    projects::merge(&app, &root, &mut paths)?;
-    entries.retain(|_, j| j.child.is_some() || paths.contains(&j.path));
-    for path in paths {
-        let id = projects::id(&root, &path);
-        let xml = fs::read_to_string(path.join("pom.xml")).map_err(error)?;
-        let port = xml
-            .split_once("<maven.tomcat.port>")
-            .and_then(|(_, s)| s.split('<').next()?.trim().parse().ok());
-        let module = Module {
-            id: id.clone(),
-            port,
-        };
+    if revision != projects::REVISION.load(Ordering::SeqCst) {
+        return Err("项目配置已变化，请重新扫描".into());
+    }
+    entries.retain(|id, j| j.active() || candidates.contains_key(id));
+    for (id, (module, path)) in candidates {
         entries
             .entry(id)
-            .and_modify(|j| j.module = module.clone())
+            .and_modify(|j| {
+                if !j.active() {
+                    j.module = module.clone();
+                    j.path = path.clone();
+                }
+            })
             .or_insert(Job {
                 module,
                 path,
                 child: None,
+                busy: false,
+                instance: None,
+                pending: None,
                 output: Default::default(),
             });
     }
-    drop(entries);
-    Ok(modules(jobs))
+    *report.lock().unwrap() = warnings.clone();
+    Ok((warnings, catalog.settings))
 }
 #[tauri::command]
 fn modules(jobs: State<'_, Jobs>) -> Vec<Module> {
@@ -146,19 +179,44 @@ fn modules(jobs: State<'_, Jobs>) -> Vec<Module> {
 }
 #[derive(Serialize)]
 struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<Vec<Module>>,
+    ports: HashMap<String, Option<u16>>,
+    instances: HashMap<String, u64>,
     states: HashMap<String, String>,
     lines: Vec<String>,
 }
 #[tauri::command]
 async fn snapshot(jobs: State<'_, Jobs>, id: String) -> Result<Snapshot> {
+    Ok(read_snapshot(&jobs, &id))
+}
+fn read_snapshot(jobs: &Jobs, id: &str) -> Snapshot {
     let mut data = Snapshot {
+        catalog: id.is_empty().then(Vec::new),
+        ports: HashMap::new(),
+        instances: HashMap::new(),
         states: HashMap::new(),
         lines: vec![],
     };
     for (key, j) in jobs.lock().unwrap().iter_mut() {
         j.refresh();
         let out = j.output.lock().unwrap();
-        let status = if out.failed && j.child.is_some() {
+        if let Some(list) = data.catalog.as_mut() {
+            list.push(j.module.clone());
+        }
+        data.ports.insert(key.clone(), j.module.port);
+        if !j.busy
+            && let Some(instance) = j.instance
+        {
+            data.instances.insert(key.clone(), instance);
+        }
+        let status = if j.busy {
+            "处理中"
+        } else if out.stop_failed && j.child.is_some() {
+            "停止失败"
+        } else if let Some(issue) = out.process_issue {
+            issue
+        } else if out.failed && j.child.is_some() {
             "启动异常"
         } else if out.failed {
             "异常"
@@ -170,97 +228,79 @@ async fn snapshot(jobs: State<'_, Jobs>, id: String) -> Result<Snapshot> {
             "启动中"
         };
         data.states.insert(key.clone(), status.into());
-        if *key == id {
+        if key == id {
             data.lines = out.lines.iter().cloned().collect();
         }
     }
-    Ok(data)
+    if let Some(list) = data.catalog.as_mut() {
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    data
 }
 #[tauri::command]
 async fn action(
     app: tauri::AppHandle,
-    jobs: State<'_, Jobs>,
     id: String,
     op: String,
+    instance: Option<u64>,
 ) -> Result<()> {
-    let mut entries = jobs.lock().unwrap();
-    let mut ports = Vec::new();
-    for (key, item) in entries.iter_mut() {
-        item.refresh();
-        if key != &id && item.child.is_some() {
-            ports.extend(item.module.port);
+    tauri::async_runtime::spawn_blocking(move || {
+        let jobs = app.state::<Jobs>();
+        if matches!(op.as_str(), "start" | "stop" | "restart") {
+            return process::perform(&jobs, &id, &op, instance, || {
+                let project = jobs
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .ok_or("请重新扫描项目")?
+                    .module
+                    .project
+                    .clone();
+                Ok(projects::configured(&app)?
+                    .remove(&project)
+                    .unwrap_or_default())
+            });
         }
-    }
-    let j = entries.get_mut(&id).ok_or("请重新扫描项目")?;
-    match op.as_str() {
-        "stop" => j.stop(),
-        "start" | "restart" => {
-            let tools = projects::configured(&app)?
-                .remove(projects::group(&id))
-                .unwrap_or_default();
-            let mut cmd = quicklauncher::module_command(&j.path, &tools).map_err(error)?;
-            if op == "restart" {
-                j.stop();
+        let (path, output) = {
+            let entries = jobs.lock().unwrap();
+            let j = entries.get(&id).ok_or("请重新扫描项目")?;
+            (j.path.clone(), j.output.clone())
+        };
+        let mut cmd = Command::new("/usr/bin/open");
+        match op.as_str() {
+            "idea" => {
+                cmd.args(["-a", "IntelliJ IDEA"]).arg(
+                    path.ancestors()
+                        .find(|p| p.join(".idea").is_dir())
+                        .unwrap_or(&path),
+                );
             }
-            if j.child.is_some() {
-                return Err("应用已启动".into());
+            "folder" => {
+                cmd.arg(path);
             }
-            if let Some(port) = j.module.port
-                && (ports.contains(&port) || TcpListener::bind(("127.0.0.1", port)).is_err())
-            {
-                return Err(format!("端口 {port} 已被占用"));
+            "browser" => {
+                cmd.arg(
+                    output
+                        .lock()
+                        .unwrap()
+                        .url
+                        .clone()
+                        .ok_or("未识别到 Tomcat 地址")?,
+                );
             }
-
-            let mut child = cmd
-                .process_group(0)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(error)?;
-            j.output = Default::default();
-            let (jdk, maven) = tools.paths().map_err(error)?;
-            j.output.lock().unwrap().lines.push_back(format!(
-                "JDK {}  ·  Maven {}",
-                jdk.display(),
-                maven.display()
-            ));
-            pump(child.stdout.take().unwrap(), j.output.clone());
-            pump(child.stderr.take().unwrap(), j.output.clone());
-            j.child = Some(child);
+            "clear" => {
+                output.lock().unwrap().lines.clear();
+                return Ok(());
+            }
+            _ => return Err("未知操作".into()),
         }
-        "idea" | "folder" => {
-            let mut cmd = Command::new("/usr/bin/open");
-            if op == "idea" {
-                cmd.args(["-a", "IntelliJ IDEA"]);
-            }
-            let dir = j
-                .path
-                .ancestors()
-                .find(|p| p.join(".idea").is_dir())
-                .unwrap_or(&j.path);
-            if !cmd
-                .arg(if op == "idea" { dir } else { &j.path })
-                .status()
-                .map_err(error)?
-                .success()
-            {
-                return Err("打开失败".into());
-            }
+        if !cmd.status().map_err(error)?.success() {
+            return Err("打开失败".into());
         }
-        "browser" => {
-            let out = j.output.lock().unwrap();
-            let url = out.url.as_ref().ok_or("未识别到 Tomcat 地址")?;
-            Command::new("/usr/bin/open")
-                .arg(url)
-                .spawn()
-                .map_err(error)?
-                .wait()
-                .map_err(error)?;
-        }
-        "clear" => j.output.lock().unwrap().lines.clear(),
-        _ => return Err("未知操作".into()),
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(error)?
 }
 fn main() {
     tauri::Builder::default()
@@ -269,8 +309,10 @@ fn main() {
         .setup(desktop::setup)
         .on_window_event(desktop::window_event)
         .manage(Jobs::default())
+        .manage(diagnostics::Report::default())
         .invoke_handler(tauri::generate_handler![
             scan,
+            diagnostics::scan_action,
             snapshot,
             action,
             tools::tool_options,
@@ -278,6 +320,7 @@ fn main() {
             projects::add_project,
             projects::remove_project,
             projects::pick_folder,
+            projects::save_scan_settings,
             desktop::dismiss,
             desktop::quick,
             modules
@@ -295,9 +338,7 @@ fn main() {
                 desktop::show(app, "main");
             }
             if matches!(event, tauri::RunEvent::Exit) {
-                for job in app.state::<Jobs>().lock().unwrap().values_mut() {
-                    job.stop();
-                }
+                process::shutdown(&app.state::<Jobs>());
             }
         });
 }

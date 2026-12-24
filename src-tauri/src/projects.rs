@@ -1,4 +1,5 @@
-use crate::{Result, error};
+use crate::{Result, diagnostics::Key, error};
+use quicklauncher::Diagnostic;
 use quicklauncher::toolchain::Toolchain;
 use std::collections::BTreeMap;
 use std::{
@@ -14,6 +15,7 @@ pub async fn pick_folder(app: AppHandle, kind: Option<String>) -> Result<Option<
     app.dialog()
         .file()
         .set_title(match kind.as_deref() {
+            Some("scan") => "选择用于发现 IDEA 项目的工作目录",
             Some("jdk") => "选择 JDK 目录或 Contents/Home",
             Some("maven") => "选择包含 bin/mvn 的 Maven 目录",
             _ => "选择包含 pom.xml 的 Maven 应用目录",
@@ -22,15 +24,32 @@ pub async fn pick_folder(app: AppHandle, kind: Option<String>) -> Result<Option<
         .map(|p| p.into_path().map_err(error))
         .transpose()
 }
-fn file(app: &AppHandle) -> Result<PathBuf> {
+pub fn file(app: &AppHandle) -> Result<PathBuf> {
     Ok(app
         .path()
         .app_data_dir()
         .map_err(error)?
         .join("projects.json"))
 }
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanRoot {
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub roots: Vec<ScanRoot>,
+    pub auto_scan: bool,
+}
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Projects {
+pub(crate) struct Projects {
+    #[serde(default)]
+    roots: Option<Vec<ScanRoot>>,
+    #[serde(default)]
+    auto_scan: Option<bool>,
+    #[serde(default)]
+    pub ignored: BTreeSet<Key>,
     added: BTreeSet<PathBuf>,
     hidden: BTreeSet<String>,
     #[serde(default)]
@@ -44,6 +63,61 @@ pub fn group(id: &str) -> &str {
     }
 }
 impl Projects {
+    pub fn settings(&self, root: &Path) -> Settings {
+        Settings {
+            roots: self.roots.clone().unwrap_or_else(|| {
+                vec![ScanRoot {
+                    path: root.into(),
+                    enabled: true,
+                }]
+            }),
+            auto_scan: self.auto_scan.unwrap_or(true),
+        }
+    }
+    fn configure(&mut self, root: &Path, mut settings: Settings) -> Result<Settings> {
+        let previous = self.settings(root);
+        let mut seen = BTreeSet::new();
+        for item in &mut settings.roots {
+            if !item.path.is_absolute() {
+                return Err("扫描目录必须为绝对路径".into());
+            }
+            if item.path.is_dir() {
+                item.path = item.path.canonicalize().map_err(error)?;
+            } else if item.path != root && !previous.roots.iter().any(|old| old.path == item.path) {
+                return Err(format!("目录不存在或不可访问：{}", item.path.display()));
+            }
+            if !seen.insert(item.path.clone()) {
+                return Err(format!("扫描目录重复：{}", item.path.display()));
+            }
+        }
+        self.roots = Some(settings.roots.clone());
+        self.auto_scan = Some(settings.auto_scan);
+        Ok(settings)
+    }
+    // 默认工作区继续使用原有相对键，其他工作区按一级目录的绝对路径隔离同名项目。
+    pub fn project(&self, root: &Path, path: &Path) -> String {
+        if path.starts_with(root) {
+            return group(&id(root, path)).into();
+        }
+        if let Some(base) = self.custom_root(path)
+            && let Some(first) = path.strip_prefix(base).ok().and_then(|p| p.iter().next())
+        {
+            return base.join(first).to_string_lossy().into_owned();
+        }
+        path.to_string_lossy().into_owned()
+    }
+    fn custom_root(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .as_ref()?
+            .iter()
+            .filter(|r| r.enabled && path.starts_with(&r.path))
+            .map(|r| r.path.as_path())
+            .max_by_key(|p| p.components().count())
+    }
+    pub fn editable(&self, root: &Path, path: &Path) -> bool {
+        self.added.contains(path) && !path.starts_with(root) && self.custom_root(path).is_none()
+    }
+
     fn set_tools(&mut self, key: &str, mut t: Toolchain) -> Result<()> {
         if let Some(jdk) = &mut t.jdk
             && jdk.join("Contents/Home/bin/javac").is_file()
@@ -59,7 +133,7 @@ impl Projects {
         Ok(())
     }
 
-    fn load(file: &Path) -> Result<Self> {
+    pub fn load(file: &Path) -> Result<Self> {
         let bytes = match fs::read(file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -74,31 +148,71 @@ impl Projects {
         }
         serde_json::from_slice(&bytes).map_err(error)
     }
-    fn write(&self, file: &Path) -> Result<()> {
+    pub(crate) fn write(&self, file: &Path) -> Result<()> {
         fs::create_dir_all(file.parent().unwrap()).map_err(error)?;
         let tmp = file.with_extension("tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(error)?).map_err(error)?;
-        fs::rename(tmp, file).map_err(error)
+        fs::rename(tmp, file).map_err(error)?;
+        Ok(())
+    }
+    fn publish(&self, file: &Path) -> Result<()> {
+        self.write(file)?;
+        mark_changed();
+        Ok(())
+    }
+    fn move_project(&mut self, root: &Path, old: &str, key: &str, preserve_tools: bool) {
+        let saved = self.tools.remove(old);
+        self.remove(root, old);
+        if preserve_tools && let Some(saved) = saved {
+            self.tools.insert(key.into(), saved);
+        }
     }
     fn remove(&mut self, root: &Path, key: &str) {
         self.tools.remove(key);
-        self.added.retain(|path| group(&id(root, path)) != key);
-        if !key.starts_with('/') {
+        let added = std::mem::take(&mut self.added);
+        self.added = added
+            .into_iter()
+            .filter(|path| self.project(root, path) != key)
+            .collect();
+        if !key.starts_with('/') || self.custom_root(Path::new(key)).is_some() {
             self.hidden.insert(key.into());
         }
     }
-    fn merge(self, root: &Path, paths: &mut BTreeSet<PathBuf>) {
-        paths.retain(|p| p.starts_with(root) && !self.hidden.contains(group(&id(root, p))));
-        paths.extend(
-            self.added.into_iter().filter(|p| {
-                p.join("pom.xml").is_file() && p.canonicalize().as_ref().ok() == Some(p)
-            }),
-        );
+    pub fn visible(&self, root: &Path, path: &Path) -> bool {
+        if self
+            .hidden
+            .iter()
+            .any(|k| k.starts_with('/') && path.starts_with(k))
+        {
+            return false;
+        }
+        let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.iter().next()) else {
+            return true;
+        };
+        !self.hidden.contains(name.to_string_lossy().as_ref())
     }
-}
-pub fn merge(app: &AppHandle, root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
-    Projects::load(&file(app)?)?.merge(root, paths);
-    Ok(())
+    pub fn merge(
+        &self,
+        root: &Path,
+        paths: &mut BTreeSet<PathBuf>,
+        warnings: &mut Vec<Diagnostic>,
+    ) {
+        paths.retain(|p| self.visible(root, p));
+        for path in &self.added {
+            if !self.visible(root, path) {
+                continue;
+            }
+            if path.join("pom.xml").is_file() && path.canonicalize().as_ref().ok() == Some(path) {
+                paths.insert(path.clone());
+            } else {
+                warnings.push(Diagnostic::new(
+                    path,
+                    "登记目录已变化或缺少 POM",
+                    "请检查目录及 pom.xml，必要时重新添加项目",
+                ));
+            }
+        }
+    }
 }
 pub fn id(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
@@ -124,28 +238,29 @@ pub fn add_project(
     previous: Option<String>,
     tools: Option<Toolchain>,
 ) -> Result<String> {
-    let root = quicklauncher::root().map_err(error)?;
+    let root = quicklauncher::desktop_root().map_err(error)?;
     let file = file(&app)?;
     let path = validate(&path)?;
     let key = id(&root, &path);
     let mut entries = jobs.lock().unwrap();
     let mut data = Projects::load(&file)?;
+    let project = data.project(&root, &path);
     if let Some(ref old) = previous {
-        if !old.starts_with('/') || !entries.contains_key(old) {
+        if !entries.get(old).is_some_and(|j| j.module.editable) {
             return Err("仅支持修改外部项目目录".into());
         }
-        if &key != old && entries.keys().any(|k| group(k) == group(&key)) {
+        if &key != old && entries.values().any(|j| j.module.project == project) {
             return Err("目标项目已存在".into());
         }
         ensure_stopped(&mut entries, old)?;
-        data.remove(&root, old);
+        data.move_project(&root, old, &project, tools.is_none());
     }
     if let Some(t) = tools {
-        data.set_tools(group(&key), t)?;
+        data.set_tools(&project, t)?;
     }
-    data.hidden.remove(group(&key));
+    data.hidden.remove(&project);
     data.added.insert(path);
-    data.write(&file)?;
+    data.publish(&file)?;
     if let Some(old) = previous.filter(|id| id != &key) {
         entries.remove(&old);
     }
@@ -155,9 +270,9 @@ fn ensure_stopped(
     entries: &mut std::collections::HashMap<String, crate::Job>,
     key: &str,
 ) -> Result<()> {
-    for (id, j) in entries.iter_mut().filter(|(id, _)| group(id) == key) {
+    for (id, j) in entries.iter_mut().filter(|(_, j)| j.module.project == key) {
         j.refresh();
-        if j.child.is_some() {
+        if j.active() {
             return Err(format!("请先停止正在运行的应用：{id}"));
         }
     }
@@ -169,17 +284,17 @@ pub fn remove_project(
     jobs: tauri::State<'_, crate::Jobs>,
     key: String,
 ) -> Result<()> {
-    let root = quicklauncher::root().map_err(error)?;
+    let root = quicklauncher::desktop_root().map_err(error)?;
     let mut entries = jobs.lock().unwrap();
-    if !entries.keys().any(|id| group(id) == key) {
+    if !entries.values().any(|j| j.module.project == key) {
         return Err("未找到该项目，请重新扫描".into());
     }
     ensure_stopped(&mut entries, &key)?;
     let file = file(&app)?;
     let mut data = Projects::load(&file)?;
     data.remove(&root, &key);
-    data.write(&file)?;
-    entries.retain(|id, _| group(id) != key);
+    data.publish(&file)?;
+    entries.retain(|_, j| j.module.project != key);
     Ok(())
 }
 #[test]
@@ -201,7 +316,9 @@ fn removes_only_launcher_records() {
     data.remove(&root, "示例");
     data.write(&file).unwrap();
     let mut paths = BTreeSet::from([module.clone(), root.join("示例/other"), other.clone()]);
-    Projects::load(&file).unwrap().merge(&root, &mut paths);
+    Projects::load(&file)
+        .unwrap()
+        .merge(&root, &mut paths, &mut vec![]);
     assert_eq!(paths, BTreeSet::from([other]));
     assert_eq!(fs::read_to_string(pom).unwrap(), contents);
     assert_eq!(group("/external/project"), "/external/project");
@@ -219,13 +336,13 @@ pub fn set_tools(
     tools: Toolchain,
 ) -> Result<()> {
     let entries = jobs.lock().unwrap();
-    if !entries.keys().any(|id| group(id) == key) {
+    if !entries.values().any(|j| j.module.project == key) {
         return Err("未找到项目".into());
     }
     let file = file(&app)?;
     let mut data = Projects::load(&file)?;
     data.set_tools(&key, tools)?;
-    data.write(&file)
+    data.publish(&file)
 }
 
 #[test]
@@ -252,4 +369,201 @@ fn tool_selection_is_scoped_and_resettable() {
     data.set_tools("河北", Toolchain::default()).unwrap();
     assert!(data.tools.is_empty());
     fs::remove_dir_all(dir).unwrap();
+}
+
+pub fn mark_changed() {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+pub static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[test]
+fn external_without_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let root = dir.join("missing");
+    let file = dir.join("projects.json");
+    let mut data = Projects::default();
+    let tools = Toolchain {
+        jdk: Some(dir.join("custom")),
+        maven: None,
+    };
+    let mut old = String::new();
+    for name in ["first", "second"] {
+        let path = dir.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("pom.xml"),
+            "<project><artifactId>web</artifactId></project>",
+        )
+        .unwrap();
+        let key = id(&root, &validate(&path).unwrap());
+        if old.is_empty() {
+            data.tools.insert(key.clone(), tools.clone());
+        } else {
+            data.move_project(&root, &old, &key, true);
+        }
+        data.added.insert(path.clone());
+        data.write(&file).unwrap();
+        data = Projects::load(&file).unwrap();
+        assert!(data.tools.get(&key) == Some(&tools));
+        assert_eq!(data.added, BTreeSet::from([path]));
+        old = key;
+    }
+    fs::create_dir(&root).unwrap();
+    data.remove(&root, &old);
+    data.write(&file).unwrap();
+    assert!(Projects::load(&file).unwrap().added.is_empty());
+    assert!(dir.join("second/pom.xml").is_file());
+}
+
+#[test]
+fn scan_keeps_modules_with_unknown_or_invalid_ports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let web = tmp.path().canonicalize().unwrap();
+    let config = web.join("projects.json");
+    fs::write(&config, serde_json::to_vec(&[&web]).unwrap()).unwrap();
+    let jobs = crate::Jobs::default();
+    for (value, invalid) in [("${inherited.port}", false), ("99999", true)] {
+        fs::write(web.join("pom.xml"), format!(
+            "<project><artifactId>web</artifactId><properties><maven.tomcat.port>{value}</maven.tomcat.port></properties></project>"
+        )).unwrap();
+        let path = validate(&web).unwrap();
+        let warnings = crate::collect(&jobs, &web, &config, &Default::default()).unwrap();
+        assert_eq!(!warnings.is_empty(), invalid);
+        assert_eq!(jobs.lock().unwrap()[&id(&web, &path)].module.port, None);
+        assert_eq!(quicklauncher::module_port(&path).is_err(), invalid);
+    }
+}
+
+#[test]
+fn hidden_projects_emit_no_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("projects.json");
+    fs::create_dir_all(root.join("demo/.idea")).unwrap();
+    fs::write(root.join("demo/.idea/workspace.xml"), "<bad>").unwrap();
+    let jobs = crate::Jobs::default();
+    assert_eq!(
+        crate::collect(&jobs, &root, &file, &Default::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut config = Projects::default();
+    config.remove(&root, "demo");
+    config.write(&file).unwrap();
+    assert!(
+        crate::collect(&jobs, &root, &file, &Default::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn multiple_scan_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("default");
+    let other = base.join("other");
+    for dir in [&root, &other] {
+        let project = dir.join("same");
+        fs::create_dir_all(project.join(".run")).unwrap();
+        fs::create_dir(project.join("web")).unwrap();
+        fs::write(
+            project.join("web/pom.xml"),
+            "<project><artifactId>web</artifactId></project>",
+        )
+        .unwrap();
+        fs::write(project.join(".run/web.xml"),r#"<configuration type="MavenRunConfiguration"><option name="workingDirPath" value="$PROJECT_DIR$/web"/><option name="goals"><option value="tomcat7:run"/></option></configuration>"#).unwrap();
+    }
+    let file = base.join("projects.json");
+    fs::write(&file,serde_json::to_vec(&serde_json::json!({"added":[],"hidden":[],"roots":[{"path":root,"enabled":true},{"path":other,"enabled":true}]})).unwrap()).unwrap();
+    let jobs = crate::Jobs::default();
+    crate::collect(&jobs, &root, &file, &Default::default()).unwrap();
+    let entries = jobs.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.contains_key("same/web"));
+    let custom = other.join("same/web");
+    let key = other.join("same").to_string_lossy().into_owned();
+    assert_eq!(entries[custom.to_str().unwrap()].module.project, key);
+    assert_eq!(entries["same/web"].module.project, "same");
+    drop(entries);
+    let mut cfg = Projects::load(&file).unwrap();
+    cfg.remove(&root, &key);
+    cfg.write(&file).unwrap();
+    crate::collect(&jobs, &root, &file, &Default::default()).unwrap();
+    assert_eq!(jobs.lock().unwrap().len(), 1);
+    assert!(custom.join("pom.xml").is_file());
+    cfg.hidden.remove(&key);
+    cfg.roots.as_mut().unwrap().push(ScanRoot {
+        path: base.join("missing"),
+        enabled: true,
+    });
+    cfg.write(&file).unwrap();
+    let warnings = crate::collect(&jobs, &root, &file, &Default::default()).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(jobs.lock().unwrap().len(), 2);
+}
+
+#[tauri::command]
+pub async fn save_scan_settings(
+    window: tauri::WebviewWindow,
+    settings: Settings,
+) -> Result<Settings> {
+    if window.label() != "main" {
+        return Err("请在主窗口设置扫描目录".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = quicklauncher::desktop_root().map_err(error)?;
+        let file = file(&app)?;
+        let revision = REVISION.load(std::sync::atomic::Ordering::SeqCst);
+        let mut data = Projects::load(&file)?;
+        let settings = data.configure(&root, settings)?;
+        let jobs = app.state::<crate::Jobs>();
+        let _guard = jobs.lock().unwrap();
+        if revision != REVISION.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("项目配置已变化，请重试".into());
+        }
+        data.publish(&file)?;
+        Ok(settings)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[test]
+fn scan_settings_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let file = dir.join("projects.json");
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let link = dir.join("alias");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    for old in ["[]", r#"{"added":[],"hidden":["demo"]}"#] {
+        fs::write(&file, old).unwrap();
+        let mut cfg = Projects::load(&file).unwrap();
+        let root = dir.join("default");
+        let mut settings = cfg.settings(&root);
+        assert!(settings.auto_scan && settings.roots[0].enabled);
+        assert_eq!(settings.roots[0].path, root);
+        settings.auto_scan = false;
+        settings.roots[0].enabled = false;
+        settings.roots.push(ScanRoot {
+            path: link.clone(),
+            enabled: true,
+        });
+        cfg.configure(&root, settings.clone()).unwrap();
+        cfg.write(&file).unwrap();
+        let saved = Projects::load(&file).unwrap().settings(&root);
+        assert!(!saved.auto_scan && !saved.roots[0].enabled);
+        assert_eq!(saved.roots[1].path, other);
+        settings.roots.push(ScanRoot {
+            path: other.clone(),
+            enabled: true,
+        });
+        assert!(cfg.configure(&root, settings).is_err());
+        assert_eq!(cfg.settings(&root).roots, saved.roots);
+    }
 }

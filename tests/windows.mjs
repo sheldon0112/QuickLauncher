@@ -1,0 +1,386 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { chromium } from "playwright-core";
+import { readFileSync } from "node:fs";
+let browser;
+before(async () => {
+  browser = await chromium.launch({ channel: "chrome" });
+});
+after(async () => {
+  await browser?.close();
+});
+async function windowFor(t, scenario) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(3000);
+  await page.route("**/*", (route) => {
+    const file =
+      new URL(route.request().url()).pathname.slice(1) || "index.html";
+    if (!/^(index.html|assets\/[\w.-]+\.(js|css))$/.test(file))
+      return route.abort();
+    return route.fulfill({
+      body: readFileSync("dist/" + file),
+      contentType: file.endsWith(".js")
+        ? "text/javascript"
+        : file.endsWith(".css")
+          ? "text/css"
+          : "text/html",
+    });
+  });
+  await page.addInitScript((s) => {
+    const items = [
+      { id: "Demo/Frame", port: 9080 },
+      { id: "Demo/Bidder", port: 9081 },
+    ];
+    for (const item of items) item.project = item.id.split("/")[0];
+    window.scans = 0;
+    const settings = { roots: [{path:"/default",enabled:true}], autoScan: s !== "offline-cache" };
+    let seq = 0,
+      opens = 0;
+    if (s === "groups") {
+      localStorage.favorites = JSON.stringify(["Demo"]);
+      items.push({ id: "Other/Web", project: "Other", port: 9082 });
+    }
+    const warnings = s.startsWith("diagnostics") ? [{
+      key: { path: "/demo/旧目录：web", kind: "缺少 POM" },
+      detail: "检查目录", ignored: false,
+    }] : [];
+    if (s === "diagnostics-bulk")
+      warnings.push({ key: { path: "/demo/next", kind: "目录读取失败" }, detail: "请重试", ignored: false });
+    const cleared = new Set();
+    window.calls = [];
+    window.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, a) => {
+        if (cmd === "scan") {
+          const result = { settings: structuredClone(settings), default_root: "/default", warnings: structuredClone(warnings) };
+          const cached = ["First", "Second"].map((name) => ({
+            id: "Cached/" + name, project: "Cached", port: null,
+          }));
+          if (a.cached) return { ...result, modules: s.endsWith("-cache") ? cached : [] };
+          window.scans++;
+          if(s==="failed-cache") throw new Error("后台扫描失败");
+          if (s === "warm-cache") await new Promise((r) => (window.finish = r));
+          return { ...result, modules: s === "warm-cache" ? [...items,...cached] : items };
+        }
+        if (cmd === "pick_folder" && a.kind === "scan") return "/other";
+        if (cmd === "save_scan_settings") {
+          window.calls.push([cmd, a]);
+          Object.assign(settings, JSON.parse(JSON.stringify(a.settings)));
+          return structuredClone(settings);
+        }
+        if (cmd === "scan_action") {
+          window.calls.push([cmd, a]);
+          if (s === "diagnostics-error") throw new Error("无法保存忽略规则");
+          if (a.op === "copy" || a.op === "reveal") return null;
+          for (const row of warnings) {
+            if (a.keys.some((key) => key.path === row.key.path && key.kind === row.key.kind))
+              row.ignored = a.op === "ignore";
+          }
+          return structuredClone(warnings);
+        }
+        if (cmd === "modules") {
+          if (s === "quick-list") {
+            if (!opens++) throw new Error("列表失败");
+            return items;
+          }
+          if (++opens === 2) await new Promise((r) => (window.finish = r));
+          return opens === 1 ? items : items.slice(1);
+        }
+        if (cmd === "snapshot") {
+          const n = ++seq;
+          window.seq = n;
+          if (s === "quick-retry" && n === 1) throw new Error("快照失败");
+          const residual = s.endsWith("residual");
+          if (["stale", "error"].includes(s) && n === 1) {
+            await new Promise((r) => (window.finish = r));
+            if (s === "error") throw new Error("旧错误");
+          }
+          return {
+            catalog: s === "quick-cache" && n > 1 ? items.slice(1) : undefined,
+            ports: {
+              "Demo/Frame": s.endsWith("ports") && n > 1 ? 9090 : 9080,
+              "Demo/Bidder": 9081,
+            },
+            states: {
+              "Demo/Frame": residual ? "进程组残留" :
+                s === "stale" && n === 1 ? "运行中" : "已停止",
+              "Demo/Bidder": "已停止",
+            },
+            instances: residual || (s === "stale" && n === 1) ? { "Demo/Frame": 42 } : {},
+            lines: cleared.has(a.id) ? [] : ["结果 " + n],
+          };
+        }
+        if (cmd === "tool_options") {
+          if (s === "tool") await new Promise((r) => (window.finish = r));
+          return {
+            configured: { Demo: { jdk: "/custom", maven: null } },
+            jdk: [
+              { path: "/default", version: "8" },
+              { path: "/custom", version: "21" },
+            ],
+            maven: [{ path: "/m", version: "3" }],
+          };
+        }
+        if (cmd === "action" && a.op === "clear") cleared.add(a.id);
+        if (cmd === "action" && s === "quick-retry") throw new Error("启动失败");
+        if (cmd === "action" && s === "rescan")
+          return new Promise((_, reject) => {
+            window.fail = () => reject("端口冲突");
+          });
+        if (cmd === "action" || cmd === "set_tools")
+          window.calls.push([cmd, a]);
+      },
+    };
+  }, scenario);
+  await page.goto("http://localhost/" + (scenario.startsWith("quick") ? "?quick" : ""));
+  return page;
+}
+test("延迟读取工具时改名不会重置 JDK", async (t) => {
+  const p = await windowFor(t, "tool");
+  await p.locator("nav button[title]").first().click({ button: "right" });
+  await p.locator(".project-menu button").first().click();
+  await p.evaluate(() => window.finish());
+  assert.equal(await p.locator("#jdk").inputValue(), "/custom");
+  await p.locator("dialog input").fill("新项目");
+  await p.locator("dialog .primary").click();
+  await p.getByRole("heading", { name: "新项目" }).waitFor();
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+});
+test("A→B→A 晚到的快照不能覆盖新内容", async (t) => {
+  const p = await windowFor(t, "stale");
+  await p.locator("article").last().click();
+  await p.locator("article").first().click();
+  await p.getByText("结果 3").waitFor();
+  await p.evaluate(() => window.finish());
+  assert.doesNotMatch(await p.locator(".output").innerText(), /结果 1\b/);
+  assert.equal(await p.locator('button[title="重启"]').count(), 0);
+});
+test("重开快捷窗口等待新列表时回车无效", async (t) => {
+  const p = await windowFor(t, "quick");
+  await p.locator(".matches button").first().waitFor();
+  await p.evaluate(() => window.dispatchEvent(new Event("quick-open")));
+  await p.locator("input").press("Enter");
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+  await p.evaluate(() => window.finish());
+  await p
+    .locator(".matches button")
+    .getByText(/Bidder/)
+    .first()
+    .waitFor();
+  await p.locator("input").press("Enter");
+  assert.equal(await p.evaluate(() => window.calls[0][1].id), "Demo/Bidder");
+});
+
+test("切换后忽略过期的快照错误", async (t) => {
+  const p = await windowFor(t, "error");
+  await p.locator("article").last().click();
+  await p.locator("article").first().click();
+  await p.getByText("结果 3").waitFor();
+  await p.evaluate(() => window.finish());
+  assert.equal(await p.getByText(/旧错误/).count(), 0);
+});
+
+test("重新扫描不能吞掉同一模块的启动错误", async (t) => {
+  const p = await windowFor(t, "rescan");
+  await p.getByText("结果 1").waitFor();
+  await p.locator("article .primary").first().click();
+  await p.locator('[title="重新扫描"]').click();
+  await p.getByText("结果 2").waitFor();
+  await p.evaluate(() => window.fail());
+  await p.getByText("端口冲突", { exact: false }).waitFor();
+});
+
+test("切换模块再返回时忽略旧操作的错误", async (t) => {
+  const p = await windowFor(t, "rescan");
+  await p.getByText("结果 1").waitFor();
+  await p.locator("article .primary").first().click();
+  await p.locator("article").last().click();
+  await p.locator("article").first().click();
+  await p.evaluate(() => window.fail());
+  await p.locator("article .primary:enabled").first().waitFor();
+  assert.equal(await p.getByText(/端口冲突/).count(), 0);
+});
+
+test("主窗口启动后刷新端口，无需重新扫描", async (t) => {
+  const p = await windowFor(t, "ports");
+  await p.getByText("结果 1").waitFor();
+  await p.locator("article .primary").first().click();
+  await p.locator("article code").filter({ hasText: "9090" }).waitFor();
+});
+
+test("快捷窗口端口变化同步到搜索结果", async (t) => {
+  const p = await windowFor(t, "quick-ports");
+  await p.waitForFunction(() => window.seq >= 2);
+  await p.locator("input").fill("9090");
+  await p.locator(".matches button").filter({ hasText: "Frame" }).waitFor();
+});
+
+for (const scenario of ["quick-list", "quick-retry"]) {
+  test(scenario + " 恢复后清除加载错误，保留操作失败", async (t) => {
+    const p = await windowFor(t, scenario);
+    await p.locator("footer.red").waitFor();
+    await p.locator(".matches button:enabled").first().waitFor();
+    assert.equal(await p.locator("footer.red").count(), 0);
+    if (scenario === "quick-retry") {
+      await p.locator("input").press("Enter");
+      await p.getByText("启动失败").waitFor();
+      const n = await p.evaluate(() => window.seq);
+      await p.waitForFunction((last) => window.seq > last, n);
+      assert.match(await p.locator("footer").innerText(), /启动失败/);
+    }
+  });
+}
+
+for (const scenario of ["residual", "quick-residual"]) {
+  test(scenario + " 组长退出后仍可停止原实例", async (t) => {
+    const p = await windowFor(t, scenario);
+    await p.getByText("进程组残留").first().waitFor();
+    if (scenario === "residual") await p.locator("article .primary").first().click();
+    else await p.locator("input").press("Shift+Enter");
+    assert.deepEqual(await p.evaluate(() => window.calls[0]?.[1]), {
+      id: "Demo/Frame", op: "stop", instance: 42,
+    });
+  });
+}
+
+test("折叠收藏和项目互不影响，搜索临时显示匹配项", async (t) => {
+  const p = await windowFor(t, "groups");
+  const demo = p.locator('nav [title="Demo"]');
+  const other = p.locator('nav [title="Other"]');
+  await demo.waitFor();
+  await p.locator("nav").getByText("收藏", { exact: true }).click();
+  assert.equal(await demo.isVisible(), false);
+  assert.equal(await other.isVisible(), true);
+  await p.locator("nav").getByText("项目", { exact: true }).click();
+  assert.equal(await other.isVisible(), false);
+  assert.equal(await p.locator("article").count(), 2);
+  await p.locator("aside input").fill("Demo");
+  await demo.waitFor();
+  await p.locator("aside input").fill("");
+  assert.equal(await demo.isVisible(), false);
+  await p.locator("nav").getByText("收藏", { exact: true }).click();
+  await demo.waitFor();
+});
+
+test("日志右键可取消或清屏，只清除当前模块", async (t) => {
+  const p = await windowFor(t, "clear");
+  await p.locator("article").last().click();
+  const output = p.locator(".output");
+  await output.click({ button: "right" });
+  const clear = p.getByRole("button", { name: "清屏", exact: true });
+  await clear.waitFor();
+  await p.keyboard.press("Escape");
+  assert.equal(await clear.isVisible(), false);
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+  await p.getByTitle("暂停跟随").click();
+  await output.click({ button: "right" });
+  await clear.click();
+  await p.getByTitle("暂停跟随").waitFor();
+  await output.getByText("等待应用输出").waitFor();
+  assert.deepEqual(await p.evaluate(() => window.calls), [
+    ["action", { op: "clear", id: "Demo/Bidder", instance: undefined }],
+  ]);
+  await p.locator("article").first().click();
+  await output.getByText(/结果/).waitFor();
+});
+
+test("扫描管理可定位、复制、忽略、恢复，关闭后仍能找到已忽略项", async (t) => {
+  const p = await windowFor(t, "diagnostics");
+  await p.getByRole("button", { name: /扫描管理/ }).click();
+  const dialog = p.locator("dialog");
+  await dialog.getByText("/demo/旧目录：web").waitFor();
+  for (const name of ["在 Finder 中显示", "复制路径", "忽略"]) {
+    await dialog.getByRole("button", { name, exact: true }).click();
+  }
+  await dialog.getByText("没有待处理的扫描提示").waitFor();
+  await p.keyboard.press("Escape");
+  await p.getByRole("button", { name: /扫描管理/ }).click();
+  await dialog.getByRole("button", { name: /已忽略/ }).click();
+  await dialog.getByRole("button", { name: "恢复", exact: true }).click();
+  await dialog.getByRole("button", { name: /扫描提示/ }).click();
+  await dialog.getByText("/demo/旧目录：web").waitFor();
+  assert.deepEqual(await p.evaluate(() => window.calls.map(([,a]) => a.op)),
+    ["reveal", "copy", "ignore", "restore"]);
+});
+
+test("批量忽略后可重新扫描并全部恢复", async (t) => {
+  const p = await windowFor(t, "diagnostics-bulk");
+  await p.setViewportSize({width:900,height:650});
+  const manage = p.getByRole("button", { name: /扫描管理/ });
+  await manage.click();
+  await p.getByText("全部忽略").click();
+  await p.keyboard.press("Escape");
+  await p.getByTitle("重新扫描").click();
+  await manage.click();
+  await p.getByText("没有待处理的扫描提示").waitFor();
+  await p.getByRole("button", {name:/已忽略/}).click();
+  await p.getByText("全部恢复").click();
+  await p.getByText("没有已忽略的提示").waitFor();
+  await p.getByRole("button", {name:/扫描提示/}).click();
+  assert.equal(await p.locator("dialog code").count(), 2);
+  assert.equal(await p.locator("dialog").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+});
+
+test("忽略写入失败保留原提示并反馈错误", async (t) => {
+  const p = await windowFor(t, "diagnostics-error");
+  await p.getByRole("button", {name:/扫描管理/}).click();
+  await p.getByRole("button", { name:"忽略", exact:true }).click();
+  await p.getByText(/无法保存忽略规则/).waitFor();
+  assert.equal(await p.locator("dialog code").count(), 1);
+});
+
+test("关闭启动扫描只加载缓存，手动刷新才发现新项目", async (t) => {
+  const p = await windowFor(t, "offline-cache");
+  await p.locator('nav [title="Cached"]').waitFor();
+  assert.equal(await p.evaluate(() => window.scans), 0);
+  await p.getByTitle("重新扫描").click();
+  await p.locator('nav [title="Demo"]').waitFor();
+  assert.equal(await p.evaluate(() => window.scans), 1);
+});
+
+test("后台刷新期间缓存可选，合并后保留用户选择", async (t) => {
+  const p = await windowFor(t, "warm-cache");
+  await p.locator('nav [title="Cached"]').waitFor();
+  await p.locator("article").last().click();
+  await p.evaluate(() => window.finish());
+  await p.locator('nav [title="Demo"]').waitFor();
+  assert.match(await p.locator("article.focus").innerText(), /Second/);
+});
+
+test("扫描设置可增删、停用目录并保存启动开关", async (t) => {
+  const p = await windowFor(t, "settings");
+  const manage = p.getByRole("button", { name: /扫描管理/ });
+  await manage.click();
+  await p.getByText("扫描设置").click();
+  await p.getByLabel("启动时自动扫描").uncheck();
+  await p.getByLabel("/default").uncheck();
+  await p.getByText("添加目录", { exact: true }).click();
+  await p.getByText("保存设置").click();
+  await manage.click();
+  await p.getByText("扫描设置").click();
+  assert.equal(await p.getByLabel("启动时自动扫描").isChecked(), false);
+  assert.equal(await p.getByLabel("/default").isChecked(), false);
+  assert.equal(await p.getByLabel("/other").isChecked(), true);
+  await p.getByTitle("移除扫描目录").last().click();
+  await p.getByText("保存设置").click();
+  await p.waitForFunction(() => window.scans === 3);
+  assert.deepEqual(await p.evaluate(() => window.calls.at(-1)[1].settings),
+    { roots: [{path:"/default",enabled:false}], autoScan:false });
+});
+
+test("刷新失败保留缓存并显示错误", async (t) => {
+  const p = await windowFor(t, "failed-cache");
+  await p.getByText(/后台扫描失败/).waitFor();
+  assert.equal(await p.locator("article").count(), 2);
+});
+
+test("快捷窗口缓存目标被刷新移除后，回车不能启动另一模块", async (t) => {
+  const p = await windowFor(t, "quick-cache");
+  await p.locator(".matches button").filter({ hasText: "Frame" }).waitFor();
+  await p.waitForFunction(() => window.seq >= 2);
+  await p.locator("input").press("Enter");
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+  await p.locator("input").press("ArrowDown");
+  await p.locator("input").press("Enter");
+  assert.equal(await p.evaluate(() => window.calls[0][1].id), "Demo/Bidder");
+});

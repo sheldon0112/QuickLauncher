@@ -18,8 +18,16 @@ fn configurations(input: impl BufRead) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     let (mut maven, mut goals, mut run) = (false, false, false);
     let mut dir = String::new();
+    let mut depth = 0;
     loop {
-        match xml.read_event_into(&mut buf)? {
+        let event = xml.read_event_into(&mut buf)?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof if depth != 0 => return Err("XML 未闭合".into()),
+            _ => (),
+        }
+        match event {
             Event::Start(e) => {
                 let attr = |key: &str| -> Result<String> {
                     Ok(match e.try_get_attribute(key)? {
@@ -61,14 +69,62 @@ fn configurations(input: impl BufRead) -> Result<Vec<String>> {
 }
 
 pub fn scan(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    let (paths, warnings) = discover(root);
+    for warning in warnings {
+        eprintln!(
+            "{}：{} {}",
+            warning.kind,
+            warning.path.display(),
+            warning.detail
+        );
+    }
+    Ok(paths)
+}
+pub struct Diagnostic {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub detail: String,
+}
+impl Diagnostic {
+    pub fn new(path: impl Into<PathBuf>, kind: &'static str, detail: impl ToString) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            detail: detail.to_string(),
+        }
+    }
+}
+pub fn discover(root: &Path) -> (BTreeSet<PathBuf>, Vec<Diagnostic>) {
+    discover_visible(root, |_| true)
+}
+pub fn discover_visible(
+    root: &Path,
+    visible: impl Fn(&Path) -> bool,
+) -> (BTreeSet<PathBuf>, Vec<Diagnostic>) {
+    let mut warnings = Vec::new();
     let mut paths = BTreeSet::new();
     for item in WalkDir::new(root).into_iter().filter_entry(|e| {
         !matches!(
             e.file_name().to_str(),
             Some(".git" | ".svn" | "target" | "node_modules" | "out")
-        )
+        ) && (e.depth() != 1 || visible(e.path()))
     }) {
-        let entry = item?;
+        let entry = match item {
+            Ok(e) => e,
+            Err(e) => {
+                let path = e.path().unwrap_or(root);
+                if visible(path) {
+                    warnings.push(Diagnostic::new(
+                        path,
+                        "目录读取失败",
+                        e.io_error()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| e.to_string()),
+                    ));
+                }
+                continue;
+            }
+        };
         let p = entry.path();
         if !entry.file_type().is_file() || !p.extension().is_some_and(|s| s == "xml") {
             continue;
@@ -84,16 +140,45 @@ pub fn scan(root: &Path) -> Result<BTreeSet<PathBuf>> {
             continue;
         };
         let project = base.parent().unwrap();
-        for dir in configurations(fs::read(p)?.as_slice())? {
+        let dirs = match fs::read(p)
+            .map_err(Into::into)
+            .and_then(|b| configurations(&b[..]))
+        {
+            Ok(d) => d,
+            Err(e) => {
+                warnings.push(Diagnostic::new(p, "IDEA 配置读取失败", e));
+                continue;
+            }
+        };
+        for dir in dirs {
             let path = project.join(dir.replace("$PROJECT_DIR$", &project.to_string_lossy()));
-            if path.join("pom.xml").is_file() {
-                paths.insert(path.canonicalize()?);
-            } else {
-                eprintln!("缺少 POM：{}", path.display());
+            match path.canonicalize() {
+                Ok(dir) if !visible(&dir) => continue,
+                Ok(dir) if !dir.starts_with(root) => warnings.push(Diagnostic::new(
+                    dir,
+                    "跳过工作区外目录",
+                    "如需使用，请手动添加该模块",
+                )),
+                Ok(dir) if dir.join("pom.xml").is_file() => {
+                    paths.insert(dir);
+                }
+                Ok(dir) => warnings.push(Diagnostic::new(
+                    dir,
+                    "缺少 POM",
+                    "请检查 IDEA 工作目录下是否有 pom.xml",
+                )),
+                Err(e) if visible(&path) => {
+                    warnings.push(Diagnostic::new(path, "工作目录不可用", e))
+                }
+                Err(_) => (),
             }
         }
     }
-    Ok(paths)
+    (paths, warnings)
+}
+pub fn desktop_root() -> Result<PathBuf> {
+    let path = home()?.join("epoint_project_jy");
+    Ok(path.canonicalize().unwrap_or(path))
 }
 fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var_os("HOME").ok_or("缺少 HOME")?).join("work"))
@@ -106,6 +191,10 @@ pub fn command(path: &Path) -> Result<Command> {
     let path = path.canonicalize()?;
     if !path.starts_with(&root) || !path.join("pom.xml").is_file() {
         return Err("请选择工作目录内的 Maven 模块".into());
+    }
+    if let Some(port) = module_port(&path)? {
+        std::net::TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("端口 {port} 不可用：{e}"))?;
     }
     module_command(&path, &toolchain::Toolchain::default())
 }
@@ -139,4 +228,17 @@ fn only_maven_tomcat_goals() {
     );
 }
 
-pub use reactor::validate_module;
+pub use reactor::{module_port, validate_module};
+#[test]
+fn partial_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join(".run")).unwrap();
+    fs::write(root.join("pom.xml"), "<project/>").unwrap();
+    fs::write(root.join(".run/bad.xml"), "<a></b>").unwrap();
+    fs::write(root.join(".run/good.xml"),r#"<configuration type="MavenRunConfiguration"><option name="workingDirPath" value="$PROJECT_DIR$"/><option name="goals"><option value="tomcat7:run"/></option></configuration>"#).unwrap();
+    let (paths, warnings) = discover(&root);
+    assert!(paths.contains(&root));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].path.ends_with("bad.xml"));
+}

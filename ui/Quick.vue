@@ -2,22 +2,22 @@
 import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Play, RotateCw, PanelTop, Square } from "lucide-vue-next";
-type Module = { id: string; port: number | null };
+import { syncPorts, type Module, type Snapshot } from "./modules";
 const input = ref<HTMLInputElement>(),
   query = ref(""),
   selected = ref(0),
   theme = ref("auto"),
   warning = ref(""),
+  loadError = ref(""),
   busy = ref(false);
 const items = ref<Module[]>([]),
   states = ref<Record<string, string>>({}),
   aliases = ref<Record<string, string>>({});
-const project = (m: Module) =>
-  m.id.startsWith("/") ? m.id : m.id.split("/")[0];
+const project = (m: Module) => m.project;
 const label = (m: Module) =>
   aliases.value[project(m)] || project(m).split("/").pop()!;
-const active = (m: Module) =>
-  ["运行中", "启动中", "启动异常"].includes(states.value[m.id]);
+const instances = ref<Snapshot["instances"]>({});
+const active = (m: Module) => Object.hasOwn(instances.value, m.id);
 const results = computed(() =>
   items.value.filter((m) => {
     const text = (label(m) + " " + m.id + " " + (m.port ?? "")).toLowerCase();
@@ -28,55 +28,124 @@ const results = computed(() =>
       .every((term) => text.includes(term));
   }),
 );
-const dismiss = () => invoke("dismiss");
-async function refresh() {
-  const s = await invoke<{ states: Record<string, string> }>("snapshot", {
-    id: "",
-  });
-  states.value = s.states;
+let session = 0,
+  pending = 0;
+const ready = ref(false);
+function invalidate() {
+  ++session;
+  ready.value = false;
+  items.value = [];
+  states.value = {};
+  instances.value = {};
+  loadError.value = "";
+  busy.value = false;
 }
-async function open() {
+function dismiss() {
+  invalidate();
+  return invoke("dismiss");
+}
+function sorted(list: Module[]) {
+  const favorites: string[] = JSON.parse(localStorage.favorites || "[]");
+  const rank = (m: Module) =>
+    project(m) === localStorage.project
+      ? 0
+      : favorites.includes(project(m))
+        ? 1
+        : 2;
+  return [...list].sort((a, b) => rank(a) - rank(b));
+}
+async function refresh(ticket: number) {
+  if (ticket !== session || pending === ticket || busy.value) return;
+  pending = ticket;
+  try {
+    const s = await invoke<Snapshot>("snapshot", { id: "" });
+    if (ticket !== session || busy.value) return;
+    states.value = s.states;
+    const id = results.value[selected.value]?.id;
+    if (s.catalog) {
+      const list = sorted(s.catalog);
+      if (
+        list.length !== items.value.length ||
+        list.some(
+          (m, i) =>
+            m.id !== items.value[i].id || m.project !== items.value[i].project,
+        )
+      ) {
+        items.value = list;
+      }
+    }
+    syncPorts(items.value, s.ports);
+    // 列表和端口都可能改变筛选结果，原目标消失时等待用户重新选择。
+    if (id) selected.value = results.value.findIndex((m) => m.id === id);
+    instances.value = s.instances;
+    loadError.value = "";
+    ready.value = true;
+  } catch (e) {
+    if (ticket === session) {
+      loadError.value = String(e);
+      ready.value = false;
+    }
+  } finally {
+    if (pending === ticket) pending = 0;
+  }
+}
+async function load(ticket: number) {
+  if (pending === ticket) return;
+  pending = ticket;
+  try {
+    const list = await invoke<Module[]>("modules");
+    if (ticket !== session) return;
+    items.value = sorted(list);
+  } catch (e) {
+    if (ticket === session) loadError.value = String(e);
+    return;
+  } finally {
+    if (pending === ticket) pending = 0;
+  }
+  await refresh(ticket);
+}
+function open() {
+  invalidate();
   theme.value = localStorage.theme || "auto";
   aliases.value = JSON.parse(localStorage.aliases || "{}");
   query.value = "";
   selected.value = 0;
   warning.value = "";
   input.value?.focus();
-  try {
-    const favorites: string[] = JSON.parse(localStorage.favorites || "[]");
-    const rank = (m: Module) =>
-      project(m) === localStorage.project
-        ? 0
-        : favorites.includes(project(m))
-          ? 1
-          : 2;
-    items.value = (await invoke<Module[]>("modules")).sort(
-      (a, b) => rank(a) - rank(b),
-    );
-    await refresh();
-  } catch (e) {
-    warning.value = String(e);
-  }
+  void load(session);
 }
 async function run(m?: Module, stop = false) {
-  if (!m || busy.value || (stop && !active(m))) return;
+  if (
+    !ready.value ||
+    !m ||
+    busy.value ||
+    !items.value.includes(m) ||
+    !states.value[m.id] ||
+    states.value[m.id] === "处理中" ||
+    (stop && !active(m))
+  )
+    return;
+  const ticket = session;
   busy.value = true;
   warning.value = "";
   try {
     await invoke("action", {
       id: m.id,
       op: stop ? "stop" : active(m) ? "restart" : "start",
+      instance: instances.value[m.id],
     });
-    await dismiss();
+    if (ticket === session) await dismiss();
   } catch (e) {
-    warning.value = String(e);
+    if (ticket === session) warning.value = String(e);
   } finally {
-    busy.value = false;
+    if (ticket === session) busy.value = false;
   }
 }
 function move(n: number) {
   const len = results.value.length;
-  if (len) selected.value = (selected.value + n + len) % len;
+  if (!len) return;
+  if (selected.value < 0) selected.value = n > 0 ? 0 : len - 1;
+  else selected.value = (selected.value + n + len) % len;
 }
 watch(query, () => {
   selected.value = 0;
@@ -88,13 +157,14 @@ watch([selected, results], () =>
   ),
 );
 window.addEventListener("quick-open", open);
+window.addEventListener("blur", invalidate);
 onMounted(() => {
   if (document.hasFocus()) void open();
 });
 setInterval(() => {
-  if (document.hasFocus() && !busy.value) {
-    if (items.value.length) void refresh();
-    else void open();
+  if (session && document.hasFocus() && !busy.value) {
+    if (items.value.length) void refresh(session);
+    else void load(session);
   }
 }, 1200);
 </script>
@@ -123,7 +193,7 @@ setInterval(() => {
         v-for="(m, i) in results"
         :key="m.id"
         :class="{ hit: i === selected }"
-        :disabled="busy"
+        :disabled="busy || !ready || !states[m.id] || states[m.id] === '处理中'"
         @mousedown.prevent
         @click="run(m)"
         :title="m.id"
@@ -133,21 +203,29 @@ setInterval(() => {
           <b>{{ label(m) }} · {{ m.id.split("/").pop() }}</b
           ><small
             >{{ m.id.split("/").slice(1, -1).join("/") || project(m) }}　:{{
-              m.port ?? "默认"
+              m.port ?? "待定"
             }}</small
           >
         </div>
-        <span>{{ states[m.id] }}</span><RotateCw v-if="active(m)" /><Play
-          v-else
-        />{{ active(m) ? "重启" : "启动" }}
+        <span>{{ states[m.id] }}</span
+        ><RotateCw v-if="active(m)" /><Play v-else />{{
+          active(m) ? "重启" : "启动"
+        }}
       </button>
       <p v-if="!results.length">
         {{ items.length ? "没有匹配的应用" : "正在等待主窗口扫描项目…" }}
       </p>
     </div>
-    <footer v-if="warning" class="red">{{ warning }}</footer>
+    <footer v-if="loadError || warning" class="red">
+      {{ loadError || warning }}
+    </footer>
     <footer v-else>
-      {{ busy ? "处理中…" : "↑ ↓ 选择　 ↵ 执行　 Esc 收起"
+      {{
+        busy
+          ? "处理中…"
+          : selected < 0
+            ? "列表已更新，请重新选择"
+            : "↑ ↓ 选择　 ↵ 执行　 Esc 收起"
       }}<button
         v-if="results[selected] && active(results[selected]!)"
         @mousedown.prevent

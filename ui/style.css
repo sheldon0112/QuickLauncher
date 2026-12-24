@@ -152,6 +152,20 @@ nav button svg {
   color: #63aff4;
   stroke-width: 1;
 }
+nav .group-toggle {
+  margin-top: 10px;
+  padding: 6px 9px;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+nav .group-toggle svg {
+  color: inherit;
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.5;
+}
 nav button svg.lucide-star,
 .gold {
   color: #f3ac22;
@@ -401,9 +415,6 @@ p {
   to {
     transform: rotate(360deg);
   }
-}
-.quick-open {
-  margin-left: auto;
 }
 .bar .themes {
   margin-left: 6px;

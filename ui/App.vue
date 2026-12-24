@@ -30,15 +30,22 @@ import {
 } from "lucide-vue-next";
 import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
 import { version, type Options } from "./tools";
+import ScanManager from "./ScanManager.vue";
 import ProjectDialog from "./ProjectDialog.vue";
 import { useLogSearch } from "./LogSearch";
 import logo from "../logo.svg";
-type Mod = { id: string; port: number | null };
-type Snap = { states: Record<string, string>; lines: string[] };
+import {
+  syncPorts,
+  type Module as Mod,
+  type Snapshot as Snap,
+  type ScanNotice,
+  type ScanSettings,
+} from "./modules";
 const modules = ref<Mod[]>([]),
+  instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
   lines = ref<string[]>([]);
-const group = (m: Mod) => (m.id.startsWith("/") ? m.id : m.id.split("/")[0]),
+const group = (m: Mod) => m.project,
   name = (m: Mod) => m.id.split("/").pop()!;
 const aliases = ref<Record<string, string>>(
   JSON.parse(localStorage.aliases || "{}"),
@@ -50,7 +57,7 @@ const project = ref(localStorage.project || "河北省大众拍卖平台升级�
   query = ref(""),
   theme = ref(localStorage.theme || "auto");
 const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
-const busy = ref(""),
+const busy = ref(new Set<string>()),
   loading = ref(false),
   warning = ref(""),
   large = ref(false),
@@ -64,6 +71,12 @@ const list = computed(() =>
     ),
 );
 const projects = computed(() => [...new Set(modules.value.map(group))]);
+function sidebarLabel(p: string) {
+  const text = label(p);
+  if (!p.startsWith("/") || !projects.value.some((other) => other !== p && label(other) === text))
+    return text;
+  return text + " · " + p.split("/").at(-2);
+}
 const visible = computed(() =>
   projects.value.filter((p) =>
     modules.value.some(
@@ -75,14 +88,19 @@ const visible = computed(() =>
     ),
   ),
 );
+const sidebarCollapsed = ref<Record<string, boolean>>({});
+const searchCollapsed = ref<Record<string, boolean>>({});
+const collapsed = computed(() =>
+  query.value.trim() ? searchCollapsed.value : sidebarCollapsed.value,
+);
+watch(query, () => (searchCollapsed.value = {}));
 const groups = computed(() =>
   [true, false].map((star) => ({
     title: star ? "收藏" : "项目",
     items: visible.value.filter((p) => favorites.value.includes(p) === star),
   })),
 );
-const active = (id: string) =>
-  ["运行中", "启动中", "启动异常"].includes(states.value[id]);
+const active = (id: string) => Object.hasOwn(instances.value, id);
 const running = computed(() => modules.value.filter((m) => active(m.id)));
 function star() {
   const p = project.value;
@@ -99,6 +117,8 @@ function rename() {
 function select(id: string) {
   if (current.value !== id) {
     closeFind();
+    ++selection;
+    ++request;
     current.value = id;
     follow.value = true;
     lines.value = [];
@@ -119,40 +139,90 @@ function choose(p: string) {
   );
 }
 const options = ref<Options>();
+const diagnostics = ref<ScanNotice[]>([]);
+const settings = ref<ScanSettings>({ roots: [], autoScan: true });
+const defaultRoot = ref("");
+const fromCache = ref(false);
+type ScanResult = {
+  modules: Mod[];
+  warnings: ScanNotice[];
+  settings: ScanSettings;
+  default_root: string;
+};
+let toolsRequest = 0,
+  scanRequest = 0,
+  selection = 0,
+  request = 0,
+  pending = 0;
 async function loadTools() {
+  const ticket = ++toolsRequest;
+  options.value = undefined;
   try {
-    options.value = await invoke<Options>("tool_options");
+    const data = await invoke<Options>("tool_options");
+    if (ticket === toolsRequest) options.value = data;
   } catch (e) {
-    warning.value = String(e);
+    if (ticket === toolsRequest) warning.value = String(e);
   }
 }
-async function scan() {
-  void loadTools();
-  loading.value = true;
-  try {
-    modules.value = await invoke<Mod[]>("scan");
-    choose(
-      projects.value.includes(project.value)
-        ? project.value
-        : projects.value[0] || "",
-    );
-  } catch (e) {
-    warning.value = String(e);
-  } finally {
-    loading.value = false;
+function applyScan(result: ScanResult, cached: boolean) {
+  modules.value = result.modules;
+  diagnostics.value = result.warnings;
+  settings.value = result.settings;
+  defaultRoot.value = result.default_root;
+  fromCache.value = cached;
+  const selected = result.modules.find((m) => m.id === current.value);
+  if (selected) {
+    project.value = selected.project;
+    localStorage.project = selected.project;
+    void poll();
+  } else if (result.modules.length || !cached || !result.settings.autoScan) {
+    const p = projects.value.includes(project.value)
+      ? project.value
+      : projects.value[0] || "";
+    choose(p);
   }
+}
+async function scan(startup = false) {
+  const ticket = ++scanRequest;
+  loading.value = true;
+  warning.value = "";
+  void loadTools();
+  try {
+    if (startup) {
+      const cached = await invoke<ScanResult>("scan", { cached: true });
+      if (ticket !== scanRequest) return;
+      applyScan(cached, true);
+      if (!cached.settings.autoScan) return;
+    }
+    const result = await invoke<ScanResult>("scan", { cached: false });
+    if (ticket === scanRequest) applyScan(result, false);
+  } catch (e) {
+    if (ticket === scanRequest) warning.value = String(e);
+  } finally {
+    if (ticket === scanRequest) loading.value = false;
+  }
+}
+function settingsSaved(next: ScanSettings) {
+  const changed = JSON.stringify(settings.value.roots) !== JSON.stringify(next.roots);
+  settings.value = next;
+  if (changed) void scan();
 }
 const log = ref<HTMLElement>(),
   follow = ref(true);
-const menu = ref<{ key: string; x: number; y: number }>();
+const menu = ref<{ kind: "project" | "log"; key: string; x: number; y: number }>();
 const dialog = ref<{ mode: "add" | "edit" | "remove"; key: string }>();
-function context(e: MouseEvent, key: string) {
-  if (loading.value) return;
+function context(e: MouseEvent, projectKey?: string) {
+  if (projectKey && loading.value) return;
   menu.value = {
-    key,
+    kind: projectKey ? "project" : "log",
+    key: projectKey ?? current.value,
     x: Math.min(e.clientX, innerWidth - 184),
-    y: Math.min(e.clientY, innerHeight - 94),
+    y: Math.min(e.clientY, innerHeight - (projectKey ? 94 : 56)),
   };
+}
+function clearLog(id: string) {
+  menu.value = undefined;
+  if (id === current.value) void run("clear", id);
 }
 function showDialog(mode: "add" | "edit" | "remove") {
   dialog.value = { mode, key: menu.value?.key || "" };
@@ -172,10 +242,11 @@ async function saved(id: string, name: string) {
     modules.value = modules.value.filter((m) => group(m) !== key);
     if (project.value === key)
       choose(visible.value[0] || projects.value[0] || "");
+    await scan();
     return;
   }
   if (mode === "edit" && id === key) {
-    await loadTools();
+    void loadTools();
     aliases.value[key] = name;
     localStorage.aliases = JSON.stringify(aliases.value);
     return;
@@ -227,9 +298,13 @@ function toggleFollow() {
 async function poll() {
   const id = current.value;
   if (!id) return;
+  const ticket = ++request;
+  pending = ticket;
   try {
     const s = await invoke<Snap>("snapshot", { id });
-    if (id !== current.value) return;
+    if (ticket !== request || id !== current.value) return;
+    syncPorts(modules.value, s.ports);
+    instances.value = s.instances;
     states.value = s.states;
     // 暂停时保留当前快照，避免后台滚动淘汰旧日志时改变阅读位置。
     if (!follow.value || (searching.value && term.value && lines.value.length))
@@ -237,34 +312,46 @@ async function poll() {
     lines.value = s.lines;
     await nextTick();
     const el = log.value;
-    if (el && follow.value && !term.value && id === current.value)
+    if (
+      el &&
+      ticket === request &&
+      follow.value &&
+      !term.value &&
+      id === current.value
+    )
       el.scrollTop = el.scrollHeight;
   } catch (e) {
-    warning.value = String(e);
+    if (ticket === request) warning.value = String(e);
+  } finally {
+    if (pending === ticket) pending = 0;
   }
 }
 async function run(op: string, id = current.value) {
-  if (busy.value) return;
-  busy.value = id;
+  if (busy.value.has(id)) return;
+  busy.value.add(id);
   warning.value = "";
   select(id);
+  // 操作只随选择切换失效，普通快照不会取消同一模块的操作反馈。
+  const ticket = selection;
+  ++request;
+  pending = 0;
   try {
-    await invoke("action", { op, id });
-    if (id === current.value && ["clear", "start", "restart"].includes(op)) {
+    await invoke("action", { op, id, instance: instances.value[id] });
+    if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
       closeFind();
       follow.value = true;
     }
-    await poll();
   } catch (e) {
-    warning.value = String(e);
+    if (ticket === selection) warning.value = String(e);
   } finally {
-    busy.value = "";
+    busy.value.delete(id);
+    if (id === current.value) await poll();
   }
 }
 watch(theme, (v) => (localStorage.theme = v));
-void scan();
+void scan(true);
 setInterval(() => {
-  if (!busy.value) void poll();
+  if (!busy.value.has(current.value) && !pending) void poll();
 }, 1000);
 </script>
 <template>
@@ -280,6 +367,7 @@ setInterval(() => {
       :mode="dialog.mode"
       :project="dialog.key"
       :title="label(dialog.key)"
+      :editable="modules.some((m) => m.project === dialog?.key && m.editable)"
       :count="modules.filter((m) => group(m) === dialog?.key).length"
       @done="saved"
       @cancel="dialog = undefined"
@@ -291,10 +379,19 @@ setInterval(() => {
       @pointerdown.stop
       @contextmenu.prevent
     >
-      <button @click="showDialog('edit')"><Pencil />编辑项目</button>
-      <button class="red" @click="showDialog('remove')">
-        <Trash2 />删除项目
+      <button
+        v-if="menu.kind === 'log'"
+        :disabled="busy.has(menu.key)"
+        @click="clearLog(menu.key)"
+      >
+        <Trash2 />清屏
       </button>
+      <template v-else>
+        <button @click="showDialog('edit')"><Pencil />编辑项目</button>
+        <button class="red" @click="showDialog('remove')">
+          <Trash2 />删除项目
+        </button>
+      </template>
     </div>
     <aside>
       <header><img :src="logo" width="35" />QuickLauncher</header>
@@ -314,11 +411,18 @@ setInterval(() => {
       </button>
       <nav>
         <template v-for="g in groups" :key="g.title">
-          <strong v-if="g.items.length"
-            >{{ g.title }} <small>{{ g.items.length }}</small></strong
+          <button
+            v-if="g.items.length"
+            class="group-toggle"
+            :aria-expanded="!collapsed[g.title]"
+            @click="collapsed[g.title] = !collapsed[g.title]"
           >
+            <ChevronRight v-if="collapsed[g.title]" /><ChevronDown v-else />
+            <span>{{ g.title }}</span><small>{{ g.items.length }}</small>
+          </button>
           <button
             v-for="p in g.items"
+            v-show="!collapsed[g.title]"
             :key="p"
             :title="p"
             :class="{ selected: project === p }"
@@ -328,7 +432,7 @@ setInterval(() => {
             <Star v-if="favorites.includes(p)" fill="currentColor" /><Folder
               v-else
               fill="currentColor"
-            /><span>{{ label(p) }}</span
+            /><span>{{ sidebarLabel(p) }}</span
             ><i v-if="running.some((m) => group(m) === p)" class="green" />
           </button>
         </template>
@@ -338,7 +442,8 @@ setInterval(() => {
       </nav>
       <footer>
         <Activity />{{ running.length }} 个活动进程
-        <button title="重新扫描" :disabled="loading" @click="scan">
+        <small v-if="fromCache">{{ loading ? "后台刷新中" : "缓存" }}</small>
+        <button title="重新扫描" :disabled="loading" @click="scan()">
           <RefreshCw :class="{ spin: loading }" />
         </button>
       </footer>
@@ -346,6 +451,13 @@ setInterval(() => {
     <main>
       <div class="bar">
         <Boxes /> 本地项目 <ChevronRight /> {{ modules.length }} 个应用
+        <ScanManager
+          v-model="diagnostics"
+          :loading="loading"
+          :settings="settings"
+          :default-root="defaultRoot"
+          @saved="settingsSaved"
+        />
         <button class="quick-open" title="快捷启动" @click="invoke('quick')">
           <Search /> 快捷启动　⌥ Space
         </button>
@@ -440,10 +552,10 @@ setInterval(() => {
                   :class="{
                     green: states[m.id] === '运行中',
                     orange: states[m.id] === '启动中',
-                    red: states[m.id]?.includes('异常'),
+                    red: states[m.id]?.includes('异常') || states[m.id] === '停止失败' || states[m.id] === '进程组残留',
                   }"
                 />{{ states[m.id] || "已停止" }}
-                <code>{{ m.port ? ":" + m.port : "默认端口" }}</code>
+                <code>{{ m.port ? ":" + m.port : "端口待 Maven 确定" }}</code>
               </div>
             </div>
             <button title="在 Finder 中显示" @click="run('folder', m.id)">
@@ -459,7 +571,7 @@ setInterval(() => {
             <button
               v-if="active(m.id)"
               title="重启"
-              :disabled="!!busy"
+              :disabled="busy.has(m.id) || states[m.id] === '处理中'"
               @click="run('restart', m.id)"
             >
               <RotateCw />
@@ -467,13 +579,13 @@ setInterval(() => {
             <button
               class="primary"
               :class="{ stop: active(m.id) }"
-              :disabled="!!busy"
+              :disabled="busy.has(m.id) || states[m.id] === '处理中'"
               @click="run(active(m.id) ? 'stop' : 'start', m.id)"
             >
               <Square v-if="active(m.id)" fill="currentColor" /><Play
                 v-else
                 fill="currentColor"
-              />{{ busy === m.id ? "处理中" : active(m.id) ? "停止" : "启动" }}
+              />{{ busy.has(m.id) || states[m.id] === '处理中' ? "处理中" : active(m.id) ? "停止" : "启动" }}
             </button>
           </article>
         </section>
@@ -528,7 +640,12 @@ setInterval(() => {
             </button>
             <button title="关闭搜索" @click="closeFind"><X /></button>
           </div>
-          <div class="output" ref="log" @scroll="updateFollow">
+          <div
+            class="output"
+            ref="log"
+            @scroll="updateFollow"
+            @contextmenu.prevent="context($event)"
+          >
             <div v-if="!lines.length" class="empty">
               <Terminal />等待应用输出
             </div>
@@ -556,7 +673,7 @@ setInterval(() => {
         </div>
       </template>
       <p v-else>
-        {{ loading ? "正在读取 IDEA 运行配置…" : "未发现可启动的 Maven 应用" }}
+        {{ loading ? "正在读取 IDEA 运行配置…" : fromCache ? "暂无缓存，请点击左下角重新扫描或手动添加项目" : "未发现可启动的 Maven 应用" }}
       </p>
     </main>
   </div>

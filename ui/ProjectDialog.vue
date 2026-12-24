@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onMounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { Options, Tools, Kind } from "./tools";
 const props = defineProps<{
@@ -8,8 +8,9 @@ const props = defineProps<{
   project: string;
   title: string;
   count: number;
+  editable: boolean;
 }>();
-const external = props.project.startsWith("/");
+const external = props.editable;
 const emit = defineEmits<{ done: [id: string, name: string]; cancel: [] }>();
 const dialog = ref<HTMLDialogElement>(),
   path = ref(external ? props.project : ""),
@@ -18,17 +19,28 @@ const dialog = ref<HTMLDialogElement>(),
   saving = ref(false);
 onMounted(() => dialog.value?.showModal());
 const kinds: Kind[] = ["jdk", "maven"];
-const tools = ref<Tools>({
-  ...(props.options?.configured[props.project] ?? { jdk: null, maven: null }),
-});
+const tools = ref<Tools>({ jdk: null, maven: null });
+const changed = ref(false);
+watch(
+  () => props.options,
+  (options) => {
+    if (!changed.value)
+      tools.value = {
+        ...(options?.configured[props.project] ?? { jdk: null, maven: null }),
+      };
+  },
+  { immediate: true },
+);
 async function browse(kind?: Kind) {
   try {
     const dir = await invoke<string | null>("pick_folder", {
       kind: kind ?? null,
     });
     if (dir) {
-      if (kind) tools.value[kind] = dir;
-      else path.value = dir;
+      if (kind) {
+        tools.value[kind] = dir;
+        changed.value = true;
+      } else path.value = dir;
     }
   } catch (e) {
     error.value = String(e);
@@ -50,9 +62,9 @@ async function save() {
         : await invoke<string>("add_project", {
             path: path.value.trim(),
             previous: external ? props.project : null,
-            tools: props.mode === "edit" ? tools.value : null,
+            tools: changed.value ? tools.value : null,
           });
-    if (props.mode === "edit" && id === props.project && props.options) {
+    if (props.mode === "edit" && id === props.project && changed.value) {
       await invoke("set_tools", { key: id, tools: tools.value });
     }
     emit("done", id, name.value.trim());
@@ -102,7 +114,7 @@ async function save() {
           <template v-for="kind in kinds" :key="kind">
             <label :for="kind">{{ kind === "jdk" ? "JDK" : "Maven" }}</label>
             <div>
-              <select :id="kind" v-model="tools[kind]">
+              <select :id="kind" v-model="tools[kind]" @change="changed = true">
                 <option
                   v-for="(item, i) in options[kind]"
                   :key="item.path"

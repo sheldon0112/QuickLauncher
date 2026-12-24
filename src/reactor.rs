@@ -13,6 +13,7 @@ struct Pom {
     artifact_id: String,
     version: Option<String>,
     packaging: String,
+    properties: std::collections::HashMap<String, String>,
     scope: String,
     parent: Option<Box<Pom>>,
     dependencies: Dependencies,
@@ -27,14 +28,7 @@ fn read(dir: &Path) -> Result<Pom> {
     Ok(quick_xml::de::from_str(xml.trim_start_matches('\u{feff}'))?)
 }
 pub fn validate_module(dir: &Path) -> Result<()> {
-    if !dir.join("pom.xml").is_file() {
-        return Err("请选择包含 pom.xml 的应用目录".into());
-    }
-    let pom = read(dir)?;
-    if pom.artifact_id.is_empty() || pom.packaging == "pom" {
-        return Err("请选择具体应用模块，不能选择聚合 POM".into());
-    }
-    Ok(())
+    application(dir).map(|_| ())
 }
 fn matches(dep: &Pom, local: &Pom) -> bool {
     let parent = local.parent.as_deref();
@@ -154,4 +148,77 @@ mod tests {
             assert!(!matches(&dep, &local));
         }
     }
+}
+
+fn application(dir: &Path) -> Result<Pom> {
+    if !dir.join("pom.xml").is_file() {
+        return Err("请选择包含 pom.xml 的应用目录".into());
+    }
+    let pom = read(dir)?;
+    if pom.artifact_id.is_empty() || pom.packaging == "pom" {
+        return Err("请选择具体应用模块，不能选择聚合 POM".into());
+    }
+    Ok(pom)
+}
+
+pub fn module_port(dir: &Path) -> Result<Option<u16>> {
+    let pom = application(dir)?;
+    let mut key = "maven.tomcat.port";
+    for _ in 0..=pom.properties.len() {
+        let Some(value) = pom.properties.get(key) else {
+            // 未声明或继承自父 POM、Profile 的属性交给 Maven 解析。
+            return Ok(None);
+        };
+        let value = value.trim();
+        if let Some(name) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            key = name;
+            continue;
+        }
+        return value
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .map(Some)
+            .ok_or_else(|| "无效的 Tomcat 端口".into());
+    }
+    Err("端口属性循环引用".into())
+}
+#[test]
+fn resolve_port() {
+    let d = tempfile::tempdir().unwrap();
+    for value in [
+        "${http.port}",
+        "9081",
+        "0",
+        "${missing}",
+        "${maven.tomcat.port}",
+    ] {
+        fs::write(d.path().join("pom.xml"),format!("<project><artifactId>web</artifactId><properties><!-- <maven.tomcat.port>1</maven.tomcat.port> --><http.port>9081</http.port><maven.tomcat.port>{value}</maven.tomcat.port></properties></project>")).unwrap();
+        assert_eq!(
+            module_port(d.path()).ok(),
+            match value {
+                "9081" | "${http.port}" => Some(Some(9081)),
+                "${missing}" => Some(None),
+                _ => None,
+            }
+        );
+    }
+}
+
+#[test]
+fn inherited_port_keeps_module_available() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let web = root.path().join("web");
+    fs::create_dir(&web)?;
+    fs::write(
+        root.path().join("pom.xml"),
+        "<project><groupId>a</groupId><artifactId>base</artifactId><version>1</version><packaging>pom</packaging><properties><http.port>9080</http.port></properties></project>",
+    )?;
+    fs::write(
+        web.join("pom.xml"),
+        r#"<project><parent><groupId>a</groupId><artifactId>base</artifactId><version>1</version></parent><artifactId>web</artifactId><properties><maven.tomcat.port>${http.port}</maven.tomcat.port></properties></project>"#,
+    )?;
+    validate_module(&web)?;
+    assert_eq!(module_port(&web)?, None);
+    Ok(())
 }

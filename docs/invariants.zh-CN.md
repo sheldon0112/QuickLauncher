@@ -15,7 +15,7 @@
 在仓库根目录执行。首次准备前端依赖用 `npm ci`。若缺少 `dist/`，先构建前端。
 
 ```sh
-npm run build
+npm run test:ui
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
@@ -35,8 +35,22 @@ git diff --cached --check
 | 核心 | `selects_only_child_environment` | 检查工具路径和子进程环境 |
 | 桌面 | `removes_only_launcher_records` | 旧配置、同名前缀、保留原 POM 与扫描隐藏 |
 | 桌面 | `tool_selection_is_scoped_and_resettable` | 环境按项目保存、隔离及恢复默认 |
+| 核心 | `partial_scan`、`resolve_port`、`inherited_port_keeps_module_available` | 损坏配置与正常配置并存，忽略端口注释，解析本地属性并拒绝循环，继承属性交给 Maven |
+| 桌面 | `hidden_projects_emit_no_diagnostics`、`ignore_restore_and_rediscover` | 隐藏项目内的损坏配置不再提示，重复配置去重。重读规则后提示仍被忽略，补齐 POM 后模块可用 |
+| 桌面 | `ignores_are_scoped_and_fail_closed`、`locate_and_copy_exact_path` | 同路径不同类别、批量恢复、损坏配置与过期目标，定位祖先及中文路径复制。以测试进程接收复制内容，不改系统剪贴板 |
+| 桌面 | `multiple_scan_roots`、`scan_settings_round_trip` | 多目录同名隔离、隐藏及离线目录，旧配置默认值、开关与目录开关持久化、别名路径去重 |
+| 桌面 | `cached_start_then_refresh`、`cache_boundary_and_manual_registration` | 冷启动、缓存不触发发现、增删合并、缓存损坏和越界路径、隐藏项与手动登记隔离 |
+| 桌面 | `active_module_survives_background_refresh` | 刷新期间保留正在处理的模块与日志，任务结束后可移除 |
+| 桌面 | `external_without_workspace` | 缺少默认目录时登记、迁移、重读设置和移除 |
+| 桌面 | `scan_keeps_modules_with_unknown_or_invalid_ports` | 继承端口和无效端口均保留模块，仅无效端口产生扫描提示并阻止启动 |
+| 桌面 | `lifecycle`、`owned_listener`、`wrapped_listener` | 端口变更、组长和同组子进程监听、外部监听拒绝、预检拒绝不写聚合文件、过期重启、慢停止期间可查询、损坏配置保留 |
+| 桌面 | `leader_exits_first`、`escalates_after_timeout` | 组长先退出、信号失败和超时回收 |
+| 桌面 | `overlapping_starts_ignore_scan_port`、`restart_reserves_live_and_target_ports` | A 的端口改动后 B 可使用旧扫描端口，重启时仍保护旧实例与预留目标 |
+| 桌面 | `residual_group_logs_once`、`query_failure_is_not_startup_failure` | 组长先退出、状态查询失败、重复轮询诊断去重、原实例可停止 |
+| Vue | `tests/windows.mjs` | 延迟工具响应、重新唤起快捷窗口、A → B → A 的旧日志、状态和错误，重新扫描保留当前启动错误，切换模块后忽略旧操作错误。双窗口端口同步、快捷窗口加载恢复、保留操作失败、停止残留实例。侧栏分组独立折叠和搜索恢复，右键取消清屏及按模块清屏。扫描管理单条及批量操作、恢复入口与写入失败 |
+| Vue | `tests/windows.mjs` 扫描设置与缓存场景 | 目录增删、停用、关闭自动扫描、手动刷新、刷新失败回退、双窗口选择保护 |
 
-测试名变更时同步更新。使用过滤参数时检查实际执行数量。当前 npm 脚本仅包含构建与打包，类型检查不覆盖界面行为。
+测试名变更时同步更新。使用过滤参数时检查实际执行数量。桌面进程测试使用 macOS 自带工具和 Python 3。`npm run test:ui` 包含构建，使用本机 Chrome 和模拟 IPC，不验证原生快捷键和 WebKit。
 
 ## 手动回归场景
 
@@ -44,6 +58,8 @@ git diff --cached --check
 
 | 场景 | 操作 | 必须保持的行为 |
 | --- | --- | --- |
+| 目录与缓存 | 使用两个含同名模块的临时工作目录，重开并对比缓存与全量发现，切换启动开关 | 两个项目独立，关闭后新增模块须手动刷新才出现。记录相同工作区加载阶段耗时，区分窗口启动总时长 |
+| 扫描管理 | 临时工程制造两个缺少 POM 的目录，忽略后重开，恢复后隐藏所属项目，再重新添加 | 模块列表不因忽略变化，隐藏项目不再报警。定位缺失路径时 Finder 选中上级，复制内容仍是原路径 |
 | 同名模块 | 两个项目使用相同模块名，一个项目启动后刷新并切换 | 选择、日志、端口与停止目标各自正确 |
 | 端口被占 | 用独立测试进程占用目标端口再启动 | 启动器报告冲突，外部进程仍运行 |
 | 项目移除 | 右键非当前项目，依次尝试取消、运行中移除、停止后确认、重新扫描及重新添加 | 取消无副作用，运行中拒绝移除，确认后两个窗口均不再列出，原文件内容不变 |
