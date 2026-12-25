@@ -10,7 +10,7 @@ mod tools;
 mod updates;
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -30,8 +30,7 @@ static NEXT_LOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 struct Output {
     epoch: u64,
-    next_seq: u64,
-    lines: VecDeque<(u64, String)>,
+    lines: Vec<String>,
     ready: bool,
     url: Option<String>,
     failed: bool,
@@ -43,8 +42,7 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             epoch: NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            next_seq: 0,
-            lines: VecDeque::new(),
+            lines: Vec::new(),
             ready: false,
             url: None,
             failed: false,
@@ -54,48 +52,14 @@ impl Default for Output {
     }
 }
 
-const MAX_LOG_LINES: usize = 600;
-
 impl Output {
     fn push_line(&mut self, line: String) {
-        if self.lines.len() >= MAX_LOG_LINES {
-            self.lines.pop_front();
-        }
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.lines.push_back((self.next_seq, line));
+        self.lines.push(line);
     }
 
     fn clear(&mut self) {
         self.lines.clear();
-        self.next_seq = 0;
         self.epoch = NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn slice_since(&self, epoch: Option<u64>, since: Option<u64>) -> (Vec<String>, bool) {
-        if epoch == Some(self.epoch)
-            && let Some(cursor) = since
-        {
-            if cursor >= self.next_seq {
-                return (Vec::new(), false);
-            }
-            if self
-                .lines
-                .front()
-                .is_some_and(|(first, _)| *first <= cursor.saturating_add(1))
-            {
-                let delta = self
-                    .lines
-                    .iter()
-                    .filter(|(seq, _)| *seq > cursor)
-                    .map(|(_, line)| line.clone())
-                    .collect();
-                return (delta, false);
-            }
-        }
-        (
-            self.lines.iter().map(|(_, line)| line.clone()).collect(),
-            true,
-        )
     }
 }
 struct Job {
@@ -324,6 +288,7 @@ fn modules(jobs: State<'_, Jobs>) -> Vec<Module> {
 }
 #[derive(Serialize)]
 struct Snapshot {
+    log_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<Vec<Module>>,
     ports: HashMap<String, Option<u16>>,
@@ -343,20 +308,30 @@ async fn snapshot(
     id: String,
     since: Option<u64>,
     epoch: Option<u64>,
+    include_logs: Option<bool>,
 ) -> Result<Snapshot> {
     tauri::async_runtime::spawn_blocking(move || {
         let jobs = app.state::<Jobs>();
-        read_snapshot_since(&jobs, &id, epoch, since)
+        read_snapshot_since(&jobs, &id, epoch, since, include_logs.unwrap_or(true))
     })
     .await
     .map_err(error)
 }
 #[cfg(test)]
 fn read_snapshot(jobs: &Jobs, id: &str) -> Snapshot {
-    read_snapshot_since(jobs, id, None, None)
+    read_snapshot_since(jobs, id, None, None, true)
 }
-fn read_snapshot_since(jobs: &Jobs, id: &str, epoch: Option<u64>, since: Option<u64>) -> Snapshot {
+const LOG_PAGE_SIZE: usize = 2048;
+
+fn read_snapshot_since(
+    jobs: &Jobs,
+    id: &str,
+    epoch: Option<u64>,
+    since: Option<u64>,
+    include_logs: bool,
+) -> Snapshot {
     let mut data = Snapshot {
+        log_more: false,
         catalog: id.is_empty().then(Vec::new),
         ports: HashMap::new(),
         instances: HashMap::new(),
@@ -396,12 +371,15 @@ fn read_snapshot_since(jobs: &Jobs, id: &str, epoch: Option<u64>, since: Option<
             "启动中"
         };
         data.states.insert(key.clone(), status.into());
-        if key == id {
-            let (lines, reset) = out.slice_since(epoch, since);
-            data.lines = lines;
+        if include_logs && key == id {
+            let cursor = since.filter(|_| epoch == Some(out.epoch));
+            let start = cursor.unwrap_or(0).min(out.lines.len() as u64) as usize;
+            let end = (start + LOG_PAGE_SIZE).min(out.lines.len());
+            data.lines = out.lines[start..end].to_vec();
             data.log_epoch = Some(out.epoch);
-            data.log_end = Some(out.next_seq);
-            data.log_reset = Some(reset);
+            data.log_end = Some(end as u64);
+            data.log_reset = Some(cursor.is_none());
+            data.log_more = end < out.lines.len();
         }
     }
     if let Some(list) = data.catalog.as_mut() {
@@ -467,6 +445,16 @@ async fn action(
     .await
     .map_err(error)?
 }
+
+#[tauri::command]
+async fn copy_text(window: tauri::WebviewWindow, text: String) -> Result<()> {
+    if window.label() != "main" {
+        return Err("请在主窗口复制内容".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || platform::copy_text_to_clipboard(&text))
+        .await
+        .map_err(error)?
+}
 fn main() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
@@ -489,6 +477,7 @@ fn main() {
             updates::install_update,
             snapshot,
             action,
+            copy_text,
             tools::tool_options,
             projects::set_tools,
             projects::add_project,
@@ -570,7 +559,7 @@ fn scan_cancel_invalidates_previous_ticket() {
 }
 
 #[test]
-fn incremental_snapshot_returns_delta_and_handles_clear_and_eviction() {
+fn incremental_snapshot_retains_initial_lines_and_handles_clear() {
     let jobs = Jobs::default();
     let job = process::test_job("demo/web", PathBuf::from("/tmp/demo/web"), Some(9080));
     let output = job.output.clone();
@@ -581,14 +570,14 @@ fn incremental_snapshot_returns_delta_and_handles_clear_and_eviction() {
         out.push_line("line 1".into());
         out.push_line("line 2".into());
     }
-    let first = read_snapshot_since(&jobs, "demo/web", None, None);
+    let first = read_snapshot_since(&jobs, "demo/web", None, None, true);
     assert_eq!(first.lines, ["line 1", "line 2"]);
     assert_eq!(first.log_reset, Some(true));
     assert_eq!(first.log_end, Some(2));
     let epoch = first.log_epoch;
 
     // 无新日志时返回空数组
-    let idle = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end);
+    let idle = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end, true);
     assert!(idle.lines.is_empty());
     assert_eq!(idle.log_reset, Some(false));
     assert_eq!(idle.log_end, Some(2));
@@ -599,37 +588,60 @@ fn incremental_snapshot_returns_delta_and_handles_clear_and_eviction() {
         out.push_line("line 3".into());
         out.push_line("line 4".into());
     }
-    let delta = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end);
+    let delta = read_snapshot_since(&jobs, "demo/web", epoch, first.log_end, true);
     assert_eq!(delta.lines, ["line 3", "line 4"]);
     assert_eq!(delta.log_reset, Some(false));
     assert_eq!(delta.log_end, Some(4));
 
-    // 超过 600 行淘汰导致游标断层时自动全量回退
+    // 超过原 600 行后依然完整保留初始日志并支持增量返回
     {
         let mut out = output.lock().unwrap();
-        for i in 5..=610 {
+        for i in 5..=800 {
             out.push_line(format!("line {i}"));
         }
     }
-    let evicted = read_snapshot_since(&jobs, "demo/web", epoch, delta.log_end);
-    assert_eq!(evicted.lines.len(), 600);
-    assert_eq!(evicted.lines.first().map(String::as_str), Some("line 11"));
-    assert_eq!(evicted.log_reset, Some(true));
+    let more = read_snapshot_since(&jobs, "demo/web", epoch, delta.log_end, true);
+    assert_eq!(more.lines.len(), 796);
+    assert_eq!(more.lines.first().map(String::as_str), Some("line 5"));
+    assert_eq!(more.lines.last().map(String::as_str), Some("line 800"));
+    assert_eq!(more.log_reset, Some(false));
+    assert_eq!(more.log_end, Some(800));
+
+    let full = read_snapshot_since(&jobs, "demo/web", None, None, true);
+    assert_eq!(full.lines.len(), 800);
+    assert_eq!(full.lines.first().map(String::as_str), Some("line 1"));
+    assert_eq!(full.lines.last().map(String::as_str), Some("line 800"));
+    assert_eq!(full.log_reset, Some(true));
 
     // 清屏后 epoch 改变，旧游标自动重置为空
+    for i in 801..=LOG_PAGE_SIZE + 1 {
+        output.lock().unwrap().push_line(format!("line {i}"));
+    }
+    let paused = read_snapshot_since(&jobs, "demo/web", epoch, more.log_end, false);
+    assert!(paused.lines.is_empty());
+    assert!(paused.states.contains_key("demo/web"));
+    assert_eq!(paused.log_end, None);
+    let page = read_snapshot_since(&jobs, "demo/web", None, None, true);
+    assert_eq!(page.lines.len(), LOG_PAGE_SIZE);
+    assert!(page.log_more);
+    let tail = read_snapshot_since(&jobs, "demo/web", epoch, page.log_end, true);
+    assert_eq!(tail.lines, [format!("line {}", LOG_PAGE_SIZE + 1)]);
+    assert!(!tail.log_more);
+
     output.lock().unwrap().clear();
-    let cleared = read_snapshot_since(&jobs, "demo/web", evicted.log_epoch, evicted.log_end);
+    let cleared = read_snapshot_since(&jobs, "demo/web", more.log_epoch, more.log_end, true);
     assert!(cleared.lines.is_empty());
     assert_eq!(cleared.log_reset, Some(true));
-    assert_ne!(cleared.log_epoch, evicted.log_epoch);
+    assert_ne!(cleared.log_epoch, more.log_epoch);
+    assert_eq!(cleared.log_end, Some(0));
 }
 
 #[test]
-fn pump_micro_batch_detects_signals_and_caps_lines() {
+fn pump_micro_batch_detects_signals_and_retains_all_lines() {
     let mut payload = String::new();
     payload.push_str("Running war on http://localhost:9080/demo\n");
     payload.push_str("Starting ProtocolHandler\n");
-    for i in 3..=620 {
+    for i in 3..=800 {
         payload.push_str(&format!("batch line {i}\n"));
     }
     payload.push_str("BUILD FAILURE\n");
@@ -638,13 +650,14 @@ fn pump_micro_batch_detects_signals_and_caps_lines() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let out = output.lock().unwrap();
-        if out.failed && out.lines.len() == MAX_LOG_LINES {
+        if out.failed && out.lines.len() == 801 {
             assert!(out.ready);
             assert_eq!(out.url.as_deref(), Some("http://localhost:9080/demo/"));
             assert_eq!(
-                out.lines.back().map(|(_, s)| s.as_str()),
-                Some("BUILD FAILURE")
+                out.lines.first().map(String::as_str),
+                Some("Running war on http://localhost:9080/demo")
             );
+            assert_eq!(out.lines.last().map(String::as_str), Some("BUILD FAILURE"));
             break;
         }
         drop(out);

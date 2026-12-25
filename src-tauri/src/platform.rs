@@ -315,7 +315,10 @@ fn find_windows_idea() -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-pub(crate) fn copy_with_command(cmd: &mut std::process::Command, path: &Path) -> Result<bool> {
+pub(crate) fn copy_bytes_with_command(
+    cmd: &mut std::process::Command,
+    bytes: &[u8],
+) -> Result<bool> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = cmd
@@ -323,14 +326,56 @@ pub(crate) fn copy_with_command(cmd: &mut std::process::Command, path: &Path) ->
         .stdin(Stdio::piped())
         .spawn()
         .map_err(error)?;
-    let written = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(path.as_os_str().as_encoded_bytes());
+    let written = child.stdin.take().unwrap().write_all(bytes);
     let status = child.wait().map_err(error)?;
     written.map_err(error)?;
     Ok(status.success())
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn copy_with_command(cmd: &mut std::process::Command, path: &Path) -> Result<bool> {
+    copy_bytes_with_command(cmd, path.as_os_str().as_encoded_bytes())
+}
+
+#[cfg(windows)]
+fn copy_wide_to_clipboard(wide: &[u16]) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let bytes = std::mem::size_of_val(wide);
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("无法打开剪贴板".into());
+        }
+        let result = (|| -> Result<()> {
+            if EmptyClipboard() == 0 {
+                return Err("清空剪贴板失败".into());
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                return Err("分配剪贴板内存失败".into());
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return Err("锁定剪贴板内存失败".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                return Err("写入剪贴板失败".into());
+            }
+            Ok(())
+        })();
+        CloseClipboard();
+        result
+    }
 }
 
 pub fn copy_to_clipboard(path: &Path) -> Result<()> {
@@ -345,49 +390,37 @@ pub fn copy_to_clipboard(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::{
-            Foundation::GlobalFree,
-            System::{
-                DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-                Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            },
-        };
-        const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
-        unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("无法打开剪贴板".into());
-            }
-            let result = (|| -> Result<()> {
-                if EmptyClipboard() == 0 {
-                    return Err("清空剪贴板失败".into());
-                }
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if hmem.is_null() {
-                    return Err("分配剪贴板内存失败".into());
-                }
-                let ptr = GlobalLock(hmem) as *mut u16;
-                if ptr.is_null() {
-                    GlobalFree(hmem);
-                    return Err("锁定剪贴板内存失败".into());
-                }
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                GlobalUnlock(hmem);
-                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                    GlobalFree(hmem);
-                    return Err("写入剪贴板失败".into());
-                }
-                Ok(())
-            })();
-            CloseClipboard();
-            result
-        }
+        copy_wide_to_clipboard(&wide)
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let _ = path;
         Err("当前平台暂不支持复制路径".into())
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if copy_bytes_with_command(
+            &mut std::process::Command::new("/usr/bin/pbcopy"),
+            text.as_bytes(),
+        )? {
+            Ok(())
+        } else {
+            Err("复制到剪贴板失败".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        copy_wide_to_clipboard(&wide)
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = text;
+        Err("当前平台暂不支持复制到剪贴板".into())
     }
 }
 
@@ -416,5 +449,22 @@ mod tests {
         let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
         assert!(resolve_idea_path(&dir.join("missing")).is_err());
         assert!(resolve_idea_path(&dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_text_writes_multiline_utf8() {
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("copied.log");
+        let payload = "第一行初始日志\nWARN 中间警告\nERROR 异常堆栈：中文";
+        let mut sink = Command::new("/usr/bin/tee");
+        sink.arg(&out).stdout(Stdio::null());
+        assert!(copy_bytes_with_command(&mut sink, payload.as_bytes()).unwrap());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), payload);
+        assert!(
+            !copy_bytes_with_command(&mut Command::new("/usr/bin/false"), payload.as_bytes())
+                .unwrap_or(false)
+        );
     }
 }

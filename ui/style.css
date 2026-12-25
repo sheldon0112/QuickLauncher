@@ -359,6 +359,7 @@ code {
   border: 1px solid var(--edge);
 }
 .output {
+  overflow-anchor: none;
   background: var(--log);
   border-top: 1px solid var(--edge);
   padding: 12px 24px;
