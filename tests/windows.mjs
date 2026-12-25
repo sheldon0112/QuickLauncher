@@ -130,6 +130,31 @@ async function windowFor(t, scenario) {
             await new Promise((r) => (window.finish = r));
             if (s === "error") throw new Error("旧错误");
           }
+          if (s === "late-page") {
+            const firstModule = a.id === "Demo/Frame";
+            if (firstModule && a.since === 1)
+              await new Promise((r) => (window.finish = r));
+            return {
+              ports: {}, states: {}, instances: {},
+              lines: firstModule ? [a.since ? "旧模块尾页" : "旧模块首页"] : ["新模块"],
+              log_epoch: firstModule ? 1 : 2, log_end: a.since ? 2 : 1,
+              log_more: firstModule && !a.since, log_reset: !a.since,
+            };
+          }
+          if (s === "paged") {
+            const start = a.since ?? 0;
+            const total = window.total ?? 100000;
+            const end = Math.min(total, start + 2048);
+            (window.requests ??= []).push(a);
+            return {
+              ports: {}, states: { "Demo/Frame": "运行中" }, instances: {},
+              lines: a.includeLogs === false ? [] : Array.from(
+                { length: end - start }, (_, i) => "记录-" + (start + i + 1) + "#",
+              ),
+              log_epoch: 1, log_end: end, log_more: end < total,
+              log_reset: !start,
+            };
+          }
           if (s === "delta-logs") {
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
@@ -148,18 +173,36 @@ async function windowFor(t, scenario) {
               log_reset: n === 1 || n === 3,
             };
           }
-          if (s === "static-logs") {
+          if (s === "long-logs") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              states: { "Demo/Frame": "运行中", "Demo/Bidder": "已停止" },
+              instances: { "Demo/Frame": 1 },
+              lines:
+                n === 1
+                  ? Array.from({ length: 500 }, (_, i) => "初始日志 " + (i + 1))
+                  : n === 2
+                    ? Array.from({ length: 200 }, (_, i) => "追加日志 " + (i + 501))
+                    : [],
+              log_epoch: 1,
+              log_end: n === 1 ? 500 : 700,
+              log_reset: n === 1,
+            };
+          }
+          if (s === "static-logs" || s === "copy-error") {
+            const isCleared = cleared.has(a.id);
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
               states: { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" },
               instances: {},
-              lines:
-                n === 1
+              lines: isCleared
+                ? []
+                : n === 1
                   ? Array.from({ length: 80 }, (_, i) => "历史日志行 " + (i + 1))
                   : [],
-              log_epoch: 1,
-              log_end: 80,
-              log_reset: n === 1,
+              log_epoch: isCleared ? 2 : 1,
+              log_end: isCleared ? 0 : 80,
+              log_reset: isCleared || n === 1,
             };
           }
           return {
@@ -187,6 +230,11 @@ async function windowFor(t, scenario) {
             ],
             maven: [{ path: "/m", version: "3" }],
           };
+        }
+        if (cmd === "copy_text") {
+          window.calls.push([cmd, a]);
+          if (s === "copy-error") throw new Error("写入剪贴板失败");
+          return null;
         }
         if (cmd === "action" && a.op === "clear") cleared.add(a.id);
         if (cmd === "action" && s === "quick-retry") throw new Error("启动失败");
@@ -584,4 +632,134 @@ test("窗口隐藏时暂停轮询，恢复可见后立即补拉快照", async (t
     document.dispatchEvent(new Event("visibilitychange"));
   });
   await p.waitForFunction((last) => window.seq > last, before);
+});
+
+test("超过 600 行增量日志仍保留初始日志内容", async (t) => {
+  const p = await windowFor(t, "long-logs");
+  await p.locator(".output").getByText("追加日志 700").waitFor();
+  await p.locator(".output").evaluate((el) => (el.scrollTop = 0));
+  await p.locator(".output").getByText("初始日志 1", { exact: true }).waitFor();
+  await p.getByTitle("跟随最新日志").click();
+  await p.locator(".output").getByText("追加日志 700", { exact: true }).waitFor();
+});
+
+test("日志支持工具栏和右键复制全部或选中内容，暂停图标按状态切换", async (t) => {
+  const p = await windowFor(t, "static-logs");
+  const output = p.locator(".output");
+  await output.getByText("历史日志行 80").waitFor();
+
+  const followBtn = p.getByTitle("暂停跟随");
+  await followBtn.locator("svg.lucide-pause").waitFor();
+  assert.equal(await followBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(await followBtn.evaluate((el) => el.classList.contains("blue")), false);
+
+  await followBtn.click();
+  const resumeBtn = p.getByTitle("跟随最新日志");
+  await resumeBtn.locator("svg.lucide-chevrons-down").waitFor();
+  assert.equal(await resumeBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(await resumeBtn.evaluate((el) => el.classList.contains("blue")), true);
+  await resumeBtn.click();
+  await p.getByTitle("暂停跟随").locator("svg.lucide-pause").waitFor();
+
+  const copyBtn = p.getByTitle("复制全部日志");
+  await copyBtn.click();
+  await p.getByTitle("已复制日志").waitFor();
+  assert.equal(await p.evaluate(() => window.calls[0][0]), "copy_text");
+  assert.match(
+    await p.evaluate(() => window.calls[0][1].text),
+    /^历史日志行 1\n[\s\S]*\n历史日志行 80$/,
+  );
+
+  // 无选区时右键只显示复制全部日志和清屏
+  await output.click({ button: "right" });
+  assert.equal(await p.getByRole("button", { name: "复制选中内容", exact: true }).count(), 0);
+  await p.getByRole("button", { name: "复制全部日志", exact: true }).click();
+  assert.equal(await p.evaluate(() => window.calls.length), 2);
+
+  // 选中局部日志后右键可复制选中内容
+  const lastRow = output.locator("div").last();
+  await lastRow.evaluate((el) => {
+    const textNode = Array.from(el.childNodes).find(
+      (n) => n.nodeType === Node.TEXT_NODE && n.nodeValue,
+    );
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 5);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  });
+  await lastRow.click({ button: "right" });
+  await p.getByRole("button", { name: "复制选中内容", exact: true }).click();
+  assert.deepEqual(await p.evaluate(() => window.calls.at(-1)), [
+    "copy_text",
+    { text: "历史日志行" },
+  ]);
+
+  // 清屏后日志为空，工具栏复制按钮禁用
+  await p.getByTitle("清空日志").click();
+  await output.getByText("等待应用输出").waitFor();
+  assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+});
+
+test("复制日志失败时显示错误且不标记已复制", async (t) => {
+  const p = await windowFor(t, "copy-error");
+  await p.locator(".output").getByText("历史日志行 80").waitFor();
+  await p.getByTitle("复制全部日志").click();
+  await p.getByText(/写入剪贴板失败/).waitFor();
+  assert.equal(await p.getByTitle("已复制日志").count(), 0);
+});
+
+test("十万行分页、跨页搜索、暂停只读状态并按游标恢复", async (t) => {
+  const p = await windowFor(t, "paged");
+  const out = p.locator(".output");
+  await out.getByText("记录-100000#").waitFor({ timeout: 10000 });
+  assert.ok(await out.locator("div").count() < 1000);
+  await p.getByTitle("暂停跟随").click();
+  await p.evaluate(() => {
+    window.total = 100003;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await p.waitForFunction(() => window.requests.at(-1).includeLogs === false);
+  await p.evaluate(async () => {
+    for (let i = 0; i < 300; i++) {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await scheduler.yield();
+    }
+  });
+  assert.ok(await p.evaluate(() => window.requests.slice(-300).every(
+    (a) => a.includeLogs === false && a.since === 100000,
+  )));
+  await p.getByTitle("复制全部日志").click();
+  assert.ok(await p.evaluate(() => {
+    const rows = window.calls.at(-1)[1].text.split("\n");
+    return rows.length === 100000 && rows.every((row, i) => row === "记录-" + (i + 1) + "#");
+  }));
+  await p.getByTitle("跟随最新日志").click();
+  await out.getByText("记录-100003#").waitFor();
+  await p.locator('[title^="搜索日志"]').click();
+  await p.getByPlaceholder("搜索日志").fill("记录-2049#");
+  const checkMatch = (text) => p.waitForFunction((expected) => {
+    const mark = document.querySelector(".output mark.current");
+    const box = document.querySelector(".output").getBoundingClientRect();
+    const rect = mark?.getBoundingClientRect();
+    return mark?.textContent === expected && rect.top >= box.top && rect.bottom <= box.bottom;
+  }, text);
+  await checkMatch("记录-2049#");
+  await p.getByPlaceholder("搜索日志").fill("记录-99999#");
+  await checkMatch("记录-99999#");
+  await p.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await p.waitForFunction(() => window.requests.at(-1).includeLogs === false);
+  await p.keyboard.press("Escape");
+  await p.getByTitle("暂停跟随").waitFor();
+  await out.getByText("记录-100003#").waitFor();
+});
+
+test("分页补拉中切换模块，丢弃旧模块的尾页", async (t) => {
+  const p = await windowFor(t, "late-page");
+  await p.waitForFunction(() => typeof window.finish === "function");
+  await p.locator("article").last().click();
+  await p.locator(".output").getByText("新模块").waitFor();
+  await p.evaluate(() => window.finish());
+  assert.equal(await p.locator(".output").innerText(), "新模块");
 });

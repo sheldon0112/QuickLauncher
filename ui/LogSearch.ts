@@ -2,7 +2,7 @@ import { computed, ref, nextTick, watch, type Ref } from "vue";
 import type { LogRow } from "./modules";
 export function useLogSearch(
   lines: Ref<LogRow[]>,
-  log: Ref<HTMLElement | undefined>,
+  reveal: (row: number) => void,
 ) {
   const searching = ref(false),
     term = ref(""),
@@ -14,26 +14,36 @@ export function useLogSearch(
       "(" + term.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")",
       "gi",
     );
-    const rows = term.value
-      ? lines.value.map((line) =>
-          line.text
-            .split(pattern)
-            .map((text, i) => ({ text, id: i % 2 ? ++count : 0 })),
-        )
-      : [];
-    return { rows, count };
+    // 只记录每行之前的命中数，渲染时再拆分可见行。
+    const offsets: number[] = [];
+    if (term.value) {
+      for (const line of lines.value) {
+        offsets.push(count);
+        count += line.text.match(pattern)?.length ?? 0;
+      }
+    }
+    return { offsets, count, pattern };
   });
+  function parts(row: number) {
+    let id = results.value.offsets[row];
+    return lines.value[row].text.split(results.value.pattern)
+      .map((text, i) => ({ text, id: i % 2 ? ++id : 0 }));
+  }
+  let pending = false;
   function move(delta: number) {
     const n = results.value.count;
     if (!n) return;
     hit.value = ((hit.value - 1 + delta + n) % n) + 1;
-    void nextTick(() =>
-      log.value
-        ?.querySelector("mark.current")
-        ?.scrollIntoView({ block: "center" }),
-    );
+    const next = results.value.offsets.findIndex((n) => n >= hit.value);
+    pending = true;
+    reveal((next < 0 ? results.value.offsets.length : next) - 1);
   }
-  watch([term, lines], () => {
+  function centerMatch(el: Element | null) {
+    if (!el || !pending) return;
+    pending = false;
+    void nextTick(() => el.scrollIntoView({ block: "center" }));
+  }
+  watch([term, lines, () => lines.value.length], () => {
     hit.value = results.value.count ? 1 : 0;
     move(0);
   });
@@ -54,6 +64,8 @@ export function useLogSearch(
     findInput,
     hit,
     results,
+    parts,
+    centerMatch,
     move,
     openFind,
     closeFind,

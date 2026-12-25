@@ -17,6 +17,7 @@ export type Snapshot = {
   lines: string[];
   log_epoch?: number;
   log_end?: number;
+  log_more?: boolean;
   log_reset?: boolean;
 };
 

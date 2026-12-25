@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import UpdateControl from "./UpdateControl.vue";
-import { ref, computed, nextTick, watch } from "vue";
+import { useVirtualizer } from "@tanstack/vue-virtual";
+import { ref, shallowReactive, computed, nextTick, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Search,
@@ -17,7 +18,10 @@ import {
   Globe,
   Terminal,
   Trash2,
-  ArrowDownToLine,
+  Pause,
+  ChevronsDown,
+  Copy,
+  Check,
   Boxes,
   Layers,
   CodeXml,
@@ -56,8 +60,7 @@ import {
 const modules = ref<Mod[]>([]),
   instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
-  lines = ref<LogRow[]>([]);
-const MAX_LOG_LINES = 600;
+  lines = ref(shallowReactive<LogRow[]>([]));
 let nextRowId = 1,
   logEpoch: number | undefined,
   logEnd: number | undefined;
@@ -145,11 +148,12 @@ function rename() {
 function select(id: string) {
   if (current.value !== id) {
     closeFind();
+    resetCopied();
     ++selection;
     ++request;
     current.value = id;
     follow.value = true;
-    lines.value = [];
+    lines.value = shallowReactive([]);
     logEpoch = undefined;
     logEnd = undefined;
     void poll();
@@ -245,18 +249,76 @@ function settingsSaved(next: ScanSettings) {
   if (changed || loading.value) void scan();
 }
 const log = ref<HTMLElement>(),
-  follow = ref(true);
+  follow = ref(true),
+  copied = ref(false);
+let copyTimer: number | undefined;
+function resetCopied() {
+  copied.value = false;
+  if (copyTimer !== undefined) {
+    clearTimeout(copyTimer);
+    copyTimer = undefined;
+  }
+}
+async function copyLog(text?: string) {
+  if (text !== undefined ? !text : !lines.value.length) return;
+  const content = text ?? lines.value.map((l) => l.text).join("\n");
+  const ticket = selection;
+  try {
+    await invoke("copy_text", { text: content });
+    if (ticket !== selection) return;
+    copied.value = true;
+    if (copyTimer !== undefined) clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => {
+      copied.value = false;
+      copyTimer = undefined;
+    }, 1500);
+  } catch (e) {
+    if (ticket === selection) warning.value = String(e);
+  }
+}
+function selectedLogText() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !log.value) return "";
+  if (
+    !log.value.contains(sel.anchorNode) ||
+    !log.value.contains(sel.focusNode)
+  )
+    return "";
+  return sel.toString();
+}
+function preserveSelection(e: MouseEvent) {
+  if ((e.button === 2 || (isMac && e.button === 0 && e.ctrlKey)) && selectedLogText())
+    e.preventDefault();
+}
 const updates = ref<InstanceType<typeof UpdateControl>>();
-const menu = ref<{ kind: "project" | "log" | "update"; key: string; x: number; y: number }>();
+const menu = ref<{
+  kind: "project" | "log" | "update";
+  key: string;
+  x: number;
+  y: number;
+  selected?: string;
+}>();
 const dialog = ref<{ mode: "add" | "edit" | "remove"; key: string }>();
-function context(e: MouseEvent, kind: "project" | "log" | "update", projectKey?: string) {
+function context(
+  e: MouseEvent,
+  kind: "project" | "log" | "update",
+  projectKey?: string,
+) {
   if (projectKey && loading.value) return;
+  const selected = kind === "log" ? selectedLogText() : "";
+  const height =
+    kind === "project" ? 94 : kind === "log" ? (selected ? 132 : 94) : 56;
   menu.value = {
     kind,
     key: projectKey ?? current.value,
     x: Math.min(e.clientX, innerWidth - 184),
-    y: Math.min(e.clientY, innerHeight - (projectKey ? 94 : 56)),
+    y: Math.min(e.clientY, innerHeight - height),
+    selected,
   };
+}
+function copyFromMenu(text?: string) {
+  menu.value = undefined;
+  void copyLog(text);
 }
 function clearLog(id: string) {
   menu.value = undefined;
@@ -318,8 +380,42 @@ async function saved(id: string, name: string) {
 }
 window.addEventListener("blur", () => (menu.value = undefined));
 window.addEventListener("resize", () => (menu.value = undefined));
-const { searching, term, findInput, hit, results, move, openFind, closeFind } =
-  useLogSearch(lines, log);
+// 按块测量换行后的实际高度，避免为每一行维护布局信息。
+const blockSize = 64;
+const viewport = useVirtualizer(computed(() => {
+  const rows = lines.value;
+  return {
+    count: Math.ceil(rows.length / blockSize),
+    getScrollElement: () => log.value ?? null,
+    getItemKey: (i: number) => rows[i * blockSize].id,
+    estimateSize: (i: number) => Math.min(blockSize, rows.length - i * blockSize) * 20,
+    overscan: 2,
+  };
+}));
+const blocks = computed(() => viewport.value.getVirtualItems().map((item) => {
+  const start = item.index * blockSize;
+  return { ...item, startRow: start, rows: lines.value.slice(start, start + blockSize) };
+}));
+watch(() => viewport.value.getTotalSize(), () => {
+  if (log.value && follow.value && !term.value)
+    log.value.scrollTop = log.value.scrollHeight;
+}, { flush: "post" });
+const spacers = computed(() => ({
+  paddingTop: (blocks.value[0]?.start ?? 0) + "px",
+  paddingBottom: Math.max(0, viewport.value.getTotalSize() - (blocks.value.at(-1)?.end ?? 0)) + "px",
+}));
+const { searching, term, findInput, hit, results, parts, centerMatch, move, openFind, closeFind } =
+  useLogSearch(lines, (row) => {
+    const offset = viewport.value.getOffsetForIndex(Math.floor(row / blockSize), "center");
+    if (offset) viewport.value.scrollToOffset(offset[0]);
+  });
+watch(term, (value) => {
+  if (!value && follow.value && log.value)
+    log.value.scrollTop = log.value.scrollHeight;
+}, { flush: "post" });
+const includeLogs = computed(() =>
+  follow.value && !(searching.value && term.value && lines.value.length),
+);
 window.addEventListener("keydown", (e) => {
   if (menu.value) {
     menu.value = undefined;
@@ -355,7 +451,9 @@ async function poll() {
   const ticket = ++request;
   pending = ticket;
   try {
+    const requestedLogs = includeLogs.value;
     const s = await invoke<Snap>("snapshot", {
+      includeLogs: requestedLogs,
       id,
       since: logEnd,
       epoch: logEpoch,
@@ -364,18 +462,14 @@ async function poll() {
     syncPorts(modules.value, s.ports);
     instances.value = s.instances;
     states.value = s.states;
-    // 暂停时保留当前快照，避免后台滚动淘汰旧日志时改变阅读位置。
-    if (!follow.value || (searching.value && term.value && lines.value.length))
-      return;
+    if (!requestedLogs || !includeLogs.value) return;
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
     if (s.log_reset === false) {
       if (!s.lines.length) return;
-      const merged = [...lines.value, ...s.lines.map(toLogRow)];
-      lines.value =
-        merged.length > MAX_LOG_LINES ? merged.slice(-MAX_LOG_LINES) : merged;
+      lines.value.push(...s.lines.map(toLogRow));
     } else {
-      lines.value = s.lines.map(toLogRow);
+      lines.value = shallowReactive(s.lines.map(toLogRow));
     }
     await nextTick();
     const el = log.value;
@@ -387,6 +481,8 @@ async function poll() {
       id === current.value
     )
       el.scrollTop = el.scrollHeight;
+    if (s.log_more && ticket === request && includeLogs.value && !document.hidden)
+      void poll();
   } catch (e) {
     if (ticket === request) warning.value = String(e);
   } finally {
@@ -406,6 +502,7 @@ async function run(op: string, id = current.value) {
     await invoke("action", { op, id, instance: instances.value[id] });
     if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
       closeFind();
+      resetCopied();
       follow.value = true;
     }
   } catch (e) {
@@ -457,13 +554,17 @@ setInterval(() => {
       >
         <RefreshCw />检查更新
       </button>
-      <button
-        v-else-if="menu.kind === 'log'"
-        :disabled="busy.has(menu.key)"
-        @click="clearLog(menu.key)"
-      >
-        <Trash2 />清屏
-      </button>
+      <template v-else-if="menu.kind === 'log'">
+        <button v-if="menu.selected" @click="copyFromMenu(menu.selected)">
+          <Copy />复制选中内容
+        </button>
+        <button :disabled="!lines.length" @click="copyFromMenu()">
+          <Copy />复制全部日志
+        </button>
+        <button :disabled="busy.has(menu.key)" @click="clearLog(menu.key)">
+          <Trash2 />清屏
+        </button>
+      </template>
       <template v-else>
         <button @click="showDialog('edit')"><Pencil />编辑项目</button>
         <button class="red" @click="showDialog('remove')">
@@ -687,11 +788,19 @@ setInterval(() => {
             </button>
             <button
               :title="follow ? '暂停跟随' : '跟随最新日志'"
-              :aria-pressed="follow"
-              :class="{ blue: follow }"
+              :aria-pressed="!follow"
+              :class="{ blue: !follow }"
               @click="toggleFollow"
             >
-              <ArrowDownToLine />
+              <Pause v-if="follow" /><ChevronsDown v-else />
+            </button>
+            <button
+              :title="copied ? '已复制日志' : '复制全部日志'"
+              :disabled="!lines.length"
+              :class="{ blue: copied }"
+              @click="copyLog()"
+            >
+              <Check v-if="copied" /><Copy v-else />
             </button>
             <button title="清空日志" @click="run('clear')"><Trash2 /></button
             ><button title="切换大小" @click="large = !large">
@@ -722,24 +831,34 @@ setInterval(() => {
             class="output"
             ref="log"
             @scroll="updateFollow"
+            @mousedown="preserveSelection"
             @contextmenu.prevent="context($event, 'log')"
           >
             <div v-if="!lines.length" class="empty">
               <Terminal />等待应用输出
             </div>
-            <div
-              v-for="(line, i) in lines"
-              :key="line.id"
-              :class="line.level"
-            >
-              <template v-if="term"
-                ><template v-for="(part, j) in results.rows[i]" :key="j"
-                  ><mark v-if="part.id" :class="{ current: part.id === hit }">{{
-                    part.text
-                  }}</mark
-                  ><template v-else>{{ part.text }}</template></template
-                ></template
-              ><template v-else>{{ line.text }}</template>
+            <div v-else :style="spacers">
+              <div
+                v-for="block in blocks"
+                :key="block.rows[0].id"
+                :data-index="block.index"
+                :ref="(el) => viewport.measureElement(el as HTMLElement | null)"
+              >
+                <div v-for="(line, i) in block.rows" :key="line.id" :class="line.level">
+                  <template v-if="term"
+                    ><template v-for="(part, j) in parts(block.startRow + i)" :key="j"
+                      ><mark
+                        v-if="part.id"
+                        :ref="(el) => part.id === hit && centerMatch(el as Element | null)"
+                        :class="{ current: part.id === hit }"
+                      >{{
+                        part.text
+                      }}</mark
+                      ><template v-else>{{ part.text }}</template></template
+                    ></template
+                  ><template v-else>{{ line.text }}</template>
+                </div>
+              </div>
             </div>
           </div>
         </div>
