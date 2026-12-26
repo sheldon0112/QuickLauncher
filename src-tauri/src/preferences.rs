@@ -68,10 +68,10 @@ impl Default for Preferences {
     }
 }
 
-fn normalize_jdk_path(mut path: PathBuf) -> PathBuf {
+fn normalize_jdk_path(path: PathBuf) -> PathBuf {
     #[cfg(target_os = "macos")]
     if path.join("Contents/Home/bin/javac").is_file() {
-        path = path.join("Contents/Home");
+        return path.join("Contents/Home");
     }
     path
 }

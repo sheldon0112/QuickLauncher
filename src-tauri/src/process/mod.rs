@@ -194,7 +194,7 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn perform(
     jobs: &Jobs,
     id: &str,

@@ -319,14 +319,14 @@ time.sleep(10)"#,
                 maven: Some(dir.clone()),
             })
         };
-        let a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let b = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let old = b.local_addr().unwrap().port();
+        // 预检同时检查 IPv4 和 IPv6。避开其他并行测试通过端口 0 分配的临时端口段。
+        let mut ports = (20_000..40_000).filter(|&port| check_port(port, None).is_ok());
+        let old = ports.next().unwrap();
+        let new = ports.next().unwrap();
         let jobs = Jobs::default();
-        for (id, listener) in [("A", a), ("B", b)] {
+        for (id, port) in [("A", new), ("B", old)] {
             let path = dir.join(id);
             fs::create_dir(&path).unwrap();
-            let port = listener.local_addr().unwrap().port();
             fs::write(
                 path.join("pom.xml"),
                 format!("<project><artifactId>{id}</artifactId><properties><maven.tomcat.port>{port}</maven.tomcat.port></properties></project>"),
