@@ -1993,7 +1993,7 @@ mod tests {
         assert!(initial.is_empty());
         initial.state.begin()?;
         initial.state.finish()?;
-        let path = root.join("lib/pom.xml");
+        let path = root.join("lib").join("pom.xml");
         fs::write(&path, "<project><broken></project>")?;
         assert!(
             plan()
