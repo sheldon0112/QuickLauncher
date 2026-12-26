@@ -38,16 +38,19 @@ import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
 import { version, type Options } from "./tools";
 import ScanManager from "./ScanManager.vue";
 import ProjectDialog from "./ProjectDialog.vue";
+import RunningDialog from "./RunningDialog.vue";
 import { useLogSearch } from "./LogSearch";
 import { prefs, theme, openSettings, shortcutLabel } from "./preferences";
 import logo from "../logo.svg";
 import {
+  formatModuleTiming,
   syncPorts,
   type LogRow,
   type Module as Mod,
   type Snapshot as Snap,
   type ScanNotice,
   type ScanSettings,
+  type Timing,
 } from "./modules";
 import {
   baseName,
@@ -62,6 +65,10 @@ import {
 const modules = ref<Mod[]>([]),
   instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
+  timings = ref<Record<string, Timing>>({}),
+  urls = ref<Record<string, string>>({}),
+  now = ref(Date.now()),
+  showRunning = ref(false),
   lines = ref(shallowReactive<LogRow[]>([]));
 const history = ref(shallowReactive<LogRow[]>([]));
 function matchesLevel(row: LogRow) {
@@ -142,7 +149,20 @@ const groups = computed(() =>
   })),
 );
 const active = (id: string) => Object.hasOwn(instances.value, id);
-const running = computed(() => modules.value.filter((m) => active(m.id)));
+const running = computed(() =>
+  modules.value.filter((m) => active(m.id) || states.value[m.id] === "处理中"),
+);
+function inspectRunning(m: Mod) {
+  showRunning.value = false;
+  choose(group(m));
+  select(m.id);
+}
+watch(
+  () => [prefs.value?.defaultJdk, prefs.value?.defaultMaven],
+  () => {
+    if (options.value) void loadTools(true);
+  },
+);
 function star() {
   const p = project.value;
   favorites.value = favorites.value.includes(p)
@@ -478,6 +498,9 @@ async function poll() {
     syncPorts(modules.value, s.ports);
     instances.value = s.instances;
     states.value = s.states;
+    timings.value = s.timings ?? {};
+    urls.value = s.urls ?? {};
+    now.value = Date.now();
     if (!requestedLogs || !includeLogs.value) return;
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
@@ -573,6 +596,20 @@ setInterval(() => {
     @pointerdown="menu = undefined"
     @wheel="menu = undefined"
   >
+    <RunningDialog
+      v-if="showRunning"
+      :items="running"
+      :states="states"
+      :instances="instances"
+      :timings="timings"
+      :urls="urls"
+      :busy="busy"
+      :now="now"
+      :label-of="label"
+      @close="showRunning = false"
+      @inspect="inspectRunning"
+      @refresh="void poll()"
+    />
     <ProjectDialog
       v-if="dialog"
       :options="options"
@@ -665,7 +702,14 @@ setInterval(() => {
       </nav>
       <footer>
         <button title="设置" style="margin-left:0" @click="openSettings"><Settings /></button>
-        <Activity />{{ running.length }} 个活动进程
+        <button
+          class="running-btn"
+          :class="{ active: running.length > 0 }"
+          title="查看运行中服务总览"
+          @click="showRunning = true"
+        >
+          <Activity />{{ running.length }} 个活动进程
+        </button>
         <small v-if="fromCache">{{ loading ? "后台刷新中" : "缓存" }}</small>
         <button title="重新扫描" :disabled="loading" @click="scan()">
           <RefreshCw :class="{ spin: loading }" />
@@ -779,6 +823,11 @@ setInterval(() => {
                     red: states[m.id]?.includes('异常') || states[m.id] === '停止失败' || states[m.id] === '进程组残留',
                   }"
                 />{{ states[m.id] || "已停止" }}
+                <small
+                  v-if="formatModuleTiming(states[m.id], timings[m.id], now)"
+                  class="timing"
+                  >· {{ formatModuleTiming(states[m.id], timings[m.id], now) }}</small
+                >
                 <code>{{ m.port ? ":" + m.port : "端口待 Maven 确定" }}</code>
               </div>
             </div>

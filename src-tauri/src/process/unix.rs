@@ -135,6 +135,55 @@ fn owns_listeners(port: u16, child: &Child) -> bool {
         })
 }
 
+pub(crate) fn port_occupants(port: u16) -> Vec<super::PortOccupant> {
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-F", "pc", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_lsof_occupants(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_lsof_occupants(raw: &str) -> Vec<super::PortOccupant> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            if let Some(pid) = current_pid
+                && seen.insert(pid)
+            {
+                result.push(super::PortOccupant {
+                    pid,
+                    name: String::new(),
+                });
+            }
+            current_pid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix('c')
+            && let Some(pid) = current_pid
+            && seen.insert(pid)
+        {
+            result.push(super::PortOccupant {
+                pid,
+                name: rest.trim().replace("\\x20", " "),
+            });
+        }
+    }
+    if let Some(pid) = current_pid
+        && seen.insert(pid)
+    {
+        result.push(super::PortOccupant {
+            pid,
+            name: String::new(),
+        });
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +495,75 @@ time.sleep(10)"#,
         scan().unwrap();
         assert!(jobs.lock().unwrap().is_empty());
         assert!(web.join("pom.xml").exists());
+    }
+
+    #[test]
+    fn port_conflict_reports_pid_and_process_name() {
+        let parsed =
+            parse_lsof_occupants("p1000\np1234\ncGoogle\\x20Chrome\np1234\ncjava\np5678\ncnode\n");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].pid, 1000);
+        assert_eq!(parsed[0].name, "");
+        assert_eq!(parsed[1].pid, 1234);
+        assert_eq!(parsed[1].name, "Google Chrome");
+        assert_eq!(parsed[2].pid, 5678);
+        assert_eq!(parsed[2].name, "node");
+
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args([
+            "-c",
+            r#"import socket, time
+s = socket.socket()
+s.bind(('127.0.0.1', 0))
+s.listen()
+print(s.getsockname()[1], flush=True)
+time.sleep(10)"#,
+        ]);
+        let (mut proc, stdout, _) = ManagedProcess::spawn_piped(cmd).unwrap();
+        let pid = proc.id();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let port: u16 = line.trim().parse().unwrap();
+        let err = check_port(port, None).unwrap_err();
+        proc.stop().unwrap();
+        assert!(err.contains(&format!("PID {pid}")), "实际错误：{err}");
+        assert!(err.contains("已被占用"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn stop_all_stops_multiple_running_jobs() {
+        let jobs = Jobs::default();
+        for name in ["A", "B"] {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("20");
+            let (proc, _, _) = ManagedProcess::spawn_piped(cmd).unwrap();
+            let mut job = test_job(name, Default::default(), None);
+            job.child = Some(proc);
+            job.instance = Some(1);
+            {
+                let mut out = job.output.lock().unwrap();
+                out.started_at = Some(1000);
+                out.ready_ms = Some(500);
+                out.url = Some("http://localhost:9080/".into());
+            }
+            jobs.lock().unwrap().insert(name.into(), job);
+        }
+        let mut busy_job = test_job("C", Default::default(), None);
+        busy_job.busy = true;
+        jobs.lock().unwrap().insert("C".into(), busy_job);
+
+        let err = crate::process::stop_all(&jobs).unwrap_err();
+        assert!(
+            err.contains("已停止 2 个服务") && err.contains("处理中"),
+            "实际：{err}"
+        );
+        let snap = crate::read_snapshot(&jobs, "A");
+        assert_eq!(snap.states["A"], "已停止");
+        assert_eq!(snap.states["B"], "已停止");
+        assert_eq!(snap.states["C"], "处理中");
+        assert!(snap.instances.is_empty());
+        assert!(snap.timings.is_empty());
+        assert!(snap.urls.is_empty());
     }
 }

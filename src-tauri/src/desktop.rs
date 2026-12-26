@@ -1,13 +1,22 @@
-use crate::{Jobs, error, preferences, projects};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::{Jobs, error, platform, preferences, process, projects};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
-    AppHandle, Manager, WindowEvent, image::Image, menu::MenuBuilder, tray::TrayIconBuilder,
+    AppHandle, Manager, WindowEvent,
+    image::Image,
+    menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder},
+    tray::TrayIconBuilder,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+const TRAY_ID: &str = "main-tray";
+static TRAY_FINGERPRINT: Mutex<String> = Mutex::new(String::new());
 
 pub fn show(app: &AppHandle, label: &str) {
     if let Some(w) = app.get_webview_window(label) {
@@ -153,6 +162,233 @@ pub fn register(app: &AppHandle, shortcut: &str) -> crate::Result<()> {
         .map_err(error)
 }
 
+struct ActiveTrayItem {
+    id: String,
+    short_name: String,
+    port: Option<u16>,
+    status: String,
+    busy: bool,
+    has_url: bool,
+}
+
+fn collect_active_items(app: &AppHandle) -> Vec<ActiveTrayItem> {
+    let Some(jobs) = app.try_state::<Jobs>() else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    let entries = jobs.lock().unwrap();
+    for (id, j) in entries.iter() {
+        if !j.active() {
+            continue;
+        }
+        let out = j.output.lock().unwrap();
+        let status = j.status_label(&out);
+        let short_name = id
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(id.as_str())
+            .to_owned();
+        list.push(ActiveTrayItem {
+            id: id.clone(),
+            short_name,
+            port: j.module.port,
+            status: status.into(),
+            busy: j.busy,
+            has_url: out.url.is_some() && out.ready,
+        });
+    }
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    list
+}
+
+fn build_tray_menu(
+    app: &AppHandle,
+    quick_title: &str,
+    active: &[ActiveTrayItem],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let mut builder = MenuBuilder::new(app)
+        .text("quick", quick_title)
+        .text("main", "打开主窗口")
+        .text("settings", "设置…")
+        .separator();
+
+    if active.is_empty() {
+        let empty = MenuItemBuilder::with_id("status_empty", "暂无运行中的服务")
+            .enabled(false)
+            .build(app)?;
+        builder = builder.item(&empty);
+    } else {
+        let header =
+            MenuItemBuilder::with_id("status_count", format!("运行中服务（{}）", active.len()))
+                .enabled(false)
+                .build(app)?;
+        builder = builder.item(&header);
+        for item in active.iter().take(8) {
+            let port_text = item.port.map(|p| format!(" :{p}")).unwrap_or_default();
+            let label = format!("{}{} · {}", item.short_name, port_text, item.status);
+            let open_browser =
+                MenuItemBuilder::with_id(format!("svc:browser:{}", item.id), "打开浏览器")
+                    .enabled(item.has_url)
+                    .build(app)?;
+            let restart = MenuItemBuilder::with_id(format!("svc:restart:{}", item.id), "重启")
+                .enabled(!item.busy)
+                .build(app)?;
+            let stop = MenuItemBuilder::with_id(format!("svc:stop:{}", item.id), "停止")
+                .enabled(!item.busy)
+                .build(app)?;
+            let sub = SubmenuBuilder::new(app, label)
+                .item(&open_browser)
+                .item(&restart)
+                .item(&stop)
+                .build()?;
+            builder = builder.item(&sub);
+        }
+        if active.len() > 8 {
+            let more = MenuItemBuilder::with_id(
+                "status_more",
+                format!("… 其余 {} 个请在主窗口查看", active.len() - 8),
+            )
+            .enabled(false)
+            .build(app)?;
+            builder = builder.item(&more);
+        }
+        builder = builder.text("stop_all", "停止全部服务");
+    }
+
+    builder
+        .separator()
+        .text("exit", "退出 QuickLauncher 并停止服务")
+        .build()
+}
+
+pub fn sync_tray(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let shortcut = preferences::current(app).shortcut;
+    let quick_title = if app.global_shortcut().is_registered(shortcut.as_str()) {
+        quick_menu_title(&shortcut)
+    } else {
+        "快捷启动（快捷键不可用）".to_string()
+    };
+    let active = collect_active_items(app);
+    let mut fp = quick_title.clone();
+    for item in &active {
+        fp.push('|');
+        fp.push_str(&item.id);
+        fp.push(':');
+        fp.push_str(&item.status);
+        fp.push(':');
+        if let Some(p) = item.port {
+            fp.push_str(&p.to_string());
+        }
+        fp.push(':');
+        fp.push(if item.busy { '1' } else { '0' });
+        fp.push(if item.has_url { '1' } else { '0' });
+    }
+    let mut last = TRAY_FINGERPRINT.lock().unwrap();
+    if *last == fp {
+        return;
+    }
+    if let Ok(menu) = build_tray_menu(app, &quick_title, &active) {
+        let _ = tray.set_menu(Some(menu));
+    }
+    let tooltip = if active.is_empty() {
+        "QuickLauncher".to_owned()
+    } else {
+        format!("QuickLauncher · {} 个服务运行中", active.len())
+    };
+    let _ = tray.set_tooltip(Some(&tooltip));
+    *last = fp;
+}
+
+fn handle_tray_menu(app: &AppHandle, id: &str) {
+    match id {
+        "settings" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = open_settings(app).await {
+                    eprintln!("{e}");
+                }
+            });
+        }
+        "main" => show(app, "main"),
+        "quick" => show(app, "quick"),
+        "exit" => app.exit(0),
+        "stop_all" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let jobs = app.state::<Jobs>();
+                if let Err(e) = process::stop_all(&jobs) {
+                    eprintln!("托盘停止全部服务失败：{e}");
+                }
+                sync_tray(&app);
+            });
+        }
+        rest if rest.starts_with("svc:") => {
+            let mut parts = rest.splitn(3, ':');
+            let _ = parts.next();
+            let Some(op) = parts.next() else { return };
+            let Some(module_id) = parts.next() else {
+                return;
+            };
+            let op = op.to_owned();
+            let module_id = module_id.to_owned();
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let jobs = app.state::<Jobs>();
+                if op == "browser" {
+                    let url = {
+                        let entries = jobs.lock().unwrap();
+                        entries.get(&module_id).and_then(|j| {
+                            j.child
+                                .is_some()
+                                .then(|| j.output.lock().unwrap().url.clone())
+                                .flatten()
+                        })
+                    };
+                    if let Some(url) = url {
+                        let _ = platform::open_url(&url);
+                    }
+                    return;
+                }
+                if op == "stop" || op == "restart" {
+                    let instance = {
+                        let entries = jobs.lock().unwrap();
+                        entries.get(&module_id).and_then(|j| j.instance)
+                    };
+                    let app_for_tools = app.clone();
+                    let id_for_tools = module_id.clone();
+                    let (res, attempted) =
+                        process::perform_with_state(&jobs, &module_id, &op, instance, || {
+                            let project = jobs
+                                .lock()
+                                .unwrap()
+                                .get(&id_for_tools)
+                                .ok_or("请重新扫描项目")?
+                                .module
+                                .project
+                                .clone();
+                            let defaults = preferences::current(&app_for_tools).default_tools();
+                            Ok(projects::configured(&app_for_tools)?
+                                .remove(&project)
+                                .unwrap_or_default()
+                                .with_defaults(&defaults))
+                        });
+                    if op != "stop" && attempted && res.is_err() {
+                        preferences::notify(&app, &module_id, preferences::Notice::Failure, None);
+                    }
+                    if let Err(e) = res {
+                        eprintln!("托盘执行 {op} ({module_id}) 失败：{e}");
+                    }
+                    sync_tray(&app);
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let prefs = preferences::load(&projects::file(app.handle())?.with_file_name("settings.json"))
         .unwrap_or_else(|e| {
@@ -164,35 +400,14 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "快捷启动（快捷键不可用）".to_string()
     };
-    let quick_item = tauri::menu::MenuItem::with_id(app, "quick", title, true, None::<&str>)?;
     let silent = prefs.silent;
     app.manage(preferences::Store::new(prefs));
-    let menu = MenuBuilder::new(app)
-        .item(&quick_item)
-        .text("main", "打开主窗口")
-        .text("settings", "设置…")
-        .separator()
-        .text("exit", "退出 QuickLauncher 并停止服务")
-        .build()?;
+    let menu = build_tray_menu(app.handle(), &title, &[])?;
 
-    app.manage(quick_item);
-    let builder = TrayIconBuilder::new()
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("QuickLauncher")
         .menu(&menu)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "settings" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = open_settings(app).await {
-                        eprintln!("{e}");
-                    }
-                });
-            }
-            "main" => show(app, "main"),
-            "quick" => show(app, "quick"),
-            "exit" => app.exit(0),
-            _ => {}
-        });
+        .on_menu_event(|app, event| handle_tray_menu(app, event.id.as_ref()));
 
     #[cfg(target_os = "macos")]
     let builder = builder.icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?);

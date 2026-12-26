@@ -171,10 +171,11 @@ impl Projects {
         self.added.contains(path) && !path.starts_with(root) && self.custom_root(path).is_none()
     }
 
-    fn set_tools(
+    fn set_tools_with_defaults(
         &mut self,
         key: &str,
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] mut t: Toolchain,
+        defaults: &Toolchain,
     ) -> Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(jdk) = &mut t.jdk
@@ -185,10 +186,15 @@ impl Projects {
         if t == Toolchain::default() {
             self.tools.remove(key);
         } else {
-            t.command().map_err(error)?;
+            t.with_defaults(defaults).command().map_err(error)?;
             self.tools.insert(key.into(), t);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn set_tools(&mut self, key: &str, t: Toolchain) -> Result<()> {
+        self.set_tools_with_defaults(key, t, &Toolchain::default())
     }
 
     pub fn load(file: &Path) -> Result<Self> {
@@ -316,7 +322,8 @@ pub fn add_project(
         data.move_project(&root, old, &project, tools.is_none());
     }
     if let Some(t) = tools {
-        data.set_tools(&project, t)?;
+        let defaults = crate::preferences::current(&app).default_tools();
+        data.set_tools_with_defaults(&project, t, &defaults)?;
     }
     data.hidden.remove(&project);
     data.added.insert(path);
@@ -403,7 +410,8 @@ pub fn set_tools(
     }
     let file = file(&app)?;
     let mut data = Projects::load(&file)?;
-    data.set_tools(&key, tools)?;
+    let defaults = crate::preferences::current(&app).default_tools();
+    data.set_tools_with_defaults(&key, tools, &defaults)?;
     data.publish(&app, &file)
 }
 

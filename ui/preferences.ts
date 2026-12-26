@@ -20,6 +20,8 @@ export type Preferences = {
   notifyReady: boolean;
   notifyFailure: boolean;
   notifyExit: boolean;
+  defaultJdk: string | null;
+  defaultMaven: string | null;
 };
 
 export const prefs = ref<Preferences>();

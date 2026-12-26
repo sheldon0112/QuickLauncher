@@ -29,6 +29,13 @@ struct Module {
 }
 static NEXT_LOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Timing {
+    started_at: Option<u64>,
+    ready_ms: Option<u64>,
+}
+
 struct Output {
     notified: Option<preferences::Notice>,
     exited: bool,
@@ -37,8 +44,12 @@ struct Output {
     ready: bool,
     url: Option<String>,
     failed: bool,
+    stopping: bool,
     stop_failed: bool,
     process_issue: Option<&'static str>,
+    started_at: Option<u64>,
+    started_instant: Option<std::time::Instant>,
+    ready_ms: Option<u64>,
 }
 
 impl Default for Output {
@@ -51,13 +62,29 @@ impl Default for Output {
             ready: false,
             url: None,
             failed: false,
+            stopping: false,
             stop_failed: false,
             process_issue: None,
+            started_at: None,
+            started_instant: None,
+            ready_ms: None,
         }
     }
 }
 
 impl Output {
+    pub(crate) fn new_started() -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64);
+        Self {
+            started_at: now_ms,
+            started_instant: Some(std::time::Instant::now()),
+            ..Self::default()
+        }
+    }
+
     fn push_line(&mut self, line: String) {
         self.lines.push(line);
     }
@@ -140,10 +167,15 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
                         url.trim().trim_end_matches('/')
                     ));
                 }
-                if line.contains("Starting ProtocolHandler") {
+                if line.contains("Starting ProtocolHandler") && !out.ready {
                     out.ready = true;
+                    if out.ready_ms.is_none() {
+                        out.ready_ms = out.started_instant.map(|t| t.elapsed().as_millis() as u64);
+                    }
                 }
-                if line.contains("BUILD FAILURE") || line.contains("startup failed") {
+                if (line.contains("BUILD FAILURE") || line.contains("startup failed"))
+                    && !out.stopping
+                {
                     out.failed = true;
                 }
                 out.push_line(line.chars().take(3000).collect());
@@ -299,6 +331,10 @@ struct Snapshot {
     ports: HashMap<String, Option<u16>>,
     instances: HashMap<String, u64>,
     states: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    timings: HashMap<String, Timing>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    urls: HashMap<String, String>,
     lines: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_epoch: Option<u64>,
@@ -341,6 +377,8 @@ fn read_snapshot_since(
         ports: HashMap::new(),
         instances: HashMap::new(),
         states: HashMap::new(),
+        timings: HashMap::new(),
+        urls: HashMap::new(),
         lines: vec![],
         log_epoch: None,
         log_end: None,
@@ -358,23 +396,21 @@ fn read_snapshot_since(
         {
             data.instances.insert(key.clone(), instance);
         }
-        let status = if j.busy {
-            "处理中"
-        } else if out.stop_failed && j.child.is_some() {
-            "停止失败"
-        } else if let Some(issue) = out.process_issue {
-            issue
-        } else if out.failed && j.child.is_some() {
-            "启动异常"
-        } else if out.failed {
-            "异常"
-        } else if j.child.is_none() {
-            "已停止"
-        } else if out.ready {
-            "运行中"
-        } else {
-            "启动中"
-        };
+        if j.child.is_some() {
+            if out.started_at.is_some() || out.ready_ms.is_some() {
+                data.timings.insert(
+                    key.clone(),
+                    Timing {
+                        started_at: out.started_at,
+                        ready_ms: out.ready_ms,
+                    },
+                );
+            }
+            if let Some(ref url) = out.url {
+                data.urls.insert(key.clone(), url.clone());
+            }
+        }
+        let status = j.status_label(&out);
         data.states.insert(key.clone(), status.into());
         if include_logs && key == id {
             let cursor = since.filter(|_| epoch == Some(out.epoch));
@@ -392,6 +428,18 @@ fn read_snapshot_since(
     }
     data
 }
+#[tauri::command]
+async fn stop_all(app: tauri::AppHandle) -> Result<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let jobs = app.state::<Jobs>();
+        let res = process::stop_all(&jobs);
+        desktop::sync_tray(&app);
+        res
+    })
+    .await
+    .map_err(error)?
+}
+
 #[tauri::command]
 async fn action(
     app: tauri::AppHandle,
@@ -412,19 +460,22 @@ async fn action(
                         .module
                         .project
                         .clone();
+                    let defaults = preferences::current(&app).default_tools();
                     Ok(projects::configured(&app)?
                         .remove(&project)
-                        .unwrap_or_default())
+                        .unwrap_or_default()
+                        .with_defaults(&defaults))
                 });
             if op != "stop" && attempted && result.is_err() {
-                preferences::notify(&app, &id, preferences::Notice::Failure);
+                preferences::notify(&app, &id, preferences::Notice::Failure, None);
             }
+            desktop::sync_tray(&app);
             return result;
         }
-        let (path, output) = {
+        let (path, output, running) = {
             let entries = jobs.lock().unwrap();
             let j = entries.get(&id).ok_or("请重新扫描项目")?;
-            (j.path.clone(), j.output.clone())
+            (j.path.clone(), j.output.clone(), j.child.is_some())
         };
         match op.as_str() {
             "idea" => {
@@ -437,12 +488,12 @@ async fn action(
             }
             "folder" => platform::open_folder(&path),
             "browser" => {
-                let url = output
-                    .lock()
-                    .unwrap()
-                    .url
-                    .clone()
-                    .ok_or("未识别到 Tomcat 地址")?;
+                if !running {
+                    return Err("服务未运行".into());
+                }
+                let out = output.lock().unwrap();
+                let url = out.url.clone().ok_or("未识别到 Tomcat 地址")?;
+                drop(out);
                 platform::open_url(&url)
             }
             "clear" => {
@@ -489,6 +540,7 @@ fn main() {
             updates::install_update,
             snapshot,
             action,
+            stop_all,
             copy_text,
             tools::tool_options,
             projects::set_tools,
@@ -667,13 +719,15 @@ fn pump_micro_batch_detects_signals_and_retains_all_lines() {
         payload.push_str(&format!("batch line {i}\n"));
     }
     payload.push_str("BUILD FAILURE\n");
-    let output = Arc::new(Mutex::new(Output::default()));
+    let output = Arc::new(Mutex::new(Output::new_started()));
     pump(std::io::Cursor::new(payload.into_bytes()), output.clone());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let out = output.lock().unwrap();
         if out.failed && out.lines.len() == 801 {
             assert!(out.ready);
+            assert!(out.started_at.is_some());
+            assert!(out.ready_ms.is_some());
             assert_eq!(out.url.as_deref(), Some("http://localhost:9080/demo/"));
             assert_eq!(
                 out.lines.first().map(String::as_str),
@@ -687,6 +741,27 @@ fn pump_micro_batch_detects_signals_and_retains_all_lines() {
             std::time::Instant::now() < deadline,
             "pump 未在超时前消费完毕"
         );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pump_suppresses_failure_while_stopping() {
+    let output = Arc::new(Mutex::new(Output::new_started()));
+    output.lock().unwrap().stopping = true;
+    pump(
+        std::io::Cursor::new(b"BUILD FAILURE\nstartup failed\n".to_vec()),
+        output.clone(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let out = output.lock().unwrap();
+        if out.lines.len() == 2 {
+            assert!(!out.failed);
+            break;
+        }
+        drop(out);
+        assert!(std::time::Instant::now() < deadline);
         thread::sleep(std::time::Duration::from_millis(10));
     }
 }

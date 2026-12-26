@@ -1,6 +1,11 @@
 use crate::{Jobs, Result, desktop, error, projects};
+use quicklauncher::toolchain::Toolchain;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, sync::Mutex};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
@@ -26,6 +31,8 @@ pub struct Preferences {
     notify_ready: bool,
     notify_failure: bool,
     notify_exit: bool,
+    pub default_jdk: Option<PathBuf>,
+    pub default_maven: Option<PathBuf>,
 }
 
 impl Default for Preferences {
@@ -53,11 +60,58 @@ impl Default for Preferences {
             notify_ready: true,
             notify_failure: true,
             notify_exit: true,
+            default_jdk: None,
+            default_maven: None,
         }
     }
 }
 
+fn normalize_jdk_path(mut path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if path.join("Contents/Home/bin/javac").is_file() {
+        path = path.join("Contents/Home");
+    }
+    path
+}
+
 impl Preferences {
+    pub fn default_tools(&self) -> Toolchain {
+        Toolchain {
+            jdk: self.default_jdk.clone(),
+            maven: self.default_maven.clone(),
+        }
+    }
+
+    fn normalize(&mut self) {
+        self.default_jdk = match self.default_jdk.take() {
+            Some(p) if !p.as_os_str().is_empty() => Some(normalize_jdk_path(p)),
+            _ => None,
+        };
+        self.default_maven = match self.default_maven.take() {
+            Some(p) if !p.as_os_str().is_empty() => Some(p),
+            _ => None,
+        };
+    }
+
+    fn validate_tools(&self) -> Result<()> {
+        if let Some(ref jdk) = self.default_jdk
+            && !quicklauncher::toolchain::has_jdk(jdk)
+        {
+            return Err(format!(
+                "默认 JDK 目录无效（缺少可执行的 java/javac）：{}",
+                jdk.display()
+            ));
+        }
+        if let Some(ref maven) = self.default_maven
+            && !quicklauncher::toolchain::has_maven(maven)
+        {
+            return Err(format!(
+                "默认 Maven 目录无效（缺少可执行的 mvn）：{}",
+                maven.display()
+            ));
+        }
+        Ok(())
+    }
     fn validate(&self) -> Result<()> {
         let mut keys = self.shortcut.split('+').collect::<Vec<_>>();
         let key = keys.pop().unwrap_or_default();
@@ -114,7 +168,8 @@ pub fn load(path: &Path) -> Result<Preferences> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
         Err(e) => return Err(error(e)),
     };
-    let value: Preferences = serde_json::from_slice(&bytes).map_err(error)?;
+    let mut value: Preferences = serde_json::from_slice(&bytes).map_err(error)?;
+    value.normalize();
     value.validate()?;
     Ok(value)
 }
@@ -159,7 +214,7 @@ fn autostart(app: &AppHandle, on: bool) -> Result<()> {
 pub fn save_preferences(
     app: AppHandle,
     window: WebviewWindow,
-    value: Preferences,
+    mut value: Preferences,
     auto_start: bool,
 ) -> Result<()> {
     static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -167,7 +222,9 @@ pub fn save_preferences(
         return Err("请在设置窗口保存".into());
     }
     let _guard = SAVE_LOCK.lock().unwrap();
+    value.normalize();
     value.validate()?;
+    value.validate_tools()?;
     let file = projects::file(&app)?.with_file_name("settings.json");
     load(&file).map_err(|e| format!("无法读取 {}，原文件已保留：{e}", file.display()))?;
     let bytes = serde_json::to_vec_pretty(&value).map_err(error)?;
@@ -201,9 +258,7 @@ pub fn save_preferences(
         }
         if switched && let Err(err) = desktop::register(&app, &old.shortcut) {
             rollback_errors.push(format!("恢复原快捷键失败：{err}"));
-            let _ = app
-                .state::<tauri::menu::MenuItem<tauri::Wry>>()
-                .set_text("快捷启动（快捷键不可用）");
+            desktop::sync_tray(&app);
         }
         if autostart_changed && let Err(err) = autostart(&app, prev) {
             rollback_errors.push(format!("恢复开机启动失败：{err}"));
@@ -216,12 +271,8 @@ pub fn save_preferences(
             rollback_errors.join("；")
         ));
     }
-    if changed {
-        let _ = app
-            .state::<tauri::menu::MenuItem<tauri::Wry>>()
-            .set_text(desktop::quick_menu_title(&value.shortcut));
-    }
     *app.state::<Store>().lock().unwrap() = value;
+    desktop::sync_tray(&app);
     for label in ["main", "quick"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.eval("window.dispatchEvent(new Event('preferences-changed'))");
@@ -237,7 +288,16 @@ pub enum Notice {
     Exit,
 }
 
-pub fn notify(app: &AppHandle, id: &str, event: Notice) {
+fn format_duration_sec(ms: u64) -> String {
+    let secs = (ms + 500) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+pub fn notify(app: &AppHandle, id: &str, event: Notice, ready_ms: Option<u64>) {
     let p = current(app);
     let title = match event {
         Notice::Ready if p.notify_ready => "启动成功",
@@ -249,13 +309,11 @@ pub fn notify(app: &AppHandle, id: &str, event: Notice) {
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
-    if let Err(e) = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(name.to_string())
-        .show()
-    {
+    let body = match (event, ready_ms) {
+        (Notice::Ready, Some(ms)) => format!("{name}（耗时 {}）", format_duration_sec(ms)),
+        _ => name.to_string(),
+    };
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("通知发送失败：{e}");
     }
 }
@@ -274,12 +332,13 @@ pub fn monitor(app: AppHandle) {
                 if (job.child.is_some() || out.exited)
                     && let Some(event) = out.notice()
                 {
-                    events.push((id.clone(), event));
+                    events.push((id.clone(), event, out.ready_ms));
                 }
             }
-            for (id, event) in events {
-                notify(&app, &id, event);
+            for (id, event, ready_ms) in events {
+                notify(&app, &id, event, ready_ms);
             }
+            desktop::sync_tray(&app);
         }
     });
 }
@@ -386,5 +445,54 @@ mod tests {
         assert_eq!(failed.notice(), Some(Notice::Failure));
         failed.exited = true;
         assert_eq!(failed.notice(), None);
+    }
+
+    #[test]
+    fn default_tools_validate_and_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let jdk_dir = dir.join("jdk");
+        let mvn_dir = dir.join("mvn");
+        fs::create_dir_all(jdk_dir.join("bin")).unwrap();
+        fs::create_dir_all(mvn_dir.join("bin")).unwrap();
+        #[cfg(unix)]
+        {
+            for exe in ["java", "javac"] {
+                std::os::unix::fs::symlink("/usr/bin/true", jdk_dir.join("bin").join(exe)).unwrap();
+            }
+            std::os::unix::fs::symlink("/usr/bin/true", mvn_dir.join("bin/mvn")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            for exe in ["java.exe", "javac.exe"] {
+                fs::write(jdk_dir.join("bin").join(exe), b"").unwrap();
+            }
+            fs::write(mvn_dir.join("bin/mvn.cmd"), b"").unwrap();
+        }
+
+        let bad = Preferences {
+            default_jdk: Some(dir.join("missing")),
+            ..Default::default()
+        };
+        assert!(bad.validate_tools().is_err());
+
+        let mut ok = Preferences {
+            default_jdk: Some(jdk_dir.clone()),
+            default_maven: Some(mvn_dir.clone()),
+            ..Default::default()
+        };
+        ok.normalize();
+        ok.validate_tools().unwrap();
+        let path = dir.join("settings.json");
+        quicklauncher::atomic_write(&path, &serde_json::to_vec(&ok).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.default_tools().jdk.as_deref(),
+            Some(jdk_dir.as_path())
+        );
+        assert_eq!(
+            loaded.default_tools().maven.as_deref(),
+            Some(mvn_dir.as_path())
+        );
     }
 }

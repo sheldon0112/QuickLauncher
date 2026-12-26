@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { SlidersHorizontal, Search, Terminal, Bell, RotateCcw } from "lucide-vue-next";
 import { autoStart, combination, loadPreferences, prefs, prefsError, registered, shortcutLabel, theme } from "./preferences";
+import type { Kind, Options } from "./tools";
 
 const tabs = [
   { title: "通用", icon: SlidersHorizontal },
@@ -10,7 +11,28 @@ const tabs = [
   { title: "外观与日志", icon: Terminal },
   { title: "通知", icon: Bell },
 ];
-const tab = ref(0), busy = ref(false), error = ref("");
+const toolFields: { kind: Kind; label: string; field: "defaultJdk" | "defaultMaven" }[] = [
+  { kind: "jdk", label: "全局默认 JDK", field: "defaultJdk" },
+  { kind: "maven", label: "全局默认 Maven", field: "defaultMaven" },
+];
+const tab = ref(0), busy = ref(false), error = ref(""), toolOptions = ref<Options>();
+onMounted(() => {
+  void invoke<Options>("tool_options")
+    .then((data) => (toolOptions.value = data))
+    .catch(() => {});
+});
+async function pickTool(kind: Kind, field: "defaultJdk" | "defaultMaven") {
+  busy.value = true;
+  error.value = "";
+  try {
+    const dir = await invoke<string | null>("pick_folder", { kind });
+    if (dir && prefs.value) prefs.value[field] = dir;
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
 let themeEdited = false;
 window.addEventListener("storage", (e) => {
   if (!themeEdited && e.key === "theme") theme.value = e.newValue || "auto";
@@ -95,7 +117,40 @@ async function save() {
           <label>启动时隐藏主窗口<input type="checkbox" v-model="prefs.silent" /></label>
           <label>退出时若有服务运行则提醒<input type="checkbox" v-model="prefs.confirmExit" /></label>
           <label>启动时自动检查更新<input type="checkbox" v-model="prefs.autoUpdate" /></label>
-          <small>隐藏后可从菜单栏或系统托盘打开主窗口。</small>
+          <template v-for="t in toolFields" :key="t.kind">
+            <label :for="`default-${t.kind}`">
+              {{ t.label }}
+              <span class="tool-picker">
+                <select
+                  v-if="toolOptions"
+                  :id="`default-${t.kind}`"
+                  :value="prefs[t.field] ?? ''"
+                  @change="prefs[t.field] = ($event.target as HTMLSelectElement).value || null"
+                >
+                  <option value="">跟随系统默认</option>
+                  <option v-for="item in toolOptions[t.kind]" :key="item.path" :value="item.path">
+                    {{ item.version }} — {{ item.path }}
+                  </option>
+                  <option
+                    v-if="prefs[t.field] && !toolOptions[t.kind].some((item) => item.path === prefs![t.field])"
+                    :value="prefs[t.field]!"
+                  >
+                    自定义 — {{ prefs[t.field] }}
+                  </option>
+                </select>
+                <input
+                  v-else
+                  :id="`default-${t.kind}`"
+                  type="text"
+                  :value="prefs[t.field] ?? ''"
+                  placeholder="跟随系统默认"
+                  @input="prefs[t.field] = ($event.target as HTMLInputElement).value || null"
+                />
+                <button type="button" @click="pickTool(t.kind, t.field)">选择…</button>
+              </span>
+            </label>
+          </template>
+          <small>隐藏后可从菜单栏或系统托盘打开主窗口。默认工具链对未单独配置环境的项目生效。</small>
           <button class="blue" @click="checkUpdate">在主窗口检查更新</button>
         </template>
         <template v-else-if="tab === 1">
@@ -158,6 +213,9 @@ fieldset { border: 0; margin: 0; padding: 0 8px; overflow: auto; flex: 1; }
 label { display: flex; align-items: center; justify-content: space-between; min-height: 40px; }
 small { display: block; color: var(--muted); line-height: 1.6; margin: 4px 0 10px; }
 input, select { width: 156px; padding: 5px; border-radius: 6px; background: var(--side); border: 1px solid var(--edge); color: var(--ink); }
+.tool-picker { display: flex; align-items: center; gap: 6px; }
+.tool-picker select, .tool-picker input { width: 220px; }
+.tool-picker button { padding: 5px 10px; background: var(--side); color: var(--ink); border: 1px solid var(--edge); }
 input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); }
 input:focus { outline: 2px solid var(--accent); }
 footer { height: 66px; padding: 0; }

@@ -126,11 +126,17 @@ async function save() {
                 <option
                   v-if="
                     tools[kind] &&
-                    !options[kind].some((item) => item.path === tools[kind])
+                    !options[kind]
+                      .slice(1)
+                      .some((item) => item.path === tools[kind])
                   "
                   :value="tools[kind]"
                 >
-                  自定义 — {{ tools[kind] }}
+                  {{
+                    options[kind][0]?.path === tools[kind]
+                      ? "与全局默认一致 — "
+                      : "自定义 — "
+                  }}{{ tools[kind] }}
                 </option>
               </select>
               <button type="button" @click="browse(kind)">选择目录…</button>

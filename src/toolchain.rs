@@ -81,12 +81,35 @@ pub fn discover_jdks() -> BTreeSet<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let mut bases = vec![PathBuf::from("/Library/Java/JavaVirtualMachines")];
-        if let Some(u) = user {
+        if let Some(u) = &user {
             bases.push(u.join("Library/Java/JavaVirtualMachines"));
         }
         for base in bases {
             for entry in fs::read_dir(base).into_iter().flatten().flatten() {
                 jdks.insert(entry.path().join("Contents/Home"));
+            }
+        }
+        for opt in ["/opt/homebrew/opt", "/usr/local/opt"] {
+            for entry in fs::read_dir(opt).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with("openjdk") {
+                    jdks.insert(entry.path().join("libexec/openjdk.jdk/Contents/Home"));
+                }
+            }
+        }
+        if let Some(u) = &user {
+            for base in [u.join(".jdks"), u.join(".sdkman/candidates/java")] {
+                for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+                    let p = entry.path();
+                    if p.file_name().is_some_and(|n| n == "current") {
+                        continue;
+                    }
+                    let contents_home = p.join("Contents/Home");
+                    if contents_home.is_dir() {
+                        jdks.insert(contents_home);
+                    } else {
+                        jdks.insert(p);
+                    }
+                }
             }
         }
     }
@@ -130,7 +153,6 @@ pub fn discover_mavens() -> BTreeSet<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = user;
         mavens.extend([
             PathBuf::from(
                 "/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3",
@@ -138,6 +160,18 @@ pub fn discover_mavens() -> BTreeSet<PathBuf> {
             PathBuf::from("/opt/homebrew/opt/maven/libexec"),
             PathBuf::from("/usr/local/opt/maven/libexec"),
         ]);
+        if let Some(u) = &user {
+            for entry in fs::read_dir(u.join(".sdkman/candidates/maven"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let p = entry.path();
+                if p.file_name().is_some_and(|n| n != "current") {
+                    mavens.insert(p);
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -230,6 +264,13 @@ fn default_windows_maven() -> Result<PathBuf> {
 }
 
 impl Toolchain {
+    pub fn with_defaults(&self, defaults: &Toolchain) -> Toolchain {
+        Toolchain {
+            jdk: self.jdk.clone().or_else(|| defaults.jdk.clone()),
+            maven: self.maven.clone().or_else(|| defaults.maven.clone()),
+        }
+    }
+
     pub fn paths(&self) -> Result<(PathBuf, PathBuf)> {
         #[cfg(windows)]
         let java = self.jdk.clone().unwrap_or_else(default_windows_jdk);

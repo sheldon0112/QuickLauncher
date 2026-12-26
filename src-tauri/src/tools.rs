@@ -84,10 +84,13 @@ pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Resul
     let force_refresh = refresh.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let base = discovered_tools(force_refresh)?;
-        let jdk = base.default_jdk;
-        let maven = base.default_maven;
+        let defaults = crate::preferences::current(&app).default_tools();
+        let jdk = defaults.jdk.unwrap_or_else(|| base.default_jdk.clone());
+        let maven = defaults.maven.unwrap_or_else(|| base.default_maven.clone());
         let mut jdks = base.jdks;
         let mut mavens = base.mavens;
+        jdks.insert(base.default_jdk);
+        mavens.insert(base.default_maven);
 
         let configured = crate::projects::configured(&app)?;
         for t in configured.values().cloned() {

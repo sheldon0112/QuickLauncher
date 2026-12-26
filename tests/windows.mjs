@@ -62,6 +62,7 @@ async function windowFor(t, scenario) {
     if (s === "diagnostics-bulk")
       warnings.push({ key: { path: "/demo/next", kind: "目录读取失败" }, detail: "请重试", ignored: false });
     const cleared = new Set();
+    let allStopped = false;
     window.calls = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (cmd, a) => {
@@ -72,6 +73,7 @@ async function windowFor(t, scenario) {
             hideSuccess: true, scope: "all", sort: "current", runningAction: "restart",
             fontSize: 12, wrap: true, highlight: true, level: "all", autoUpdate: true,
             notifyReady: true, notifyFailure: true, notifyExit: true,
+            defaultJdk: null, defaultMaven: null,
           };
           if (a.defaults) return [defaults, false, true];
           if (s === "settings-broken" && !window.repaired) {
@@ -146,9 +148,32 @@ async function windowFor(t, scenario) {
           if (++opens === 2) await new Promise((r) => (window.finish = r));
           return opens === 1 ? items : items.slice(1);
         }
+        if (cmd === "stop_all") {
+          window.calls.push([cmd, a]);
+          allStopped = true;
+          return 2;
+        }
         if (cmd === "snapshot") {
           const n = ++seq;
           window.seq = n;
+          if (s === "running-overview") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              states: allStopped
+                ? { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" }
+                : { "Demo/Frame": "运行中", "Demo/Bidder": "启动中" },
+              instances: allStopped ? {} : { "Demo/Frame": 10, "Demo/Bidder": 11 },
+              timings: allStopped
+                ? {}
+                : {
+                    "Demo/Frame": { startedAt: Date.now() - 45000, readyMs: 24000 },
+                    "Demo/Bidder": { startedAt: Date.now() - 12000, readyMs: null },
+                  },
+              urls: allStopped ? {} : { "Demo/Frame": "http://localhost:9080/frame/" },
+              lines: ["运行日志"],
+              log_more: false,
+            };
+          }
           if (s === "quick-retry" && n === 1) throw new Error("快照失败");
           const residual = s.endsWith("residual");
           if (["stale", "error"].includes(s) && n === 1) {
@@ -258,6 +283,16 @@ async function windowFor(t, scenario) {
         }
         if (cmd === "tool_options") {
           if (s === "tool") await new Promise((r) => (window.finish = r));
+          if (s === "same-default-tool") {
+            return {
+              configured: { Demo: { jdk: "/jdk17", maven: null } },
+              jdk: [
+                { path: "/jdk17", version: "17" },
+                { path: "/jdk8", version: "8" },
+              ],
+              maven: [{ path: "/mvn", version: "3.9" }],
+            };
+          }
           return {
             configured: { Demo: { jdk: "/custom", maven: null } },
             jdk: [
@@ -272,6 +307,8 @@ async function windowFor(t, scenario) {
           if (s === "copy-error") throw new Error("写入剪贴板失败");
           return null;
         }
+        if (cmd === "action" && s === "running-overview" && a.op === "restart")
+          throw new Error("端口 9080 已被占用：java (PID 12345)");
         if (cmd === "action" && a.op === "clear") cleared.add(a.id);
         if (cmd === "action" && s === "quick-retry") throw new Error("启动失败");
         if (cmd === "action" && s === "rescan")
@@ -984,4 +1021,65 @@ test("主窗口弹窗打开时收到 show-logs 会关闭弹窗并直接定位目
   await p.locator(".console.large").waitFor();
   assert.equal(await p.locator(".console select").inputValue(), "Demo/Bidder");
   assert.equal(await p.locator(".backdrop").count(), 0);
+});
+
+test("运行中服务总览展示耗时、弹窗内报单条错误并支持全部停止", async (t) => {
+  const p = await windowFor(t, "running-overview");
+  await p.locator("article .timing").filter({ hasText: "启动 24s" }).waitFor();
+  await p.getByRole("button", { name: "2 个活动进程" }).click();
+  const dlg = p.locator('dialog[aria-label="运行中服务总览"]');
+  await dlg.waitFor();
+  await dlg.getByText("Demo · Frame").waitFor();
+  await dlg.getByText("Demo · Bidder").waitFor();
+  await dlg.getByTitle("重启").first().click();
+  await dlg.getByText(/端口 9080 已被占用：java \(PID 12345\)/).waitFor();
+  await dlg.getByRole("button", { name: "全部停止" }).click();
+  await dlg.getByText("已停止 2 个服务").waitFor();
+  const calls = await p.evaluate(() => window.calls);
+  assert.ok(calls.some(([cmd]) => cmd === "stop_all"));
+  await dlg.getByText("当前没有运行中的服务").waitFor();
+});
+
+test("设置中心支持选择全局默认 JDK/Maven 并随配置保存", async (t) => {
+  const p = await windowFor(t, "settings-default-tools");
+  await p.locator("select#default-jdk").waitFor();
+  await p.locator("select#default-jdk").selectOption("/custom");
+  await p.locator("select#default-maven").selectOption("/m");
+  await p.getByRole("button", { name: "保存" }).click();
+  await p.waitForFunction(() => window.dismissed === true);
+  const saved = (await p.evaluate(() => window.calls)).find(
+    ([cmd]) => cmd === "save_preferences",
+  )?.[1]?.value;
+  assert.equal(saved.defaultJdk, "/custom");
+  assert.equal(saved.defaultMaven, "/m");
+});
+
+test("项目工具与全局默认一致时，编辑弹窗下拉框正常回显不为空白", async (t) => {
+  const p = await windowFor(t, "same-default-tool");
+  await p.locator(".environment").waitFor();
+  await p.locator(".environment").click();
+  const dlg = p.locator("dialog[open]");
+  await dlg.waitFor();
+  assert.equal(await dlg.locator("select#jdk").inputValue(), "/jdk17");
+  await dlg
+    .locator("select#jdk option")
+    .filter({ hasText: "与全局默认一致 — /jdk17" })
+    .waitFor({ state: "attached" });
+});
+
+test("扫描管理切换页签时弹窗尺寸保持固定", async (t) => {
+  const p = await windowFor(t, "diagnostics");
+  await p.getByRole("button", { name: /扫描管理/ }).click();
+  const dlg = p.locator('dialog[aria-label="扫描管理"]');
+  await dlg.waitFor();
+  const rect = () =>
+    dlg.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    });
+  const first = await rect();
+  await dlg.getByRole("button", { name: /已忽略/ }).click();
+  assert.deepEqual(await rect(), first);
+  await dlg.getByRole("button", { name: "扫描设置" }).click();
+  assert.deepEqual(await rect(), first);
 });

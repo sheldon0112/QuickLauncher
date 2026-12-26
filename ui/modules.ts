@@ -1,3 +1,5 @@
+import { formatDuration } from "./platform";
+
 export type Module = {
   id: string;
   project: string;
@@ -9,11 +11,17 @@ export type ScanSettings = {
   autoScan: boolean;
   ideaPath?: string | null;
 };
+export type Timing = {
+  startedAt: number | null;
+  readyMs: number | null;
+};
 export type Snapshot = {
   catalog?: Module[];
   ports: Record<string, number | null>;
   instances: Record<string, number>;
   states: Record<string, string>;
+  timings?: Record<string, Timing>;
+  urls?: Record<string, string>;
   lines: string[];
   log_epoch?: number;
   log_end?: number;
@@ -32,6 +40,21 @@ export function syncPorts(items: Module[], ports: Snapshot["ports"]) {
   for (const item of items) {
     if (Object.hasOwn(ports, item.id)) item.port = ports[item.id];
   }
+}
+
+export function formatModuleTiming(
+  status: string | undefined,
+  timing: Timing | undefined,
+  now: number,
+): string {
+  if (!timing) return "";
+  if (status === "启动中" && timing.startedAt) {
+    return formatDuration(Math.max(0, now - timing.startedAt));
+  }
+  if (status === "运行中" && timing.readyMs != null) {
+    return `启动 ${formatDuration(timing.readyMs)}`;
+  }
+  return "";
 }
 
 export type ScanNotice = {

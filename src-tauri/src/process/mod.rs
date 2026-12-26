@@ -32,9 +32,39 @@ pub enum ProcessState {
 
 pub const RESIDUAL_ISSUE: &str = "进程组残留";
 
+#[cfg(unix)]
+use unix::port_occupants;
+#[cfg(windows)]
+use windows::port_occupants;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PortOccupant {
+    pub pid: u32,
+    pub name: String,
+}
+
 impl Job {
     pub fn active(&self) -> bool {
         self.busy || self.child.is_some()
+    }
+    pub fn status_label(&self, out: &Output) -> &'static str {
+        if self.busy {
+            "处理中"
+        } else if out.stop_failed && self.child.is_some() {
+            "停止失败"
+        } else if let Some(issue) = out.process_issue {
+            issue
+        } else if out.failed && self.child.is_some() {
+            "启动异常"
+        } else if out.failed {
+            "异常"
+        } else if self.child.is_none() {
+            "已停止"
+        } else if out.ready {
+            "运行中"
+        } else {
+            "启动中"
+        }
     }
     fn reserves(&self, port: u16) -> bool {
         // busy 也可能仅表示正在读取工具配置，扫描端口不代表已占用。
@@ -72,6 +102,32 @@ impl Job {
     }
 }
 
+fn format_port_conflict(port: u16, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::AddrInUse {
+        let occupants = port_occupants(port);
+        if !occupants.is_empty() {
+            let shown: Vec<String> = occupants
+                .iter()
+                .take(3)
+                .map(|o| {
+                    if o.name.is_empty() {
+                        format!("PID {}", o.pid)
+                    } else {
+                        format!("{} (PID {})", o.name, o.pid)
+                    }
+                })
+                .collect();
+            let suffix = if occupants.len() > 3 {
+                format!(" 等 {} 个进程", occupants.len())
+            } else {
+                String::new()
+            };
+            return format!("端口 {port} 已被占用：{}{suffix}", shown.join("、"));
+        }
+    }
+    format!("端口 {port} 不可用：{e}")
+}
+
 pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()> {
     if let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
         if e.kind() == io::ErrorKind::AddrInUse
@@ -80,7 +136,7 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
         {
             return Ok(());
         }
-        return Err(format!("端口 {port} 不可用：{e}"));
+        return Err(format_port_conflict(port, &e));
     }
     if let Err(e) = TcpListener::bind(("::1", port))
         && e.kind() == io::ErrorKind::AddrInUse
@@ -90,7 +146,7 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
         {
             return Ok(());
         }
-        return Err(format!("端口 {port} 不可用：{e}"));
+        return Err(format_port_conflict(port, &e));
     }
     Ok(())
 }
@@ -154,7 +210,7 @@ pub fn perform_with_state(
                     for (key, j) in entries.iter_mut() {
                         j.refresh();
                         if key != id && j.reserves(p) {
-                            return Err(format!("端口 {p} 已被占用"));
+                            return Err(format!("端口 {p} 已被应用 {key} 占用"));
                         }
                     }
                     entries.get_mut(id).unwrap().pending = target;
@@ -166,8 +222,10 @@ pub fn perform_with_state(
             launch = Some((cmd, target, paths));
         }
         if let Some(c) = child.as_mut() {
+            output.lock().unwrap().stopping = true;
             if let Err(e) = c.stop() {
                 let mut out = output.lock().unwrap();
+                out.stopping = false;
                 out.stop_failed = true;
                 out.push_line(format!("停止失败：{e}"));
                 return Err(e);
@@ -178,6 +236,10 @@ pub fn perform_with_state(
             out.process_issue = None;
             out.stop_failed = false;
             out.failed = false;
+            out.ready = false;
+            out.url = None;
+            out.started_at = None;
+            out.ready_ms = None;
             out.push_line("已停止服务".into());
         }
         if let Some((cmd, target, (jdk, maven))) = launch {
@@ -187,7 +249,7 @@ pub fn perform_with_state(
                 check_port(p, None)?;
             }
             let (proc, stdout, stderr) = ManagedProcess::spawn_piped(cmd)?;
-            output = Arc::new(Mutex::new(Output::default()));
+            output = Arc::new(Mutex::new(Output::new_started()));
             output.lock().unwrap().push_line(format!(
                 "JDK {}  ·  Maven {}",
                 jdk.display(),
@@ -239,6 +301,99 @@ pub fn install_if_idle(jobs: &Jobs, install: impl FnOnce() -> Result<()>) -> Res
         *CLOSING.write().unwrap() = false;
     }
     result
+}
+
+pub fn stop_all(jobs: &Jobs) -> Result<usize> {
+    let closing = CLOSING.read().unwrap();
+    if *closing {
+        return Err("应用正在退出".into());
+    }
+    let mut targets = Vec::new();
+    let mut skipped_busy = Vec::new();
+    {
+        let mut entries = jobs.lock().unwrap();
+        for (id, j) in entries.iter_mut() {
+            if j.busy {
+                skipped_busy.push(id.clone());
+                continue;
+            }
+            j.refresh();
+            if let Some(child) = j.child.take() {
+                j.busy = true;
+                targets.push((id.clone(), child, j.output.clone()));
+            }
+        }
+    }
+    if targets.is_empty() {
+        if !skipped_busy.is_empty() {
+            return Err(format!(
+                "有 {} 个应用正在处理中，请稍后重试",
+                skipped_busy.len()
+            ));
+        }
+        return Ok(0);
+    }
+    let results: Vec<(String, Option<ManagedProcess>, Result<()>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(targets.len());
+        for (id, mut child, output) in targets {
+            handles.push(scope.spawn(move || {
+                output.lock().unwrap().stopping = true;
+                match child.stop() {
+                    Ok(()) => {
+                        let mut out = output.lock().unwrap();
+                        out.process_issue = None;
+                        out.stop_failed = false;
+                        out.failed = false;
+                        out.ready = false;
+                        out.url = None;
+                        out.started_at = None;
+                        out.ready_ms = None;
+                        out.push_line("已停止服务".into());
+                        (id, None, Ok(()))
+                    }
+                    Err(e) => {
+                        let mut out = output.lock().unwrap();
+                        out.stopping = false;
+                        out.stop_failed = true;
+                        out.push_line(format!("停止失败：{e}"));
+                        (id, Some(child), Err(e))
+                    }
+                }
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut stopped = 0usize;
+    let mut errors = Vec::new();
+    {
+        let mut entries = jobs.lock().unwrap();
+        for (id, child, res) in results {
+            if let Some(j) = entries.get_mut(&id) {
+                match res {
+                    Ok(()) => {
+                        j.child = None;
+                        j.instance = None;
+                        stopped += 1;
+                    }
+                    Err(e) => {
+                        j.child = child;
+                        errors.push(format!("{id}：{e}"));
+                    }
+                }
+                j.busy = false;
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("部分服务停止失败：{}", errors.join("；")));
+    }
+    if !skipped_busy.is_empty() {
+        return Err(format!(
+            "已停止 {stopped} 个服务，另有 {} 个应用正在处理中",
+            skipped_busy.len()
+        ));
+    }
+    Ok(stopped)
 }
 
 pub fn shutdown(jobs: &Jobs) {

@@ -22,3 +22,9 @@ export function joinDisplayPath(root: string, rel: string): string {
 
 export const findShortcutLabel = isMac ? "⌘F" : "Ctrl+F";
 export const revealLabel = isMac ? "在 Finder 中显示" : "在资源管理器中显示";
+
+export function formatDuration(ms: number): string {
+  const secs = Math.max(0, Math.round(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  return `${Math.floor(secs / 60)}m${secs % 60}s`;
+}
