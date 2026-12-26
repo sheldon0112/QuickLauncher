@@ -4,6 +4,7 @@ mod catalog;
 mod desktop;
 mod diagnostics;
 mod platform;
+mod preferences;
 mod process;
 mod projects;
 mod tools;
@@ -29,6 +30,8 @@ struct Module {
 static NEXT_LOG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct Output {
+    notified: Option<preferences::Notice>,
+    exited: bool,
     epoch: u64,
     lines: Vec<String>,
     ready: bool,
@@ -43,6 +46,8 @@ impl Default for Output {
         Self {
             epoch: NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lines: Vec::new(),
+            notified: None,
+            exited: false,
             ready: false,
             url: None,
             failed: false,
@@ -397,19 +402,24 @@ async fn action(
     tauri::async_runtime::spawn_blocking(move || {
         let jobs = app.state::<Jobs>();
         if matches!(op.as_str(), "start" | "stop" | "restart") {
-            return process::perform(&jobs, &id, &op, instance, || {
-                let project = jobs
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .ok_or("请重新扫描项目")?
-                    .module
-                    .project
-                    .clone();
-                Ok(projects::configured(&app)?
-                    .remove(&project)
-                    .unwrap_or_default())
-            });
+            let (result, attempted) =
+                process::perform_with_state(&jobs, &id, &op, instance, || {
+                    let project = jobs
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .ok_or("请重新扫描项目")?
+                        .module
+                        .project
+                        .clone();
+                    Ok(projects::configured(&app)?
+                        .remove(&project)
+                        .unwrap_or_default())
+                });
+            if op != "stop" && attempted && result.is_err() {
+                preferences::notify(&app, &id, preferences::Notice::Failure);
+            }
+            return result;
         }
         let (path, output) = {
             let entries = jobs.lock().unwrap();
@@ -465,6 +475,8 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .setup(desktop::setup)
         .on_window_event(desktop::window_event)
         .manage(Jobs::default())
@@ -487,6 +499,11 @@ fn main() {
             projects::save_scan_settings,
             desktop::dismiss,
             desktop::quick,
+            desktop::open_settings,
+            desktop::request_update_check,
+            desktop::show_logs,
+            preferences::preferences,
+            preferences::save_preferences,
             modules
         ])
         .build(tauri::generate_context!())
@@ -502,11 +519,16 @@ fn main() {
             ) {
                 desktop::show(app, "main");
             }
-            #[cfg(not(windows))]
-            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
-                && updates::installing()
-            {
-                api.prevent_exit();
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event {
+                #[cfg(not(windows))]
+                let installing = updates::installing();
+                #[cfg(windows)]
+                let installing = false;
+                if installing {
+                    api.prevent_exit();
+                } else {
+                    desktop::confirm_exit(app, api);
+                }
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 process::shutdown(&app.state::<Jobs>());

@@ -16,6 +16,7 @@
     "windows": [
       {
         "title": "QuickLauncher",
+        "visible": false,
         "width": 1080,
         "height": 740,
         "minWidth": 900,

@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { Search, Play, RotateCw, PanelTop, Square } from "lucide-vue-next";
+import { Search, Play, RotateCw, PanelTop, Square, Settings, Globe, Terminal } from "lucide-vue-next";
 import { syncPorts, type Module, type Snapshot } from "./modules";
-import { baseName, isAbsPath, pathSegments, quickShortcutLabel } from "./platform";
+import { baseName, isAbsPath, pathSegments } from "./platform";
+import { prefs, theme, shortcutLabel, openSettings } from "./preferences";
 const input = ref<HTMLInputElement>(),
   query = ref(""),
   selected = ref(0),
-  theme = ref("auto"),
   warning = ref(""),
   loadError = ref(""),
   busy = ref(false);
@@ -27,8 +27,14 @@ const middlePath = (m: Module) => {
 };
 const instances = ref<Snapshot["instances"]>({});
 const active = (m: Module) => Object.hasOwn(instances.value, m.id);
+const favorites = ref<string[]>([]);
+const currentProject = ref("");
 const results = computed(() =>
   items.value.filter((m) => {
+    const scope = prefs.value!.scope;
+    if (scope === "running" && !active(m)) return false;
+    if (scope === "favorites" && !favorites.value.includes(m.project)) return false;
+    if (scope === "current" && currentProject.value !== m.project) return false;
     const text = (label(m) + " " + m.id + " " + (m.port ?? "")).toLowerCase();
     return query.value
       .trim()
@@ -54,11 +60,12 @@ function dismiss() {
   return invoke("dismiss");
 }
 function sorted(list: Module[]) {
-  const favorites: string[] = JSON.parse(localStorage.favorites || "[]");
+  if (prefs.value!.sort === "name")
+    return [...list].sort((a,b) => baseName(a.id).localeCompare(baseName(b.id)));
   const rank = (m: Module) =>
-    project(m) === localStorage.project
+    prefs.value!.sort === "current" && project(m) === currentProject.value
       ? 0
-      : favorites.includes(project(m))
+      : favorites.value.includes(project(m))
         ? 1
         : 2;
   return [...list].sort((a, b) => rank(a) - rank(b));
@@ -85,8 +92,8 @@ async function refresh(ticket: number) {
     }
     syncPorts(items.value, s.ports);
     // 列表和端口都可能改变筛选结果，原目标消失时等待用户重新选择。
-    if (id) selected.value = results.value.findIndex((m) => m.id === id);
     instances.value = s.instances;
+    if (id) selected.value = results.value.findIndex((m) => m.id === id);
     loadError.value = "";
     ready.value = true;
   } catch (e) {
@@ -115,9 +122,10 @@ async function load(ticket: number) {
 }
 function open() {
   invalidate();
-  theme.value = localStorage.theme || "auto";
+  currentProject.value = localStorage.project || "";
+  favorites.value = JSON.parse(localStorage.favorites || "[]");
   aliases.value = JSON.parse(localStorage.aliases || "{}");
-  query.value = "";
+  if (prefs.value!.clearQuery) query.value = "";
   selected.value = 0;
   warning.value = "";
   input.value?.focus();
@@ -134,20 +142,26 @@ async function run(m?: Module, stop = false) {
     (stop && !active(m))
   )
     return;
+  const op = stop ? "stop" : active(m) ? prefs.value!.runningAction : "start";
+  if (op === "browser" && states.value[m.id] !== "运行中") {
+    warning.value = "服务尚未就绪，暂无法打开网页";
+    return;
+  }
   const ticket = session;
   busy.value = true;
   warning.value = "";
   try {
-    await invoke("action", {
-      id: m.id,
-      op: stop ? "stop" : active(m) ? "restart" : "start",
-      instance: instances.value[m.id],
-    });
-    if (ticket === session) await dismiss();
+    if (op === "logs") await invoke("show_logs", { id: m.id });
+    else await invoke("action", { id: m.id, op, instance: instances.value[m.id] });
+    if (ticket === session && prefs.value!.hideSuccess) await dismiss();
   } catch (e) {
     if (ticket === session) warning.value = String(e);
   } finally {
-    if (ticket === session) busy.value = false;
+    if (ticket === session) {
+      busy.value = false;
+      ready.value = false;
+      void refresh(ticket);
+    }
   }
 }
 function move(n: number) {
@@ -166,7 +180,17 @@ watch([selected, results], () =>
   ),
 );
 window.addEventListener("quick-open", open);
-window.addEventListener("blur", invalidate);
+window.addEventListener("blur", () => { if (prefs.value!.hideBlur) invalidate(); });
+watch(prefs, () => {
+  if (document.hasFocus()) {
+    open();
+  } else if (items.value.length) {
+    const id = results.value[selected.value]?.id;
+    items.value = sorted(items.value);
+    if (id) selected.value = results.value.findIndex((m) => m.id === id);
+    else selected.value = results.value.length ? 0 : -1;
+  }
+});
 onMounted(() => {
   if (document.hasFocus()) void open();
 });
@@ -185,17 +209,18 @@ setInterval(() => {
     @keydown.down.prevent="move(1)"
     @keydown.up.prevent="move(-1)"
   >
-    <label
+    <div class="search-bar"
       ><Search /><input
         ref="input"
         v-model="query"
+        aria-label="搜索项目、应用或端口"
         placeholder="搜索项目、应用或端口"
         @keydown.enter.prevent="
           !$event.isComposing &&
           !$event.repeat &&
           run(results[selected], $event.shiftKey)
         "
-      /><kbd>{{ quickShortcutLabel }}</kbd></label
+      /><kbd>{{ shortcutLabel }}</kbd><button title="设置" @click.prevent="openSettings"><Settings /></button></div
     >
     <div class="matches">
       <button
@@ -217,9 +242,10 @@ setInterval(() => {
           >
         </div>
         <span>{{ states[m.id] }}</span
-        ><RotateCw v-if="active(m)" /><Play v-else />{{
-          active(m) ? "重启" : "启动"
-        }}
+        ><template v-if="!active(m)"><Play />启动</template>
+        <template v-else-if="prefs!.runningAction === 'logs'"><Terminal />日志</template>
+        <template v-else-if="prefs!.runningAction === 'browser'"><Globe />网页</template>
+        <template v-else><RotateCw />重启</template>
       </button>
       <p v-if="!results.length">
         {{ items.length ? "没有匹配的应用" : "正在等待主窗口扫描项目…" }}
@@ -251,7 +277,7 @@ setInterval(() => {
   flex-direction: column;
   border: 1px solid var(--edge);
 }
-label {
+.search-bar {
   display: flex;
   align-items: center;
   gap: 14px;
@@ -259,7 +285,7 @@ label {
   color: var(--muted);
   border-bottom: 1px solid var(--edge);
 }
-label svg {
+.search-bar svg {
   width: 22px;
   height: 22px;
 }

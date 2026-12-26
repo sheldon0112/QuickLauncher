@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { prefs } from "./preferences";
 import { onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowDownCircle, X } from "lucide-vue-next";
@@ -38,7 +39,7 @@ async function install() {
   }
 }
 
-onMounted(() => check(false));
+onMounted(() => { if (prefs.value!.autoUpdate) void check(false); });
 </script>
 
 <template>

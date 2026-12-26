@@ -84,3 +84,9 @@ git diff --cached --check
 - 发布 Apple 芯片版时同步修改 `src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号并更新锁文件。使用原始签名密钥对 `~/.tauri/quicklauncher.key` 和对应的 `.pub` 文件，私钥只允许所有者读取和写入，需单独安全备份。禁止提交或上传私钥。普通开发使用 `npm run app`，无需私钥。
 - 执行 `npm run app:update`，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored`。联网测试读取 GitHub 公开版本，安装测试使用回环地址和临时应用副本，检查版本签名、篡改拒绝与正常替换。
 - 获得发布授权后，在同一份 `v<版本号>` GitHub Release 草稿中上传 `src-tauri/target/release/bundle/macos/` 下的 `latest.json`、`QuickLauncher.app.tar.gz` 和 `QuickLauncher.app.tar.gz.sig`，以及手动下载安装用的 DMG 和校验文件。确认附件齐全再发布为最新正式版。发布后使用上一版在独立安装目录验证升级与重启。
+
+## 设置回归
+
+- `cargo test --manifest-path src-tauri/Cargo.toml preferences::tests` 验证缺省字段、非法字号与组合键、损坏文件保留、通知去重及清屏行为。
+- `npm run test:ui` 覆盖设置草稿保存与取消、最小尺寸、快捷键冲突和更换、列表排序及运行中筛选、日志显示与完整复制、关闭自动检查后的手动检查。浏览器使用模拟 IPC，不能验证系统注册。
+- 实机分别在 macOS 和 Windows 验证已占用组合键不能替换旧组合、托盘入口、登录自启与静默启动、服务运行中取消退出、手动停止无异常通知及关闭通知后不再弹出。修改系统配置的测试结束后恢复原值。

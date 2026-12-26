@@ -1,0 +1,390 @@
+use crate::{Jobs, Result, desktop, error, projects};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path, sync::Mutex};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+use tauri_plugin_notification::NotificationExt;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Preferences {
+    pub shortcut: String,
+    pub silent: bool,
+    pub confirm_exit: bool,
+    pub hide_blur: bool,
+    hide_success: bool,
+    clear_query: bool,
+    scope: String,
+    sort: String,
+    running_action: String,
+    font_size: u8,
+    wrap: bool,
+    highlight: bool,
+    level: String,
+    auto_update: bool,
+    notify_ready: bool,
+    notify_failure: bool,
+    notify_exit: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            shortcut: if cfg!(target_os = "macos") {
+                "Alt+Space"
+            } else {
+                "Ctrl+Alt+Space"
+            }
+            .into(),
+            silent: false,
+            confirm_exit: true,
+            hide_blur: true,
+            hide_success: true,
+            clear_query: true,
+            scope: "all".into(),
+            sort: "current".into(),
+            running_action: "restart".into(),
+            font_size: 12,
+            wrap: true,
+            highlight: true,
+            level: "all".into(),
+            auto_update: true,
+            notify_ready: true,
+            notify_failure: true,
+            notify_exit: true,
+        }
+    }
+}
+
+impl Preferences {
+    fn validate(&self) -> Result<()> {
+        let mut keys = self.shortcut.split('+').collect::<Vec<_>>();
+        let key = keys.pop().unwrap_or_default();
+        let mut prev_order: Option<usize> = None;
+        let mut has_primary_mod = false;
+        let valid_mods = keys.iter().all(|k| {
+            let order = match *k {
+                "Ctrl" => {
+                    has_primary_mod = true;
+                    0
+                }
+                "Alt" => {
+                    has_primary_mod = true;
+                    1
+                }
+                "Shift" => 2,
+                "Super" => {
+                    has_primary_mod = true;
+                    3
+                }
+                _ => return false,
+            };
+            if prev_order.is_some_and(|prev| order <= prev) {
+                return false;
+            }
+            prev_order = Some(order);
+            true
+        });
+        if !(key == "Space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase()))
+            || !has_primary_mod
+            || !valid_mods
+            || self.shortcut.parse::<Shortcut>().is_err()
+        {
+            return Err("请选择包含修饰键的有效快捷键".into());
+        }
+        if !(10..=24).contains(&self.font_size)
+            || !matches!(
+                self.scope.as_str(),
+                "all" | "favorites" | "current" | "running"
+            )
+            || !matches!(self.sort.as_str(), "current" | "favorites" | "name")
+            || !matches!(self.running_action.as_str(), "restart" | "browser" | "logs")
+            || !matches!(self.level.as_str(), "all" | "warn" | "error")
+        {
+            return Err("设置值超出允许范围".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn load(path: &Path) -> Result<Preferences> {
+    let bytes = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(e) => return Err(error(e)),
+    };
+    let value: Preferences = serde_json::from_slice(&bytes).map_err(error)?;
+    value.validate()?;
+    Ok(value)
+}
+
+pub type Store = Mutex<Preferences>;
+pub fn current(app: &AppHandle) -> Preferences {
+    app.state::<Store>().lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    defaults: bool,
+) -> Result<(Preferences, bool, bool)> {
+    if defaults {
+        return Ok((Preferences::default(), false, true));
+    }
+    let value = current(&app);
+    let enabled = if window.label() == "settings" {
+        let file = projects::file(&app)?.with_file_name("settings.json");
+        load(&file).map_err(|e| format!("无法读取 {}，原文件已保留：{e}", file.display()))?;
+        app.autolaunch().is_enabled().map_err(error)?
+    } else {
+        false
+    };
+    let registered = app.global_shortcut().is_registered(value.shortcut.as_str());
+    Ok((value, enabled, registered))
+}
+
+fn autostart(app: &AppHandle, on: bool) -> Result<()> {
+    let manager = app.autolaunch();
+    if on {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|e| format!("无法更改开机启动：{e}"))
+}
+
+#[tauri::command]
+pub fn save_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    value: Preferences,
+    auto_start: bool,
+) -> Result<()> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    if window.label() != "settings" {
+        return Err("请在设置窗口保存".into());
+    }
+    let _guard = SAVE_LOCK.lock().unwrap();
+    value.validate()?;
+    let file = projects::file(&app)?.with_file_name("settings.json");
+    load(&file).map_err(|e| format!("无法读取 {}，原文件已保留：{e}", file.display()))?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(error)?;
+    let old = current(&app);
+    let prev = app.autolaunch().is_enabled().map_err(error)?;
+    let changed = old.shortcut != value.shortcut;
+    let registered = app.global_shortcut().is_registered(old.shortcut.as_str());
+    if changed {
+        desktop::register(&app, &value.shortcut)
+            .map_err(|e| format!("快捷键不可用，请更换组合：{e}"))?;
+    }
+    let mut switched = false;
+    let mut autostart_changed = false;
+    let result = (|| {
+        if changed && registered {
+            app.global_shortcut()
+                .unregister(old.shortcut.as_str())
+                .map_err(error)?;
+            switched = true;
+        }
+        if prev != auto_start {
+            autostart(&app, auto_start)?;
+            autostart_changed = true;
+        }
+        quicklauncher::atomic_write(&file, &bytes).map_err(error)
+    })();
+    if let Err(e) = result {
+        let mut rollback_errors = Vec::new();
+        if changed && let Err(err) = app.global_shortcut().unregister(value.shortcut.as_str()) {
+            rollback_errors.push(format!("注销新快捷键失败：{err}"));
+        }
+        if switched && let Err(err) = desktop::register(&app, &old.shortcut) {
+            rollback_errors.push(format!("恢复原快捷键失败：{err}"));
+            let _ = app
+                .state::<tauri::menu::MenuItem<tauri::Wry>>()
+                .set_text("快捷启动（快捷键不可用）");
+        }
+        if autostart_changed && let Err(err) = autostart(&app, prev) {
+            rollback_errors.push(format!("恢复开机启动失败：{err}"));
+        }
+        if rollback_errors.is_empty() {
+            return Err(e);
+        }
+        return Err(format!(
+            "{e}（回滚未完全恢复：{}）",
+            rollback_errors.join("；")
+        ));
+    }
+    if changed {
+        let _ = app
+            .state::<tauri::menu::MenuItem<tauri::Wry>>()
+            .set_text(desktop::quick_menu_title(&value.shortcut));
+    }
+    *app.state::<Store>().lock().unwrap() = value;
+    for label in ["main", "quick"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.eval("window.dispatchEvent(new Event('preferences-changed'))");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Notice {
+    Ready,
+    Failure,
+    Exit,
+}
+
+pub fn notify(app: &AppHandle, id: &str, event: Notice) {
+    let p = current(app);
+    let title = match event {
+        Notice::Ready if p.notify_ready => "启动成功",
+        Notice::Failure if p.notify_failure => "启动失败",
+        Notice::Exit if p.notify_exit => "服务异常退出",
+        _ => return,
+    };
+    let name = Path::new(id)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(name.to_string())
+        .show()
+    {
+        eprintln!("通知发送失败：{e}");
+    }
+}
+
+pub fn monitor(app: AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let mut events = Vec::new();
+            for (id, job) in app.state::<Jobs>().lock().unwrap().iter_mut() {
+                if job.busy {
+                    continue;
+                }
+                job.refresh();
+                let mut out = job.output.lock().unwrap();
+                if (job.child.is_some() || out.exited)
+                    && let Some(event) = out.notice()
+                {
+                    events.push((id.clone(), event));
+                }
+            }
+            for (id, event) in events {
+                notify(&app, &id, event);
+            }
+        }
+    });
+}
+
+impl crate::Output {
+    pub fn notice(&mut self) -> Option<Notice> {
+        let crashed = self.exited || self.process_issue == Some(crate::process::RESIDUAL_ISSUE);
+        let next = if self.ready {
+            if crashed { Notice::Exit } else { Notice::Ready }
+        } else if crashed || self.failed {
+            Notice::Failure
+        } else {
+            return None;
+        };
+        if self.notified == Some(next)
+            || matches!(self.notified, Some(Notice::Exit | Notice::Failure))
+        {
+            return None;
+        }
+        self.notified = Some(next);
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_round_trip_and_preserve_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(load(&path).unwrap(), Preferences::default());
+        fs::write(
+            &path,
+            br#"{"fontSize":18,"shortcut":"Ctrl+Alt+K","silent":true}"#,
+        )
+        .unwrap();
+        let prefs = load(&path).unwrap();
+        assert_eq!(prefs.font_size, 18);
+        assert!(prefs.silent && prefs.auto_update && prefs.wrap);
+        quicklauncher::atomic_write(&path, &serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(load(&path).unwrap(), prefs);
+        fs::write(&path, b"{broken").unwrap();
+        assert!(load(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn settings_validate_ranges_and_shortcuts() {
+        Preferences::default().validate().unwrap();
+        for json in [
+            r#"{"fontSize":9}"#,
+            r#"{"fontSize":25}"#,
+            r#"{"shortcut":"K"}"#,
+            r#"{"shortcut":"Shift+Space"}"#,
+            r#"{"shortcut":"Ctrl+Ctrl+K"}"#,
+            r#"{"shortcut":"Alt+Ctrl+Space"}"#,
+            r#"{"scope":"other"}"#,
+            r#"{"runningAction":"stop"}"#,
+            r#"{"level":"other"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Preferences>(json)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn notice_is_once_per_transition() {
+        let mut out = crate::Output::default();
+        assert_eq!(out.notice(), None);
+        out.ready = true;
+        assert_eq!(out.notice(), Some(Notice::Ready));
+        // 运行中命中错误关键词不误报启动失败，也不吞掉后续异常退出通知。
+        out.failed = true;
+        assert_eq!(out.notice(), None);
+        out.clear();
+        assert_eq!(out.notice(), None);
+        out.exited = true;
+        assert_eq!(out.notice(), Some(Notice::Exit));
+        assert_eq!(out.notice(), None);
+        let mut residual_after_ready = crate::Output {
+            ready: true,
+            ..Default::default()
+        };
+        assert_eq!(residual_after_ready.notice(), Some(Notice::Ready));
+        residual_after_ready.process_issue = Some(crate::process::RESIDUAL_ISSUE);
+        assert_eq!(residual_after_ready.notice(), Some(Notice::Exit));
+        assert_eq!(residual_after_ready.notice(), None);
+        let mut residual_on_start = crate::Output {
+            process_issue: Some(crate::process::RESIDUAL_ISSUE),
+            ..Default::default()
+        };
+        assert_eq!(residual_on_start.notice(), Some(Notice::Failure));
+        assert_eq!(residual_on_start.notice(), None);
+        let mut failed = crate::Output {
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(failed.notice(), Some(Notice::Failure));
+        failed.exited = true;
+        assert_eq!(failed.notice(), None);
+    }
+}

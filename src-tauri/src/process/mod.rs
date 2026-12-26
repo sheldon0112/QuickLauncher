@@ -30,6 +30,8 @@ pub enum ProcessState {
     LeaderExitedWithResiduals(ExitStatus),
 }
 
+pub const RESIDUAL_ISSUE: &str = "进程组残留";
+
 impl Job {
     pub fn active(&self) -> bool {
         self.busy || self.child.is_some()
@@ -53,11 +55,12 @@ impl Job {
                 self.instance = None;
                 out.process_issue = None;
                 out.failed |= !status.success();
+                out.exited = true;
                 out.push_line(format!("进程已退出 · {status}"));
                 return;
             }
             Ok(ProcessState::LeaderExitedWithResiduals(status)) => (
-                "进程组残留",
+                RESIDUAL_ISSUE,
                 format!("组长已退出（{status}），进程组 {pid} 仍有子进程，可点击停止清理"),
             ),
             Err(e) => ("状态查询异常", format!("无法确认进程组 {pid} 的状态：{e}")),
@@ -92,6 +95,7 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
     Ok(())
 }
 
+#[cfg(test)]
 pub fn perform(
     jobs: &Jobs,
     id: &str,
@@ -99,24 +103,36 @@ pub fn perform(
     instance: Option<u64>,
     tools: impl FnOnce() -> Result<Toolchain>,
 ) -> Result<()> {
+    perform_with_state(jobs, id, op, instance, tools).0
+}
+
+pub fn perform_with_state(
+    jobs: &Jobs,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    tools: impl FnOnce() -> Result<Toolchain>,
+) -> (Result<()>, bool) {
     let closing = CLOSING.read().unwrap();
     if *closing {
-        return Err("应用正在退出".into());
+        return (Err("应用正在退出".into()), false);
     }
     // busy 期间禁止移除或替换模块，慢操作只持有该次操作的子进程。
     let (path, mut child, mut output, mut port) = {
         let mut entries = jobs.lock().unwrap();
-        let j = entries.get_mut(id).ok_or("请重新扫描项目")?;
+        let Some(j) = entries.get_mut(id) else {
+            return (Err("请重新扫描项目".into()), false);
+        };
         if j.busy {
-            return Err("该应用正在处理中".into());
+            return (Err("该应用正在处理中".into()), false);
         }
         j.refresh();
         if op == "start" {
             if j.child.is_some() {
-                return Err("应用已启动".into());
+                return (Err("应用已启动".into()), false);
             }
         } else if j.child.is_none() || instance.is_none() || instance != j.instance {
-            return Err("服务实例已变化，请刷新".into());
+            return (Err("服务实例已变化，请刷新".into()), false);
         }
         j.busy = true;
         (
@@ -194,7 +210,7 @@ pub fn perform(
     j.output = output;
     j.pending = None;
     j.busy = false;
-    result
+    (result, true)
 }
 
 pub fn ensure_idle(jobs: &Jobs) -> Result<()> {
@@ -284,5 +300,28 @@ mod tests {
         };
         let port = listener.local_addr().unwrap().port();
         assert!(check_port(port, None).is_err());
+    }
+
+    #[test]
+    fn perform_marks_precheck_rejection_not_attempted() {
+        let jobs = Jobs::default();
+        let mut job = test_job("demo/web", Default::default(), Some(9080));
+        job.busy = true;
+        jobs.lock().unwrap().insert("demo/web".into(), job);
+
+        let (missing_res, missing_attempted) =
+            perform_with_state(&jobs, "demo/missing", "start", None, || {
+                Ok(Toolchain::default())
+            });
+        assert!(missing_res.is_err() && !missing_attempted);
+
+        let (busy_res, busy_attempted) = perform_with_state(
+            &jobs,
+            "demo/web",
+            "start",
+            None,
+            || Ok(Toolchain::default()),
+        );
+        assert!(busy_res.is_err() && !busy_attempted);
     }
 }
