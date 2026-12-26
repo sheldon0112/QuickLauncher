@@ -1,4 +1,4 @@
-use quicklauncher::{Result, command, root, scan};
+use quicklauncher::{Result, command_plan, root, scan};
 use std::env;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -14,14 +14,28 @@ fn main() -> Result<()> {
             Ok(())
         }
         [cmd, module] if cmd == "start" => {
-            let mut cmd = command(&root.join(module))?;
+            let mut plan = command_plan(&root.join(module))?;
+            for line in &plan.summary {
+                eprintln!("{line}");
+            }
+            plan.prepare()?;
+            for step in &mut plan.prep {
+                eprintln!("[QuickLauncher] 正在{}…", step.label);
+                let status = step.command.status()?;
+                if !status.success() {
+                    return Err(format!("{}失败（{status}）", step.label).into());
+                }
+            }
+            if !plan.prep.is_empty() {
+                plan.state.finish()?;
+            }
             #[cfg(unix)]
             {
-                Err(cmd.exec().into())
+                Err(plan.serve.exec().into())
             }
             #[cfg(not(unix))]
             {
-                let status = cmd.status()?;
+                let status = plan.serve.status()?;
                 std::process::exit(status.code().unwrap_or(1));
             }
         }

@@ -18,6 +18,7 @@ import {
   Globe,
   Terminal,
   Trash2,
+  Settings,
   Pause,
   ChevronsDown,
   Copy,
@@ -32,20 +33,26 @@ import {
   Maximize2,
   Minimize2,
   Pencil,
+  Hammer,
+  Zap,
 } from "lucide-vue-next";
 import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
 import { version, type Options } from "./tools";
 import ScanManager from "./ScanManager.vue";
 import ProjectDialog from "./ProjectDialog.vue";
+import RunningDialog from "./RunningDialog.vue";
 import { useLogSearch } from "./LogSearch";
+import { prefs, theme, openSettings, shortcutLabel } from "./preferences";
 import logo from "../logo.svg";
 import {
+  formatModuleTiming,
   syncPorts,
   type LogRow,
   type Module as Mod,
   type Snapshot as Snap,
   type ScanNotice,
   type ScanSettings,
+  type Timing,
 } from "./modules";
 import {
   baseName,
@@ -54,13 +61,26 @@ import {
   isMac,
   joinDisplayPath,
   pathSegments,
-  quickShortcutLabel,
+
   revealLabel,
 } from "./platform";
 const modules = ref<Mod[]>([]),
   instances = ref<Record<string, number>>({}),
   states = ref<Snap["states"]>({}),
+  timings = ref<Record<string, Timing>>({}),
+  urls = ref<Record<string, string>>({}),
+  now = ref(Date.now()),
+  showRunning = ref(false),
   lines = ref(shallowReactive<LogRow[]>([]));
+const history = ref(shallowReactive<LogRow[]>([]));
+function matchesLevel(row: LogRow) {
+  return prefs.value!.level === "all" || row.level === "red" ||
+    (prefs.value!.level === "warn" && row.level === "orange");
+}
+function resetRows(rows: LogRow[]) {
+  history.value = shallowReactive(rows);
+  lines.value = shallowReactive(prefs.value!.level === "all" ? rows : rows.filter(matchesLevel));
+}
 let nextRowId = 1,
   logEpoch: number | undefined,
   logEnd: number | undefined;
@@ -81,8 +101,7 @@ const label = (p: string) =>
   aliases.value[p] || (isAbsPath(p) ? baseName(p) : p);
 const project = ref(localStorage.project || "河北省大众拍卖平台升级项目"),
   current = ref(""),
-  query = ref(""),
-  theme = ref(localStorage.theme || "auto");
+  query = ref("");
 const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
 const busy = ref(new Set<string>()),
   loading = ref(false),
@@ -98,6 +117,7 @@ const list = computed(() =>
     ),
 );
 const projects = computed(() => [...new Set(modules.value.map(group))]);
+const autoBuildDeps = computed(() => prefs.value?.autoBuildDeps ?? true);
 function sidebarLabel(p: string) {
   const text = label(p);
   if (
@@ -132,7 +152,20 @@ const groups = computed(() =>
   })),
 );
 const active = (id: string) => Object.hasOwn(instances.value, id);
-const running = computed(() => modules.value.filter((m) => active(m.id)));
+const running = computed(() =>
+  modules.value.filter((m) => active(m.id) || states.value[m.id] === "处理中"),
+);
+function inspectRunning(m: Mod) {
+  showRunning.value = false;
+  choose(group(m));
+  select(m.id);
+}
+watch(
+  () => [prefs.value?.defaultJdk, prefs.value?.defaultMaven],
+  () => {
+    if (options.value) void loadTools(true);
+  },
+);
 function star() {
   const p = project.value;
   favorites.value = favorites.value.includes(p)
@@ -153,7 +186,7 @@ function select(id: string) {
     ++request;
     current.value = id;
     follow.value = true;
-    lines.value = shallowReactive([]);
+    resetRows([]);
     logEpoch = undefined;
     logEnd = undefined;
     void poll();
@@ -260,8 +293,8 @@ function resetCopied() {
   }
 }
 async function copyLog(text?: string) {
-  if (text !== undefined ? !text : !lines.value.length) return;
-  const content = text ?? lines.value.map((l) => l.text).join("\n");
+  if (text !== undefined ? !text : !history.value.length) return;
+  const content = text ?? history.value.map((l) => l.text).join("\n");
   const ticket = selection;
   try {
     await invoke("copy_text", { text: content });
@@ -388,7 +421,7 @@ const viewport = useVirtualizer(computed(() => {
     count: Math.ceil(rows.length / blockSize),
     getScrollElement: () => log.value ?? null,
     getItemKey: (i: number) => rows[i * blockSize].id,
-    estimateSize: (i: number) => Math.min(blockSize, rows.length - i * blockSize) * 20,
+    estimateSize: (i: number) => Math.min(blockSize, rows.length - i * blockSize) * prefs.value!.fontSize * 1.65,
     overscan: 2,
   };
 }));
@@ -413,8 +446,14 @@ watch(term, (value) => {
   if (!value && follow.value && log.value)
     log.value.scrollTop = log.value.scrollHeight;
 }, { flush: "post" });
+watch(() => prefs.value!.level, () => resetRows(history.value));
+watch(() => [prefs.value!.wrap, prefs.value!.fontSize], () => {
+  viewport.value.measure();
+  if (log.value && follow.value && !term.value)
+    log.value.scrollTop = log.value.scrollHeight;
+}, { flush: "post" });
 const includeLogs = computed(() =>
-  follow.value && !(searching.value && term.value && lines.value.length),
+  follow.value && !(searching.value && term.value && history.value.length),
 );
 window.addEventListener("keydown", (e) => {
   if (menu.value) {
@@ -462,14 +501,19 @@ async function poll() {
     syncPorts(modules.value, s.ports);
     instances.value = s.instances;
     states.value = s.states;
+    timings.value = s.timings ?? {};
+    urls.value = s.urls ?? {};
+    now.value = Date.now();
     if (!requestedLogs || !includeLogs.value) return;
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
     if (s.log_reset === false) {
       if (!s.lines.length) return;
-      lines.value.push(...s.lines.map(toLogRow));
+      const rows = s.lines.map(toLogRow);
+      if (history.value !== lines.value) history.value.push(...rows);
+      lines.value.push(...(prefs.value!.level === "all" ? rows : rows.filter(matchesLevel)));
     } else {
-      lines.value = shallowReactive(s.lines.map(toLogRow));
+      resetRows(s.lines.map(toLogRow));
     }
     await nextTick();
     const el = log.value;
@@ -489,7 +533,7 @@ async function poll() {
     if (pending === ticket) pending = 0;
   }
 }
-async function run(op: string, id = current.value) {
+async function run(op: string, id = current.value, buildDeps?: boolean) {
   if (busy.value.has(id)) return;
   busy.value.add(id);
   warning.value = "";
@@ -499,7 +543,12 @@ async function run(op: string, id = current.value) {
   ++request;
   pending = 0;
   try {
-    await invoke("action", { op, id, instance: instances.value[id] });
+    await invoke(
+      "action",
+      buildDeps === undefined
+        ? { op, id, instance: instances.value[id] }
+        : { op, id, instance: instances.value[id], buildDeps },
+    );
     if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
       closeFind();
       resetCopied();
@@ -512,7 +561,33 @@ async function run(op: string, id = current.value) {
     if (id === current.value) await poll();
   }
 }
-watch(theme, (v) => (localStorage.theme = v));
+window.addEventListener("check-update", () => void updates.value?.check(true));
+window.addEventListener("show-logs", (event) => {
+  const target = modules.value.find(m => m.id === (event as CustomEvent).detail);
+  dialog.value = undefined;
+  menu.value = undefined;
+  editing.value = false;
+  if (!target) {
+    warning.value = "应用列表已变化，请重新扫描";
+    return;
+  }
+  warning.value = "";
+  if (project.value !== target.project) {
+    project.value = target.project;
+    localStorage.project = target.project;
+    void nextTick(() =>
+      document
+        .querySelector("nav .selected")
+        ?.scrollIntoView({ block: "nearest" }),
+    );
+  }
+  large.value = true;
+  if (current.value === target.id) {
+    void poll();
+  } else {
+    select(target.id);
+  }
+});
 void scan(true);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && current.value && !busy.value.has(current.value) && !pending)
@@ -529,6 +604,20 @@ setInterval(() => {
     @pointerdown="menu = undefined"
     @wheel="menu = undefined"
   >
+    <RunningDialog
+      v-if="showRunning"
+      :items="running"
+      :states="states"
+      :instances="instances"
+      :timings="timings"
+      :urls="urls"
+      :busy="busy"
+      :now="now"
+      :label-of="label"
+      @close="showRunning = false"
+      @inspect="inspectRunning"
+      @refresh="void poll()"
+    />
     <ProjectDialog
       v-if="dialog"
       :options="options"
@@ -558,7 +647,7 @@ setInterval(() => {
         <button v-if="menu.selected" @click="copyFromMenu(menu.selected)">
           <Copy />复制选中内容
         </button>
-        <button :disabled="!lines.length" @click="copyFromMenu()">
+        <button :disabled="!history.length" @click="copyFromMenu()">
           <Copy />复制全部日志
         </button>
         <button :disabled="busy.has(menu.key)" @click="clearLog(menu.key)">
@@ -620,7 +709,15 @@ setInterval(() => {
         </p>
       </nav>
       <footer>
-        <Activity />{{ running.length }} 个活动进程
+        <button title="设置" style="margin-left:0" @click="openSettings"><Settings /></button>
+        <button
+          class="running-btn"
+          :class="{ active: running.length > 0 }"
+          title="查看运行中服务总览"
+          @click="showRunning = true"
+        >
+          <Activity />{{ running.length }} 个活动进程
+        </button>
         <small v-if="fromCache">{{ loading ? "后台刷新中" : "缓存" }}</small>
         <button title="重新扫描" :disabled="loading" @click="scan()">
           <RefreshCw :class="{ spin: loading }" />
@@ -638,7 +735,7 @@ setInterval(() => {
           @saved="settingsSaved"
         />
         <button class="quick-open" title="快捷启动" @click="invoke('quick')">
-          <Search /> 快捷启动　{{ quickShortcutLabel }}
+          <Search /> 快捷启动　{{ shortcutLabel }}
         </button>
         <div class="themes">
           <button
@@ -730,10 +827,15 @@ setInterval(() => {
                 <i
                   :class="{
                     green: states[m.id] === '运行中',
-                    orange: states[m.id] === '启动中',
+                    orange: states[m.id] === '启动中' || states[m.id] === '构建中',
                     red: states[m.id]?.includes('异常') || states[m.id] === '停止失败' || states[m.id] === '进程组残留',
                   }"
                 />{{ states[m.id] || "已停止" }}
+                <small
+                  v-if="formatModuleTiming(states[m.id], timings[m.id], now)"
+                  class="timing"
+                  >· {{ formatModuleTiming(states[m.id], timings[m.id], now) }}</small
+                >
                 <code>{{ m.port ? ":" + m.port : "端口待 Maven 确定" }}</code>
               </div>
             </div>
@@ -746,6 +848,17 @@ setInterval(() => {
               @click="run('browser', m.id)"
             >
               <Globe />
+            </button>
+            <button
+              :title="
+                autoBuildDeps
+                  ? active(m.id) ? '跳过依赖直接重启' : '跳过依赖直接启动'
+                  : active(m.id) ? '构建依赖并重启' : '构建依赖并启动'
+              "
+              :disabled="!prefs || busy.has(m.id) || states[m.id] === '处理中'"
+              @click.stop="run(active(m.id) ? 'restart' : 'start', m.id, !autoBuildDeps)"
+            >
+              <Zap v-if="autoBuildDeps" /><Hammer v-else />
             </button>
             <button
               v-if="active(m.id)"
@@ -796,7 +909,7 @@ setInterval(() => {
             </button>
             <button
               :title="copied ? '已复制日志' : '复制全部日志'"
-              :disabled="!lines.length"
+              :disabled="!history.length"
               :class="{ blue: copied }"
               @click="copyLog()"
             >
@@ -829,13 +942,14 @@ setInterval(() => {
           </div>
           <div
             class="output"
+            :style="{ fontSize: prefs!.fontSize + 'px', whiteSpace: prefs!.wrap ? 'pre-wrap' : 'pre' }"
             ref="log"
             @scroll="updateFollow"
             @mousedown="preserveSelection"
             @contextmenu.prevent="context($event, 'log')"
           >
             <div v-if="!lines.length" class="empty">
-              <Terminal />等待应用输出
+              <Terminal />{{ history.length ? "没有符合筛选条件的日志" : "等待应用输出" }}
             </div>
             <div v-else :style="spacers">
               <div
@@ -844,7 +958,7 @@ setInterval(() => {
                 :data-index="block.index"
                 :ref="(el) => viewport.measureElement(el as HTMLElement | null)"
               >
-                <div v-for="(line, i) in block.rows" :key="line.id" :class="line.level">
+                <div v-for="(line, i) in block.rows" :key="line.id" :class="prefs!.highlight && line.level">
                   <template v-if="term"
                     ><template v-for="(part, j) in parts(block.startRow + i)" :key="j"
                       ><mark

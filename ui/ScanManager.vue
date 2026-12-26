@@ -300,6 +300,8 @@ async function act(
 }
 dialog {
   width: min(620px, 90vw);
+  height: min(520px, 82vh);
+  box-sizing: border-box;
   background: var(--bg);
   color: var(--ink);
   padding: 20px 24px;
@@ -307,6 +309,10 @@ dialog {
   border-radius: 16px;
   box-shadow: 0 12px 48px #0003;
   overflow-wrap: anywhere;
+}
+dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 dialog::backdrop {
   background: #0004;
@@ -331,9 +337,19 @@ h2 {
   margin: 0;
 }
 .list {
-  max-height: 52vh;
   overflow: auto;
   border-block: 1px solid var(--edge);
+}
+dialog > .list {
+  flex: 1;
+  min-height: 0;
+}
+.settings {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 .notice {
   padding: 10px 0;
@@ -381,7 +397,8 @@ input[type="checkbox"] {
   font-weight: 600;
 }
 .settings .roots {
-  max-height: 32vh;
+  flex: 1;
+  min-height: 80px;
 }
 .roots .row {
   margin: 0;

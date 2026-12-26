@@ -135,6 +135,55 @@ fn owns_listeners(port: u16, child: &Child) -> bool {
         })
 }
 
+pub(crate) fn port_occupants(port: u16) -> Vec<super::PortOccupant> {
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-F", "pc", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_lsof_occupants(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_lsof_occupants(raw: &str) -> Vec<super::PortOccupant> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            if let Some(pid) = current_pid
+                && seen.insert(pid)
+            {
+                result.push(super::PortOccupant {
+                    pid,
+                    name: String::new(),
+                });
+            }
+            current_pid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix('c')
+            && let Some(pid) = current_pid
+            && seen.insert(pid)
+        {
+            result.push(super::PortOccupant {
+                pid,
+                name: rest.trim().replace("\\x20", " "),
+            });
+        }
+    }
+    if let Some(pid) = current_pid
+        && seen.insert(pid)
+    {
+        result.push(super::PortOccupant {
+            pid,
+            name: String::new(),
+        });
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +277,7 @@ time.sleep(10)"#,
     fn update_requires_idle_jobs() {
         let mut job = test_job("Demo", Default::default(), None);
         job.busy = true;
-        let jobs = Jobs::new([("Demo".into(), job)].into());
+        let jobs: Jobs = std::sync::Arc::new(std::sync::Mutex::new([("Demo".into(), job)].into()));
         assert!(ensure_idle(&jobs).is_err());
         let child = Command::new("/bin/sleep")
             .arg("30")
@@ -356,6 +405,7 @@ time.sleep(10)"#,
         let temp = tempfile::tempdir().unwrap();
         let dir = quicklauncher::canonicalize_clean(temp.path()).unwrap();
         let web = dir.join("web");
+        let repo = dir.join("repo");
         let id = web.to_str().unwrap();
         for p in ["bin", "web", "lib"] {
             fs::create_dir(dir.join(p)).unwrap();
@@ -366,7 +416,7 @@ time.sleep(10)"#,
         let mvn = dir.join("bin/mvn");
         fs::write(
             &mvn,
-            "#!/bin/sh\ntrap 'touch stopping; sleep 1; exit 0' TERM\ntouch ready\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && exit 0; done\ntrap 'touch stopping; sleep 1; exit 0' TERM\ntouch ready\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
         fs::set_permissions(mvn, fs::Permissions::from_mode(0o755)).unwrap();
@@ -394,8 +444,21 @@ time.sleep(10)"#,
         let root = dir.join("missing");
         let scan = || crate::collect(&jobs, &root, &file, &Default::default());
         assert!(!scan().unwrap().is_empty());
-        let aggregate = web.join("target/quicklauncher.xml");
-        assert!(perform(&jobs, id, "start", None, tools).is_err());
+        let aggregate = web.join("target/quicklauncher-deps.xml");
+        assert!(
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                Some(&repo),
+                None,
+                tools
+            )
+            .0
+            .is_err()
+        );
         assert!(!aggregate.exists());
         let free = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
@@ -403,7 +466,9 @@ time.sleep(10)"#,
             .unwrap()
             .port();
         pom(free);
-        perform(&jobs, id, "start", None, tools).unwrap();
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
         let wait = |name: &str| {
             for _ in 0..200 {
                 if web.join(name).exists() {
@@ -416,17 +481,86 @@ time.sleep(10)"#,
         wait("ready");
         let old = jobs.lock().unwrap()[id].instance.unwrap();
         fs::remove_file(web.join("ready")).unwrap();
-        perform(&jobs, id, "restart", Some(old), tools).unwrap();
+        crate::process::perform_with_repo(
+            &jobs,
+            id,
+            "restart",
+            Some(old),
+            true,
+            Some(&repo),
+            None,
+            tools,
+        )
+        .0
+        .unwrap();
         wait("ready");
         fs::remove_file(web.join("stopping")).unwrap();
         let instance = jobs.lock().unwrap()[id].instance.unwrap();
         assert_ne!(old, instance);
         assert_eq!(crate::read_snapshot(&jobs, id).ports[id], Some(free));
         fs::write(&aggregate, "marker").unwrap();
-        assert!(perform(&jobs, id, "start", None, tools).is_err());
-        assert!(perform(&jobs, id, "restart", Some(old), tools).is_err());
+        // 另一个启动器正在安装时，重启预检不能停止现有服务或改写聚合文件。
+        let external = fs::File::open(web.join("target/quicklauncher-sources.lock")).unwrap();
+        external.try_lock().unwrap();
+        let conflict = crate::process::perform_with_repo(
+            &jobs,
+            id,
+            "restart",
+            Some(instance),
+            true,
+            Some(&repo),
+            None,
+            tools,
+        )
+        .0
+        .unwrap_err();
+        assert!(conflict.contains("正在构建"), "{conflict}");
+        assert_eq!(jobs.lock().unwrap()[id].instance, Some(instance));
+        assert!(!web.join("stopping").exists());
+        drop(external);
+        assert!(
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                Some(&repo),
+                None,
+                tools
+            )
+            .0
+            .is_err()
+        );
+        assert!(
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "restart",
+                Some(old),
+                true,
+                Some(&repo),
+                None,
+                tools
+            )
+            .0
+            .is_err()
+        );
         pom(port);
-        assert!(perform(&jobs, id, "restart", Some(instance), tools).is_err());
+        assert!(
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "restart",
+                Some(instance),
+                true,
+                Some(&repo),
+                None,
+                tools
+            )
+            .0
+            .is_err()
+        );
         assert_eq!(fs::read_to_string(&aggregate).unwrap(), "marker");
         fs::write(&file, "{").unwrap();
         assert!(scan().is_err());
@@ -446,5 +580,476 @@ time.sleep(10)"#,
         scan().unwrap();
         assert!(jobs.lock().unwrap().is_empty());
         assert!(web.join("pom.xml").exists());
+    }
+
+    #[test]
+    fn port_conflict_reports_pid_and_process_name() {
+        let parsed =
+            parse_lsof_occupants("p1000\np1234\ncGoogle\\x20Chrome\np1234\ncjava\np5678\ncnode\n");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].pid, 1000);
+        assert_eq!(parsed[0].name, "");
+        assert_eq!(parsed[1].pid, 1234);
+        assert_eq!(parsed[1].name, "Google Chrome");
+        assert_eq!(parsed[2].pid, 5678);
+        assert_eq!(parsed[2].name, "node");
+
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args([
+            "-c",
+            r#"import socket, time
+s = socket.socket()
+s.bind(('127.0.0.1', 0))
+s.listen()
+print(s.getsockname()[1], flush=True)
+time.sleep(10)"#,
+        ]);
+        let (mut proc, stdout, _) = ManagedProcess::spawn_piped(cmd).unwrap();
+        let pid = proc.id();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let port: u16 = line.trim().parse().unwrap();
+        let err = check_port(port, None).unwrap_err();
+        proc.stop().unwrap();
+        assert!(err.contains(&format!("PID {pid}")), "实际错误：{err}");
+        assert!(err.contains("已被占用"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn stop_all_stops_multiple_running_jobs() {
+        let jobs = Jobs::default();
+        for name in ["A", "B"] {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("20");
+            let (proc, _, _) = ManagedProcess::spawn_piped(cmd).unwrap();
+            let mut job = test_job(name, Default::default(), None);
+            job.child = Some(proc);
+            job.instance = Some(1);
+            {
+                let mut out = job.output.lock().unwrap();
+                out.started_at = Some(1000);
+                out.ready_ms = Some(500);
+                out.url = Some("http://localhost:9080/".into());
+            }
+            jobs.lock().unwrap().insert(name.into(), job);
+        }
+        let mut busy_job = test_job("C", Default::default(), None);
+        busy_job.busy = true;
+        jobs.lock().unwrap().insert("C".into(), busy_job);
+
+        let err = crate::process::stop_all(&jobs).unwrap_err();
+        assert!(
+            err.contains("已停止 2 个服务") && err.contains("处理中"),
+            "实际：{err}"
+        );
+        let snap = crate::read_snapshot(&jobs, "A");
+        assert_eq!(snap.states["A"], "已停止");
+        assert_eq!(snap.states["B"], "已停止");
+        assert_eq!(snap.states["C"], "处理中");
+        assert!(snap.instances.is_empty());
+        assert!(snap.timings.is_empty());
+        assert!(snap.urls.is_empty());
+    }
+
+    #[test]
+    fn pipeline_aborts_on_build_failure_and_supports_skip_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = quicklauncher::canonicalize_clean(temp.path()).unwrap();
+        let web = dir.join("web");
+        let lib = dir.join("lib");
+        let repo = dir.join("repo");
+        let id = web.to_str().unwrap();
+        for p in ["bin", "web", "lib"] {
+            fs::create_dir(dir.join(p)).unwrap();
+        }
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", dir.join("bin").join(exe)).unwrap();
+        }
+        let mvn = dir.join("bin/mvn");
+        fs::write(
+            &mvn,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && echo 'BUILD FAILURE' && exit 1; done\ntouch served\nwhile :; do sleep 1; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(dir.clone()),
+                maven: Some(dir.clone()),
+            })
+        };
+        let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
+        fs::write(lib.join("pom.xml"), format!("<project>{dep}</project>")).unwrap();
+        fs::write(
+            web.join("pom.xml"),
+            format!("<project><artifactId>web</artifactId><dependencies><dependency>{dep}</dependency></dependencies></project>"),
+        )
+        .unwrap();
+        let jobs = Jobs::default();
+        jobs.lock()
+            .unwrap()
+            .insert(id.into(), test_job(id, web.clone(), None));
+
+        // 1. 构建依赖失败（使用隔离本地仓库）：中止启动，不执行 tomcat7:run
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = crate::read_snapshot(&jobs, id);
+            if snap.states[id] == "异常" {
+                assert!(snap.lines.iter().any(|l| l.contains("依赖构建失败")));
+                assert!(!web.join("served").exists());
+                assert!(!web.join("target/quicklauncher-sources").exists());
+                assert!(web.join("target/quicklauncher-sources.pending").exists());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待构建失败超时，当前状态：{}",
+                snap.states[id]
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        // 2. 跳过依赖直启（build_deps = false）：不生成聚合文件，直接执行 tomcat7:run
+        let agg = web.join("target/quicklauncher-deps.xml");
+        let _ = fs::remove_file(&agg);
+        crate::process::perform_with_repo(
+            &jobs,
+            id,
+            "start",
+            None,
+            false,
+            Some(&repo),
+            None,
+            tools,
+        )
+        .0
+        .unwrap();
+        assert!(!agg.exists());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !web.join("served").exists() {
+            assert!(Instant::now() < deadline, "跳过依赖直启超时");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let inst = jobs.lock().unwrap()[id].instance;
+        perform(&jobs, id, "stop", inst, tools).unwrap();
+    }
+
+    #[test]
+    fn pipeline_survives_refresh_restart_precheck_failure_and_supports_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = quicklauncher::canonicalize_clean(temp.path()).unwrap();
+        let web = dir.join("web");
+        let lib = dir.join("lib");
+        let repo = dir.join("repo");
+        let id = web.to_str().unwrap();
+        for p in ["bin", "web", "lib"] {
+            fs::create_dir(dir.join(p)).unwrap();
+        }
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", dir.join("bin").join(exe)).unwrap();
+        }
+        let mvn = dir.join("bin/mvn");
+        fs::write(
+            &mvn,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"install\" ]; then\n    touch building\n    sleep 0.35\n    exit 0\n  fi\ndone\ntouch served\nwhile :; do sleep 1; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(dir.clone()),
+                maven: Some(dir.clone()),
+            })
+        };
+        let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
+        fs::write(lib.join("pom.xml"), format!("<project>{dep}</project>")).unwrap();
+        let write_web_pom = |port_xml: &str| {
+            fs::write(
+                web.join("pom.xml"),
+                format!("<project><artifactId>web</artifactId>{port_xml}<dependencies><dependency>{dep}</dependency></dependencies></project>"),
+            )
+            .unwrap();
+        };
+        write_web_pom("");
+
+        let jobs = Jobs::default();
+        jobs.lock()
+            .unwrap()
+            .insert(id.into(), test_job(id, web.clone(), None));
+
+        // 1. 构建中高频触发 read_snapshot/refresh，且在构建中触发一次预检失败的 restart，
+        //    原构建管线必须完好继续并成功衔接启动 tomcat7:run，不能被误杀或断链。
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_building = false;
+        let mut triggered_bad_restart = false;
+        loop {
+            let snap = crate::read_snapshot(&jobs, id);
+            if snap.states[id] == "构建中" {
+                saw_building = true;
+                assert!(snap.timings.contains_key(id));
+                if !triggered_bad_restart && web.join("building").exists() {
+                    triggered_bad_restart = true;
+                    let aggregate = web.join("target/quicklauncher-deps.xml");
+                    fs::write(&aggregate, "active plan").unwrap();
+                    write_web_pom(
+                        "<properties><maven.tomcat.port>0</maven.tomcat.port></properties>",
+                    );
+                    let inst = snap.instances.get(id).copied();
+                    assert!(
+                        crate::process::perform_with_repo(
+                            &jobs,
+                            id,
+                            "restart",
+                            inst,
+                            true,
+                            Some(&repo),
+                            None,
+                            tools
+                        )
+                        .0
+                        .is_err()
+                    );
+                    assert_eq!(fs::read_to_string(aggregate).unwrap(), "active plan");
+                }
+            }
+            if web.join("served").exists() && snap.states[id] == "启动中" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待构建衔接启动超时，当前状态：{}，saw_building={saw_building}",
+                snap.states[id]
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_building && triggered_bad_restart);
+        assert!(web.join("target/quicklauncher-sources").exists());
+        assert!(!web.join("target/quicklauncher-sources.pending").exists());
+        let inst = jobs.lock().unwrap()[id].instance;
+        perform(&jobs, id, "stop", inst, tools).unwrap();
+
+        // 2. 连续重启时，旧构建收到停止信号后仍应能读到自己的聚合文件。
+        fs::write(&mvn, "#!/bin/sh\ntrap 'cat target/quicklauncher-deps.xml > at-stop; exit 0' TERM\ntouch building\nwhile :; do sleep 1; done\n").unwrap();
+        write_web_pom("");
+        let _ = fs::remove_file(web.join("building"));
+        let _ = fs::remove_file(web.join("served"));
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let wait_building = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !web.join("building").exists() {
+                assert!(Instant::now() < deadline, "等待进入构建超时");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let aggregate = web.join("target/quicklauncher-deps.xml");
+        for marker in ["first", "second"] {
+            wait_building();
+            fs::remove_file(web.join("building")).unwrap();
+            fs::write(&aggregate, marker).unwrap();
+            let inst = jobs.lock().unwrap()[id].instance;
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "restart",
+                inst,
+                true,
+                Some(&repo),
+                None,
+                tools,
+            )
+            .0
+            .unwrap();
+            assert_eq!(fs::read_to_string(web.join("at-stop")).unwrap(), marker);
+            assert!(fs::read_to_string(&aggregate).unwrap().contains("<module>"));
+        }
+        wait_building();
+        // 3. 构建中点击停止，不能拉起 served。
+        let inst = jobs.lock().unwrap()[id].instance;
+        perform(&jobs, id, "stop", inst, tools).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(!web.join("served").exists());
+        assert_eq!(crate::read_snapshot(&jobs, id).states[id], "已停止");
+
+        // 4. 全部停止及退出清理时，收到 TERM 的 Maven 仍可能读取聚合文件。
+        fs::write(&mvn, "#!/bin/sh\ntrap 'touch stopping; while [ ! -f release ]; do sleep 0.02; done; exit 0' TERM\ntouch building\nwhile :; do sleep 1; done\n").unwrap();
+        for exiting in [false, true] {
+            for name in ["building", "stopping", "release"] {
+                let _ = fs::remove_file(web.join(name));
+            }
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                Some(&repo),
+                None,
+                tools,
+            )
+            .0
+            .unwrap();
+            wait_building();
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(web.join("target/quicklauncher-sources.lock"))
+                .unwrap();
+            let blocked = thread::scope(|scope| {
+                let stop = scope.spawn(|| {
+                    if exiting {
+                        crate::process::drain_jobs(&jobs);
+                    } else {
+                        assert_eq!(crate::process::stop_all(&jobs).unwrap(), 1);
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !web.join("stopping").exists() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let blocked = matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+                fs::write(web.join("release"), "").unwrap();
+                stop.join().unwrap();
+                blocked
+            });
+            assert!(blocked, "确认进程退出前不可释放构建锁");
+            lock.try_lock().unwrap();
+        }
+    }
+
+    #[test]
+    fn transition_window_blocks_restart_and_allows_stop_all() {
+        let jobs = Jobs::default();
+        let mut job = test_job("demo/web", Default::default(), Some(9080));
+        job.instance = Some(77);
+        job.pipeline = Some(crate::process::LaunchPipeline::empty_for_test());
+        {
+            let mut out = job.output.lock().unwrap();
+            out.building = true;
+            out.started_at = Some(1000);
+        }
+        jobs.lock().unwrap().insert("demo/web".into(), job);
+
+        let snap = crate::read_snapshot(&jobs, "demo/web");
+        assert_eq!(snap.states["demo/web"], "构建中");
+        assert!(snap.timings.contains_key("demo/web"));
+
+        // 过渡态触发 restart 必须被拒绝，且不得清空 j.pipeline。
+        let (res, attempted) = crate::process::perform_with_state(
+            &jobs,
+            "demo/web",
+            "restart",
+            Some(77),
+            true,
+            None,
+            || Ok(Toolchain::default()),
+        );
+        assert!(!attempted);
+        assert!(res.unwrap_err().contains("正在切换构建阶段"));
+        assert!(jobs.lock().unwrap()["demo/web"].pipeline.is_some());
+
+        // 过渡态执行 stop_all 必须取消管线并准确计入已停止数量。
+        assert_eq!(crate::process::stop_all(&jobs).unwrap(), 1);
+        let stopped = crate::read_snapshot(&jobs, "demo/web");
+        assert_eq!(stopped.states["demo/web"], "已停止");
+        assert!(jobs.lock().unwrap()["demo/web"].pipeline.is_none());
+    }
+
+    #[test]
+    fn pipeline_tolerates_transient_residual_and_catches_persistent_residual() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = quicklauncher::canonicalize_clean(temp.path()).unwrap();
+        let web = dir.join("web");
+        let lib = dir.join("lib");
+        let repo = dir.join("repo");
+        let id = web.to_str().unwrap();
+        for p in ["bin", "web", "lib"] {
+            fs::create_dir(dir.join(p)).unwrap();
+        }
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", dir.join("bin").join(exe)).unwrap();
+        }
+        let mvn = dir.join("bin/mvn");
+        let write_mvn = |install_body: &str| {
+            fs::write(
+                &mvn,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"install\" ]; then\n    {install_body}\n  fi\ndone\ntouch served\nwhile :; do sleep 1; done\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(dir.clone()),
+                maven: Some(dir.clone()),
+            })
+        };
+        let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
+        fs::write(lib.join("pom.xml"), format!("<project>{dep}</project>")).unwrap();
+        fs::write(
+            web.join("pom.xml"),
+            format!("<project><artifactId>web</artifactId><dependencies><dependency>{dep}</dependency></dependencies></project>"),
+        )
+        .unwrap();
+
+        let jobs = Jobs::default();
+        jobs.lock()
+            .unwrap()
+            .insert(id.into(), test_job(id, web.clone(), None));
+
+        // 1. 组长退出后子进程仅短暂存活 ~120ms（模拟 Windows Job Object 退出瞬间残留）：宽限后必须成功推进启动。
+        write_mvn("sleep 0.12 &\n    exit 0");
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !web.join("served").exists() {
+            let snap = crate::read_snapshot(&jobs, id);
+            assert_ne!(snap.states[id], "进程组残留", "短暂残留不应提前误判失败");
+            assert!(Instant::now() < deadline, "等待宽限推进启动超时");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let inst = jobs.lock().unwrap()[id].instance;
+        perform(&jobs, id, "stop", inst, tools).unwrap();
+
+        // 2. 真正的长期残留子进程（超过宽限期）：必须报告「进程组残留」、中止启动，且可停止清理。
+        let _ = fs::remove_file(web.join("served"));
+        write_mvn("sleep 15 &\n    exit 0");
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = crate::read_snapshot(&jobs, id);
+            if snap.states[id] == "进程组残留" {
+                assert!(!web.join("served").exists());
+                let lock = fs::File::open(web.join("target/quicklauncher-sources.lock")).unwrap();
+                assert!(matches!(
+                    lock.try_lock_shared(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待持久残留检测超时，当前状态：{}",
+                snap.states[id]
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let inst = jobs.lock().unwrap()[id].instance;
+        perform(&jobs, id, "stop", inst, tools).unwrap();
+        assert_eq!(crate::read_snapshot(&jobs, id).states[id], "已停止");
     }
 }

@@ -24,7 +24,10 @@ use windows_sys::Win32::{
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject,
         },
-        Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{
+            CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
     },
 };
 
@@ -200,6 +203,44 @@ fn listening_pids(port: u16) -> Vec<u32> {
     pids
 }
 
+pub(crate) fn port_occupants(port: u16) -> Vec<super::PortOccupant> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    for pid in listening_pids(port) {
+        if pid == 0 || !seen.insert(pid) {
+            continue;
+        }
+        result.push(super::PortOccupant {
+            pid,
+            name: process_name(pid).unwrap_or_default(),
+        });
+    }
+    result
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(
+        std::path::Path::new(&full)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(full),
+    )
+}
+
 fn collect_tcp_v4(port: u16, pids: &mut Vec<u32>) {
     let mut size = 0u32;
     let ret = unsafe {
@@ -325,7 +366,11 @@ mod tests {
 
         let foreign = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let foreign_port = foreign.local_addr().unwrap().port();
-        assert!(check_port(foreign_port, Some(&proc)).is_err());
+        let foreign_err = check_port(foreign_port, Some(&proc)).unwrap_err();
+        assert!(
+            foreign_err.contains("已被占用") && foreign_err.contains("PID "),
+            "实际错误：{foreign_err}"
+        );
         assert!(check_port(port, None).is_err());
         check_port(port, Some(&proc)).unwrap();
 

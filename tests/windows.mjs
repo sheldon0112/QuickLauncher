@@ -62,9 +62,37 @@ async function windowFor(t, scenario) {
     if (s === "diagnostics-bulk")
       warnings.push({ key: { path: "/demo/next", kind: "目录读取失败" }, detail: "请重试", ignored: false });
     const cleared = new Set();
+    let allStopped = false;
     window.calls = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (cmd, a) => {
+        if (cmd === "preferences") {
+          const defaults = {
+            shortcut: /mac/i.test(navigator.platform) ? "Alt+Space" : "Ctrl+Alt+Space",
+            silent: false, confirmExit: true, clearQuery: true, hideBlur: true,
+            hideSuccess: true, scope: "all", sort: "current", runningAction: "restart",
+            fontSize: 12, wrap: true, highlight: true, level: "all", autoUpdate: true,
+            notifyReady: true, notifyFailure: true, notifyExit: true,
+            autoBuildDeps: true,
+            defaultJdk: null, defaultMaven: null,
+          };
+          if (a.defaults) return [defaults, false, true];
+          if (s === "settings-broken" && !window.repaired) {
+            throw "无法读取 /demo/settings.json，原文件已保留：JSON 语法错误";
+          }
+          const custom = s === "preferences" ? { autoUpdate: false, level: "error", fontSize: 18, wrap: false, highlight: false }
+            : s === "manual-build-deps" ? { autoBuildDeps: false }
+            : s === "quick-pref-residual" ? { scope: "running", runningAction: "logs", hideSuccess: false, clearQuery: false }
+            : (s === "quick-browser-starting" || s === "quick-browser-building") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
+            : s === "quick-sorted" ? { sort: "name" } : {};
+          return [{ ...defaults, ...custom, ...window.saved }, false, true];
+        }
+        if (["open_settings","save_preferences","show_logs","quick","request_update_check"].includes(cmd)) {
+          window.calls.push([cmd, a]);
+          if (cmd === "save_preferences" && s === "settings-error") throw "快捷键不可用";
+          return;
+        }
+        if (cmd === "dismiss") { window.dismissed = true; return; }
         if (cmd === "check_update") {
           window.checks = (window.checks || 0) + 1;
           if (s === "latest" && window.checks === 1) await new Promise((r) => (window.finish = r));
@@ -118,12 +146,36 @@ async function windowFor(t, scenario) {
             if (!opens++) throw new Error("列表失败");
             return items;
           }
+          if (s === "quick-pref-residual" || s === "quick-browser-starting" || s === "quick-browser-building") return items;
           if (++opens === 2) await new Promise((r) => (window.finish = r));
           return opens === 1 ? items : items.slice(1);
+        }
+        if (cmd === "stop_all") {
+          window.calls.push([cmd, a]);
+          allStopped = true;
+          return 2;
         }
         if (cmd === "snapshot") {
           const n = ++seq;
           window.seq = n;
+          if (s === "running-overview") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              states: allStopped
+                ? { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" }
+                : { "Demo/Frame": "运行中", "Demo/Bidder": "构建中" },
+              instances: allStopped ? {} : { "Demo/Frame": 10, "Demo/Bidder": 11 },
+              timings: allStopped
+                ? {}
+                : {
+                    "Demo/Frame": { startedAt: Date.now() - 45000, readyMs: 24000 },
+                    "Demo/Bidder": { startedAt: Date.now() - 12000, readyMs: null },
+                  },
+              urls: allStopped ? {} : { "Demo/Frame": "http://localhost:9080/frame/" },
+              lines: ["运行日志"],
+              log_more: false,
+            };
+          }
           if (s === "quick-retry" && n === 1) throw new Error("快照失败");
           const residual = s.endsWith("residual");
           if (["stale", "error"].includes(s) && n === 1) {
@@ -155,6 +207,20 @@ async function windowFor(t, scenario) {
               log_reset: !start,
             };
           }
+          if (s === "quick-browser-starting" || s === "quick-browser-building") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              instances: { "Demo/Frame": 1 },
+              states: {
+                "Demo/Frame": s === "quick-browser-building" ? "构建中" : "启动中",
+                "Demo/Bidder": "已停止",
+              },
+              lines: [],
+            };
+          }
+          if (s === "preferences") return {
+            states: {}, ports: {}, instances: {}, lines: ["INFO 开始", "WARN 等待", "ERROR 失败"],
+          };
           if (s === "delta-logs") {
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
@@ -222,6 +288,16 @@ async function windowFor(t, scenario) {
         }
         if (cmd === "tool_options") {
           if (s === "tool") await new Promise((r) => (window.finish = r));
+          if (s === "same-default-tool") {
+            return {
+              configured: { Demo: { jdk: "/jdk17", maven: null } },
+              jdk: [
+                { path: "/jdk17", version: "17" },
+                { path: "/jdk8", version: "8" },
+              ],
+              maven: [{ path: "/mvn", version: "3.9" }],
+            };
+          }
           return {
             configured: { Demo: { jdk: "/custom", maven: null } },
             jdk: [
@@ -236,6 +312,8 @@ async function windowFor(t, scenario) {
           if (s === "copy-error") throw new Error("写入剪贴板失败");
           return null;
         }
+        if (cmd === "action" && s === "running-overview" && a.op === "restart")
+          throw new Error("端口 9080 已被占用：java (PID 12345)");
         if (cmd === "action" && a.op === "clear") cleared.add(a.id);
         if (cmd === "action" && s === "quick-retry") throw new Error("启动失败");
         if (cmd === "action" && s === "rescan")
@@ -247,7 +325,7 @@ async function windowFor(t, scenario) {
       },
     };
   }, scenario);
-  await page.goto("http://localhost/" + (scenario.startsWith("quick") ? "?quick" : ""));
+  await page.goto("http://localhost/" + (scenario.startsWith("quick") ? "?quick" : scenario.startsWith("settings-") ? "?settings" : ""));
   return page;
 }
 test("延迟读取工具时改名不会重置 JDK", async (t) => {
@@ -762,4 +840,296 @@ test("分页补拉中切换模块，丢弃旧模块的尾页", async (t) => {
   await p.locator(".output").getByText("新模块").waitFor();
   await p.evaluate(() => window.finish());
   assert.equal(await p.locator(".output").innerText(), "新模块");
+});
+
+test("设置支持录制快捷键、保存各分组偏好，主题沿用旧存储", async (t) => {
+  const p = await windowFor(t, "settings-edit");
+  await p.getByLabel("登录系统时自动启动").check();
+  await p.getByLabel("启动时隐藏主窗口").check();
+  await p.getByText("快捷启动", {exact:true}).click();
+  await p.getByLabel("全局唤起快捷键").press("Control+Alt+K");
+  await p.getByLabel("展示范围").selectOption("favorites");
+  await p.getByLabel("排序方式").selectOption("name");
+  await p.getByLabel("已运行应用的默认操作").selectOption("browser");
+  await p.getByText("外观与日志", {exact:true}).click();
+  await p.getByLabel("主题").selectOption("dark");
+  await p.getByLabel("日志字号").fill("25");
+  assert.ok(await p.getByText("保存").isDisabled());
+  await p.getByLabel("日志字号").fill("15");
+  await p.getByText("通知", {exact:true}).click();
+  await p.getByLabel("启动成功").uncheck();
+  await p.getByText("保存").click();
+  await p.waitForFunction(() => window.dismissed);
+  const [cmd, {value, autoStart}] = await p.evaluate(() => window.calls[0]);
+  assert.equal(cmd, "save_preferences");
+  assert.deepEqual([autoStart,value.silent,value.shortcut,value.scope,value.sort,value.runningAction,value.fontSize,value.notifyReady],
+    [true,true,"Ctrl+Alt+K","favorites","name","browser",15,false]);
+  assert.equal(await p.evaluate(() => localStorage.theme), "dark");
+});
+
+test("快捷键冲突保留草稿，恢复默认后取消不再写入", async (t) => {
+  const p = await windowFor(t, "settings-error");
+  await p.getByLabel("启动时隐藏主窗口").check();
+  await p.getByRole("button",{name:"快捷启动"}).click();
+  await p.getByLabel("全局唤起快捷键").press("Alt+K");
+  await p.getByRole("button",{name:"通用"}).click();
+  await p.getByText("保存").click();
+  assert.equal(await p.getByRole("alert").innerText(), "快捷键不可用");
+  assert.ok(await p.getByLabel("启动时隐藏主窗口").isChecked());
+  await p.getByText("恢复默认").click();
+  assert.equal(await p.getByLabel("启动时隐藏主窗口").isChecked(), false);
+  await p.getByText("取消").click();
+  assert.equal(await p.evaluate(() => window.calls.length), 1);
+});
+
+test("日志偏好即时更新且完整复制，关闭启动更新后可手动检查", async (t) => {
+  const p = await windowFor(t, "preferences");
+  const output = p.locator(".output");
+  await output.getByText("ERROR 失败").waitFor();
+  assert.equal(await output.innerText(), "ERROR 失败");
+  assert.equal(await output.locator(".red").count(), 0);
+  assert.deepEqual(await output.evaluate(el => [getComputedStyle(el).fontSize, getComputedStyle(el).whiteSpace]), ["18px","pre"]);
+  await p.getByTitle("复制全部日志").click();
+  assert.equal(await p.evaluate(() => window.calls[0][1].text), "INFO 开始\nWARN 等待\nERROR 失败");
+  await p.evaluate(() => {
+    window.saved = {level:"warn",highlight:true};
+    window.dispatchEvent(new Event("preferences-changed"));
+  });
+  assert.equal(await output.locator(".orange").innerText(), "WARN 等待");
+  assert.equal(await p.evaluate(() => window.checks), undefined);
+  await p.locator("header").click({button:"right"});
+  await p.getByRole("button", {name:"检查更新"}).click();
+  await p.waitForFunction(() => window.checks === 1);
+  await p.getByTitle("设置",{exact:true}).click();
+  assert.equal(await p.evaluate(() => window.calls.at(-1)[0]), "open_settings");
+});
+
+test("快捷窗口仅列运行实例，保留搜索并定位日志，不误重启", async (t) => {
+  const p = await windowFor(t, "quick-pref-residual");
+  await p.locator(".matches button:enabled").waitFor();
+  await p.locator("input").fill("Frame");
+  await p.evaluate(() => window.dispatchEvent(new Event("quick-open")));
+  await p.locator(".matches button:enabled").waitFor();
+  assert.equal(await p.locator("input").inputValue(), "Frame");
+  await p.locator("input").press("Enter");
+  assert.deepEqual(await p.evaluate(() => window.calls), [["show_logs",{id:"Demo/Frame"}]]);
+  assert.equal(await p.evaluate(() => window.dismissed), undefined);
+});
+
+test("快捷窗口按名称排序后回车仍操作对应模块", async (t) => {
+  const p = await windowFor(t, "quick-sorted");
+  await p.locator(".matches button:enabled").first().waitFor();
+  await p.locator("input").press("Enter");
+  assert.equal(await p.evaluate(() => window.calls[0][1].id), "Demo/Bidder");
+});
+
+test("设置窗口在最小尺寸无横向溢出，取消不写配置", async (t) => {
+  const p = await windowFor(t, "settings-edit");
+  await p.setViewportSize({ width: 650, height: 480 });
+  for (const name of ["通用","快捷启动","外观与日志","通知"]) {
+    await p.getByRole("button", {name,exact:true}).click();
+    assert.ok(await p.evaluate(() => {
+      const field = document.querySelector("fieldset");
+      const footer = document.querySelector("footer");
+      return field.scrollWidth <= field.clientWidth && footer.getBoundingClientRect().bottom <= innerHeight;
+    }));
+  }
+  await p.getByLabel("启动失败").uncheck();
+  await p.getByText("取消").click();
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+});
+
+test("快捷键随配置更新，旧组合失效，设置入口可从键盘唤起", async (t) => {
+  const p = await windowFor(t, "preferences");
+  await p.getByTitle("设置", {exact:true}).waitFor();
+  await p.evaluate(() => {
+    window.saved = {shortcut:"Ctrl+Alt+K"};
+    window.dispatchEvent(new Event("preferences-changed"));
+  });
+  await p.getByTitle("快捷启动", {exact:true}).filter({hasText:"K"}).waitFor();
+  const mac = await p.evaluate(() => /mac/i.test(navigator.platform));
+  await p.keyboard.press(mac ? "Alt+Space" : "Control+Alt+Space");
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+  await p.keyboard.press("Control+Alt+K");
+  await p.keyboard.press(mac ? "Meta+Comma" : "Control+Comma");
+  assert.deepEqual(await p.evaluate(() => window.calls.map(([cmd]) => cmd)), ["quick","open_settings"]);
+});
+
+test("设置中手动检查更新，保存其他偏好不覆盖主窗口的新主题", async (t) => {
+  const p = await windowFor(t, "settings-edit");
+  await p.getByText("在主窗口检查更新").click();
+  assert.equal(await p.evaluate(() => window.calls[0][0]), "request_update_check");
+  await p.evaluate(() => {
+    localStorage.theme = "dark";
+    window.dispatchEvent(new StorageEvent("storage", { key:"theme", newValue:"dark" }));
+  });
+  await p.getByRole("button",{name:"外观与日志"}).click();
+  assert.equal(await p.getByLabel("主题").inputValue(), "dark");
+  await p.getByLabel("自动换行").uncheck();
+  await p.getByText("保存").click();
+  assert.equal(await p.evaluate(() => localStorage.theme), "dark");
+});
+
+test("settings.json 损坏时设置窗口显示路径与错误，修复后可重试加载", async (t) => {
+  const p = await windowFor(t, "settings-broken");
+  await p.getByRole("alert").waitFor();
+  assert.match(await p.getByRole("alert").innerText(), /\/demo\/settings\.json/);
+  await p.evaluate(() => { window.repaired = true; });
+  await p.getByRole("button", { name: "重试" }).click();
+  await p.getByLabel("登录系统时自动启动").waitFor();
+  assert.equal(await p.evaluate(() => window.dismissed), undefined);
+});
+
+test("录制快捷键时按 Esc 仅退出录制不关窗，带额外修饰键的逗号不误开设置", async (t) => {
+  const p = await windowFor(t, "settings-edit");
+  await p.getByLabel("启动时隐藏主窗口").check();
+  await p.getByRole("button", { name: "快捷启动" }).click();
+  const input = p.getByLabel("全局唤起快捷键");
+  await input.focus();
+  await input.press("Escape");
+  assert.equal(await p.evaluate(() => window.dismissed), undefined);
+  await p.getByRole("button", { name: "通用" }).click();
+  assert.ok(await p.getByLabel("启动时隐藏主窗口").isChecked());
+
+  const mainPage = await windowFor(t, "preferences");
+  await mainPage.getByTitle("设置", { exact: true }).waitFor();
+  const mac = await mainPage.evaluate(() => /mac/i.test(navigator.platform));
+  await mainPage.keyboard.press(mac ? "Meta+Shift+Comma" : "Control+Shift+Comma");
+  assert.deepEqual(await mainPage.evaluate(() => window.calls), []);
+});
+
+test("快捷窗口启动中执行打开网页会提示未就绪，关闭失焦隐藏时配置更新实时重排", async (t) => {
+  const p = await windowFor(t, "quick-browser-starting");
+  await p.locator(".matches button:enabled").first().waitFor();
+  await p.locator("input").press("Enter");
+  assert.equal(await p.locator("footer.red").innerText(), "服务尚未就绪，暂无法打开网页");
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+  assert.equal(await p.evaluate(() => window.dismissed), undefined);
+
+  await p.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", { value: () => false, configurable: true });
+    window.saved = { sort: "name", runningAction: "browser", hideBlur: false };
+    window.dispatchEvent(new Event("preferences-changed"));
+  });
+  await p.waitForFunction(() =>
+    document.querySelector(".matches button b")?.textContent?.includes("Bidder")
+  );
+});
+
+test("主窗口弹窗打开时收到 show-logs 会关闭弹窗并直接定位目标日志", async (t) => {
+  const p = await windowFor(t, "preferences");
+  await p.getByRole("button", { name: "添加项目" }).click();
+  await p.locator(".dialog, form").first().waitFor();
+  await p.evaluate(() =>
+    window.dispatchEvent(new CustomEvent("show-logs", { detail: "Demo/Bidder" }))
+  );
+  await p.locator(".console.large").waitFor();
+  assert.equal(await p.locator(".console select").inputValue(), "Demo/Bidder");
+  assert.equal(await p.locator(".backdrop").count(), 0);
+});
+
+test("运行中服务总览展示耗时、构建中样式、弹窗内报单条错误并支持全部停止", async (t) => {
+  const p = await windowFor(t, "running-overview");
+  await p.locator("article .timing").filter({ hasText: "启动 24s" }).waitFor();
+  await p.locator("article i.orange").waitFor();
+  await p.locator("article .timing").filter({ hasText: /\ds/ }).nth(1).waitFor();
+  await p.getByRole("button", { name: "2 个活动进程" }).click();
+  const dlg = p.locator('dialog[aria-label="运行中服务总览"]');
+  await dlg.waitFor();
+  await dlg.getByText("Demo · Frame").waitFor();
+  await dlg.getByText("Demo · Bidder").waitFor();
+  await dlg.locator(".meta i.orange").waitFor();
+  await dlg.locator(".meta small").filter({ hasText: /\ds/ }).nth(1).waitFor();
+  await dlg.getByTitle("重启").first().click();
+  await dlg.getByText(/端口 9080 已被占用：java \(PID 12345\)/).waitFor();
+  await dlg.getByRole("button", { name: "全部停止" }).click();
+  await dlg.getByText("已停止 2 个服务").waitFor();
+  const calls = await p.evaluate(() => window.calls);
+  assert.ok(calls.some(([cmd]) => cmd === "stop_all"));
+  await dlg.getByText("当前没有运行中的服务").waitFor();
+});
+
+test("设置中心支持选择全局默认 JDK/Maven 并随配置保存", async (t) => {
+  const p = await windowFor(t, "settings-default-tools");
+  await p.locator("select#default-jdk").waitFor();
+  await p.locator("select#default-jdk").selectOption("/custom");
+  await p.locator("select#default-maven").selectOption("/m");
+  await p.getByRole("button", { name: "保存" }).click();
+  await p.waitForFunction(() => window.dismissed === true);
+  const saved = (await p.evaluate(() => window.calls)).find(
+    ([cmd]) => cmd === "save_preferences",
+  )?.[1]?.value;
+  assert.equal(saved.defaultJdk, "/custom");
+  assert.equal(saved.defaultMaven, "/m");
+});
+
+test("项目工具与全局默认一致时，编辑弹窗下拉框正常回显不为空白", async (t) => {
+  const p = await windowFor(t, "same-default-tool");
+  await p.locator(".environment").waitFor();
+  await p.locator(".environment").click();
+  const dlg = p.locator("dialog[open]");
+  await dlg.waitFor();
+  assert.equal(await dlg.locator("select#jdk").inputValue(), "/jdk17");
+  await dlg
+    .locator("select#jdk option")
+    .filter({ hasText: "与全局默认一致 — /jdk17" })
+    .waitFor({ state: "attached" });
+});
+
+test("扫描管理切换页签时弹窗尺寸保持固定", async (t) => {
+  const p = await windowFor(t, "diagnostics");
+  await p.getByRole("button", { name: /扫描管理/ }).click();
+  const dlg = p.locator('dialog[aria-label="扫描管理"]');
+  await dlg.waitFor();
+  const rect = () =>
+    dlg.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    });
+  const first = await rect();
+  await dlg.getByRole("button", { name: /已忽略/ }).click();
+  assert.deepEqual(await rect(), first);
+  await dlg.getByRole("button", { name: "扫描设置" }).click();
+  assert.deepEqual(await rect(), first);
+});
+
+test("自动构建本地依赖开关与主窗口互补启动按钮联动", async (t) => {
+  // 1. 设置页默认开启，可取消勾选并保存
+  const settingsPage = await windowFor(t, "settings-default-tools");
+  const toggle = settingsPage.getByLabel("启动前自动构建缺失或已修改的本地依赖");
+  await toggle.waitFor();
+  assert.ok(await toggle.isChecked());
+  await toggle.uncheck();
+  await settingsPage.getByRole("button", { name: "保存" }).click();
+  await settingsPage.waitForFunction(() => window.dismissed === true);
+  const saved = (await settingsPage.evaluate(() => window.calls)).find(
+    ([cmd]) => cmd === "save_preferences",
+  )?.[1]?.value;
+  assert.equal(saved.autoBuildDeps, false);
+
+  // 2. 开启自动构建时，主窗口卡片显示「跳过依赖直接启动」，点击传 buildDeps: false
+  const autoPage = await windowFor(t, "preferences");
+  await autoPage.getByTitle("跳过依赖直接启动").first().click();
+  const autoCalls = await autoPage.evaluate(() => window.calls);
+  assert.deepEqual(autoCalls.at(-1), [
+    "action",
+    { op: "start", id: "Demo/Frame", instance: undefined, buildDeps: false },
+  ]);
+
+  // 3. 关闭自动构建时，主窗口卡片显示「构建依赖并启动」，点击传 buildDeps: true
+  const manualPage = await windowFor(t, "manual-build-deps");
+  await manualPage.getByTitle("构建依赖并启动").first().click();
+  const manualCalls = await manualPage.evaluate(() => window.calls);
+  assert.deepEqual(manualCalls.at(-1), [
+    "action",
+    { op: "start", id: "Demo/Frame", instance: undefined, buildDeps: true },
+  ]);
+
+  // 4. 快捷窗口处于「构建中」状态执行打开网页应提示尚未就绪且不触发 action
+  const quickBuilding = await windowFor(t, "quick-browser-building");
+  await quickBuilding.locator(".matches button:enabled").first().waitFor();
+  assert.ok((await quickBuilding.locator(".matches button").first().innerText()).includes("构建中"));
+  await quickBuilding.locator("input").press("Enter");
+  assert.equal(await quickBuilding.locator("footer.red").innerText(), "服务尚未就绪，暂无法打开网页");
+  assert.deepEqual(await quickBuilding.evaluate(() => window.calls), []);
 });
