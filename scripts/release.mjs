@@ -40,7 +40,7 @@ export function changes(original, current, version) {
     ensure(original[i].match(pattern)?.[2] === current, files[i] + " 版本不一致");
     return original[i].replace(pattern, (_, prefix) => prefix + version);
   });
-  const readme = original[3].replace(/^.*(?:releases\/download\/|使用临时签名|手动下载安装上方).*$/gm,
+  const readme = original[3].replace(/^.*(?:releases\/download\/|shasum -a 256 -c QuickLauncher_|使用临时签名|手动下载安装上方).*$/gm,
     line => line.replaceAll(current, version));
   const url = `https://github.com/${repo}/releases/download/v${version}/QuickLauncher_${version}_aarch64.dmg`;
   ensure(readme.includes(url + ")") && readme.includes(url + ".sha256)"), "README 下载地址不匹配");
@@ -168,13 +168,46 @@ export function verifyDraft(release, sha, assets) {
   }
 }
 
+export function addWindows(version, dir) {
+  const exe = "QuickLauncher_" + version + "_x64-setup.exe";
+  const installer = join(dir, exe);
+  const checksum = installer + ".sha256";
+  const sig = installer + ".sig";
+  ensure(read(checksum).trim() === hash(installer) + "  " + exe, "Windows 安装包校验失败");
+  const signature = read(sig).trim();
+  ensure(signature, "Windows 更新签名为空");
+  const path = join(dir, "latest.json");
+  const manifest = JSON.parse(read(path));
+  ensure(manifest.version === version && manifest.platforms?.["darwin-aarch64"], "更新清单版本或平台不符");
+  manifest.platforms["windows-x86_64"] = {
+    url: "https://github.com/" + repo + "/releases/download/v" + version + "/" + exe,
+    signature,
+  };
+  writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+  return [installer, checksum, sig];
+}
+
+function windowsBuild(tag, sha, dir) {
+  const url = output("gh", "workflow", "run", "release.yml", "-R", repo, "--ref", "main",
+    "-f", "version=" + tag.slice(1), "-f", "windows_only=true");
+  const id = url.match(/\/actions\/runs\/(\d+)/)?.[1];
+  ensure(id, "未获取到 Windows 构建编号，请检查 GitHub Actions");
+  console.log("正在构建 Windows 安装包", url);
+  run("gh", "run", "watch", id, "-R", repo, "--compact", "--interval", "30", "--exit-status");
+  const result = JSON.parse(output("gh", "run", "view", id, "-R", repo, "--json", "headSha,conclusion"));
+  ensure(result.headSha === sha && result.conclusion === "success", "Windows 构建提交或结果不符");
+  run("gh", "run", "download", id, "-R", repo, "-n", "windows-release", "-D", dir);
+  return addWindows(tag.slice(1), dir);
+}
+
 function publish(tag, assets, work) {
   const sha = output("git", "rev-parse", "HEAD");
   run("git", "push", "origin", sha + ":refs/heads/main");
-  const notes = "Apple 芯片 Mac 请下载 DMG 和同名 SHA-256 校验文件。升级前先停止服务并退出旧版。\n\n" +
-    "应用使用临时签名，未经 Apple 公证。请参阅 [安装与更新说明](https://github.com/" + repo + "/blob/" + tag + "/README.md)。";
+  assets.push(...windowsBuild(tag, sha, dirname(assets[0])));
+  const notes = "Apple 芯片 Mac 请下载 DMG，Windows x64 请下载 EXE 安装包，并核对同名 SHA-256 校验文件。升级前先停止服务并退出旧版。\n\n" +
+    "macOS 应用使用临时签名，未经 Apple 公证。请参阅 [安装与更新说明](https://github.com/" + repo + "/blob/" + tag + "/README.md)。";
   run("gh", "release", "create", tag, ...assets, "-R", repo, "--draft", "--target", sha,
-    "--title", "QuickLauncher " + tag + " · macOS Apple 芯片版", "--notes", notes, "--generate-notes");
+    "--title", "QuickLauncher " + tag, "--notes", notes, "--generate-notes");
   const api = "repos/" + repo + "/releases";
   const draft = JSON.parse(output("gh", "api", api, "--jq", '.[] | select(.tag_name=="' + tag + '")'));
   verifyDraft(draft, sha, assets);

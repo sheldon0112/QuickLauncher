@@ -10,6 +10,10 @@ on:
         description: "演练版本号（仅生成产物，不发布 Release，例如 0.2.1）"
         required: true
         type: string
+      windows_only:
+        description: "本地一键发布已打包 macOS，仅构建 Windows 附件"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   build-macos:
+    if: ${{ !inputs.windows_only }}
     name: Build macOS (aarch64)
     runs-on: macos-latest
     steps:
@@ -188,6 +193,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "已有同名发布，保留原附件"
+            exit 0
+          fi
           NOTES="macOS (Apple Silicon) 请下载 DMG 和同名 SHA-256 校验文件；Windows (x64) 请下载 x64-setup.exe 和同名 SHA-256 校验文件。升级前先停止服务并退出旧版。"
           gh release create "$TAG" dist-release/* \
             --repo "$GITHUB_REPOSITORY" \

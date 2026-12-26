@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { changes, launcher, nextVersion, verifyDraft } from "../scripts/release.mjs";
+import { addWindows, changes, launcher, nextVersion, verifyDraft } from "../scripts/release.mjs";
 
 test("只接受递增的三段正式版本", () => {
   assert.equal(nextVersion("v0.10.0", "0.9.9"), "0.10.0");
@@ -21,6 +21,7 @@ test("桌面版本、锁文件和下载链接同步，保留历史版本说明",
   assert.match(cargo, /^version\s*=\s*"9\.8\.7"/m);
   assert.ok(lock.includes('name = "quicklauncher-desktop"\nversion = "9.8.7"'));
   assert.ok(readme.includes("download/v9.8.7/QuickLauncher_9.8.7_aarch64.dmg.sha256"));
+  assert.ok(readme.includes("shasum -a 256 -c QuickLauncher_9.8.7_aarch64.dmg.sha256"));
   assert.ok(readme.includes("从桌面版 v0.2.0 起"));
   assert.ok(readme.includes("v0.1.0 用户"));
   files[2] = "";
@@ -51,4 +52,23 @@ test("只允许退出用户应用目录中的单个空闲实例", () => {
   assert.throws(() => launcher(idle + "\n202 101 /usr/bin/java"), /停止/);
   assert.throws(() => launcher("101 1 /tmp/quicklauncher-desktop"), /退出/);
   assert.throws(() => launcher(idle + "\n102 1 " + path), /退出/);
+});
+
+test("Windows 安装包校验通过后合并双端清单，保留 macOS 签名", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ql-win-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "latest.json");
+  const exe = "QuickLauncher_9.8.7_x64-setup.exe";
+  const installer = join(dir, exe);
+  writeFileSync(path, JSON.stringify({ version: "9.8.7", platforms: { "darwin-aarch64": { signature: "mac" } } }));
+  writeFileSync(installer, "abc");
+  writeFileSync(installer + ".sig", "win\n");
+  writeFileSync(installer + ".sha256", "bad");
+  assert.throws(() => addWindows("9.8.7", dir), /校验失败/);
+  writeFileSync(installer + ".sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " + exe + "\r\n");
+  assert.equal(addWindows("9.8.7", dir).length, 3);
+  const { platforms } = JSON.parse(readFileSync(path));
+  assert.equal(platforms["darwin-aarch64"].signature, "mac");
+  assert.equal(platforms["windows-x86_64"].signature, "win");
+  assert.ok(platforms["windows-x86_64"].url.endsWith("/v9.8.7/" + exe));
 });

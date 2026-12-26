@@ -105,7 +105,7 @@ git diff --cached --check
 - 旧版、同版本和预发布版不提示安装。若确认后最新标签发生变化、签名绑定的版本与清单不符或归档被修改，禁止重启。
 - 发布 Apple 芯片版时同步修改 `src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本号并更新锁文件。使用原始签名密钥对 `~/.tauri/quicklauncher.key` 和对应的 `.pub` 文件，私钥只允许所有者读取和写入，需单独安全备份。禁止提交或上传私钥。普通开发使用 `npm run app`，无需私钥。
 - 执行 `npm run app:update`，再执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored`。联网测试读取 GitHub 公开版本，安装测试使用回环地址和临时应用副本，检查版本签名、篡改拒绝与正常替换。
-- 获得发布授权后，在同一份 `v<版本号>` GitHub Release 草稿中上传 `src-tauri/target/release/bundle/macos/` 下的 `latest.json`、`QuickLauncher.app.tar.gz` 和 `QuickLauncher.app.tar.gz.sig`，以及手动下载安装用的 DMG 和校验文件。确认附件齐全再发布为最新正式版。发布后使用上一版在独立安装目录验证升级与重启。
+- 获得发布授权后，在同一份 `v<版本号>` GitHub Release 草稿中上传 `src-tauri/target/releases/v<版本号>/` 下的 `latest.json`、`QuickLauncher.app.tar.gz` 和 `QuickLauncher.app.tar.gz.sig`，以及手动下载安装用的 DMG 和校验文件。另核对 Windows x64 的 EXE、签名和 SHA-256 校验文件。确认八个附件齐全，清单的两个平台与各自签名文件和下载地址一致，再发布为最新正式版。发布后使用上一版在独立安装目录验证升级与重启。
 
 ## 设置回归
 
