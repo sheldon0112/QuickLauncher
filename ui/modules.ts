@@ -48,7 +48,7 @@ export function formatModuleTiming(
   now: number,
 ): string {
   if (!timing) return "";
-  if (status === "启动中" && timing.startedAt) {
+  if ((status === "启动中" || status === "构建中") && timing.startedAt) {
     return formatDuration(Math.max(0, now - timing.startedAt));
   }
   if (status === "运行中" && timing.readyMs != null) {

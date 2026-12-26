@@ -167,6 +167,17 @@ impl Projects {
             .map(|r| r.path.as_path())
             .max_by_key(|p| p.components().count())
     }
+    /// 推导模块所属的项目作用域根目录，复用扫描根与项目分组边界：
+    /// - 扫描根下多级子目录：默认锁定到一级项目目录，防止跨项目误扫和同名坐标串台；
+    /// - Web 直接在一级目录或扫描根自身含聚合 `pom.xml`：以扫描根为边界，保留同级共享组件；
+    /// - 手动添加且不在任何启用扫描根内的外部模块：返回 `None`。
+    pub fn project_scope(&self, root: &Path, path: &Path) -> Option<PathBuf> {
+        let base = match self.roots {
+            None => root,
+            Some(_) => self.custom_root(path)?,
+        };
+        quicklauncher::project_scope_under(base, path)
+    }
     pub fn editable(&self, root: &Path, path: &Path) -> bool {
         self.added.contains(path) && !path.starts_with(root) && self.custom_root(path).is_none()
     }
@@ -396,6 +407,12 @@ fn removes_only_launcher_records() {
 
 pub fn configured(app: &AppHandle) -> Result<BTreeMap<String, Toolchain>> {
     Ok(Projects::load(&file(app)?)?.tools)
+}
+
+pub fn scope_for(app: &AppHandle, path: &Path) -> Option<PathBuf> {
+    let root = quicklauncher::desktop_root().ok()?;
+    let data = Projects::load(&file(app).ok()?).ok()?;
+    data.project_scope(&root, path)
 }
 #[tauri::command]
 pub fn set_tools(
@@ -673,4 +690,81 @@ fn scan_settings_round_trip() {
         assert!(cfg.configure(&root, settings).is_err());
         assert_eq!(cfg.settings(&root).roots, saved.roots);
     }
+}
+
+#[test]
+fn project_scope_isolates_workspace_projects_and_preserves_single_project_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+    let workspace = dir.join("workspace");
+    let proj_web = workspace.join("proj-a/Trunk/web");
+    let flat_root = dir.join("single-flat");
+    let flat_web = flat_root.join("app-web");
+    let agg_root = dir.join("single-agg");
+    let agg_web = agg_root.join("apps/web");
+    let external_web = dir.join("external/web");
+    for d in [&proj_web, &flat_web, &agg_web, &external_web] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        agg_root.join("pom.xml"),
+        "<project><packaging>pom</packaging></project>",
+    )
+    .unwrap();
+
+    let cfg = Projects {
+        roots: Some(vec![
+            ScanRoot {
+                path: workspace.clone(),
+                enabled: true,
+            },
+            ScanRoot {
+                path: flat_root.clone(),
+                enabled: true,
+            },
+            ScanRoot {
+                path: agg_root.clone(),
+                enabled: true,
+            },
+        ]),
+        ..Default::default()
+    };
+
+    let nested = workspace.join("team");
+    let web = nested.join("project/apps/web");
+    for enabled in [false, true] {
+        let roots = vec![
+            ScanRoot {
+                path: workspace.clone(),
+                enabled,
+            },
+            ScanRoot {
+                path: nested.clone(),
+                enabled: true,
+            },
+        ];
+        let custom = Projects {
+            roots: Some(roots),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom.project_scope(&workspace, &web),
+            Some(nested.join("project"))
+        );
+        if !enabled {
+            assert_eq!(custom.project_scope(&workspace, &proj_web), None);
+        }
+    }
+
+    // 1. 多项目工作区：锁定到一级项目目录 proj-a
+    assert_eq!(
+        cfg.project_scope(&workspace, &proj_web),
+        Some(workspace.join("proj-a"))
+    );
+    // 2. 扫描根直接包含一级 Web 模块（平级有同项目 lib）：保留扫描根本身
+    assert_eq!(cfg.project_scope(&workspace, &flat_web), Some(flat_root));
+    // 3. 扫描根自身含聚合 pom.xml：保留扫描根本身
+    assert_eq!(cfg.project_scope(&workspace, &agg_web), Some(agg_root));
+    // 4. 手动添加且不在任何启用扫描根下的外部模块：不设固定边界
+    assert_eq!(cfg.project_scope(&workspace, &external_web), None);
 }

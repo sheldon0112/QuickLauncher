@@ -357,31 +357,9 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                         let entries = jobs.lock().unwrap();
                         entries.get(&module_id).and_then(|j| j.instance)
                     };
-                    let app_for_tools = app.clone();
-                    let id_for_tools = module_id.clone();
-                    let (res, attempted) =
-                        process::perform_with_state(&jobs, &module_id, &op, instance, || {
-                            let project = jobs
-                                .lock()
-                                .unwrap()
-                                .get(&id_for_tools)
-                                .ok_or("请重新扫描项目")?
-                                .module
-                                .project
-                                .clone();
-                            let defaults = preferences::current(&app_for_tools).default_tools();
-                            Ok(projects::configured(&app_for_tools)?
-                                .remove(&project)
-                                .unwrap_or_default()
-                                .with_defaults(&defaults))
-                        });
-                    if op != "stop" && attempted && res.is_err() {
-                        preferences::notify(&app, &module_id, preferences::Notice::Failure, None);
-                    }
-                    if let Err(e) = res {
+                    if let Err(e) = crate::run_job_action(&app, &module_id, &op, instance, None) {
                         eprintln!("托盘执行 {op} ({module_id}) 失败：{e}");
                     }
-                    sync_tray(&app);
                 }
             });
         }

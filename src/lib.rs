@@ -465,7 +465,69 @@ pub(crate) fn home() -> Result<PathBuf> {
 pub fn root() -> Result<PathBuf> {
     Ok(canonicalize_clean(&home()?.join("epoint_project_jy"))?)
 }
-pub fn command(path: &Path) -> Result<Command> {
+pub struct LaunchStep {
+    pub label: String,
+    pub command: Command,
+}
+
+pub use reactor::BuildState;
+
+pub struct LaunchPlan {
+    aggregates: Vec<(PathBuf, String)>,
+    pub state: BuildState,
+    pub prep: Vec<LaunchStep>,
+    pub serve: Command,
+    pub summary: Vec<String>,
+}
+
+impl LaunchPlan {
+    /// 重启已运行服务时先占用构建锁，避免发现其他进程持锁时服务已经停止。
+    pub fn reserve_build(&mut self) -> Result<()> {
+        self.state.reserve()
+    }
+
+    /// 旧进程停止后才允许发布新计划，预检只生成内存中的 XML。
+    pub fn prepare(&mut self) -> Result<()> {
+        self.state.begin()?;
+        for (path, xml) in &self.aggregates {
+            atomic_write(path, xml.as_bytes())?;
+        }
+        if self.prep.is_empty() {
+            std::mem::take(&mut self.state).finish()?;
+        }
+        Ok(())
+    }
+}
+
+fn format_pending_list(items: &[reactor::PendingModule]) -> String {
+    const LIMIT: usize = 8;
+    let shown: Vec<String> = items
+        .iter()
+        .take(LIMIT)
+        .map(|item| {
+            let tag = match item.reason {
+                reactor::BuildReason::Missing => "缺失",
+                reactor::BuildReason::Outdated => "已更新",
+            };
+            format!("{}（{tag}）", item.artifact_id)
+        })
+        .collect();
+    if items.len() > LIMIT {
+        format!("{} 等 {} 个", shown.join("、"), items.len())
+    } else {
+        shown.join("、")
+    }
+}
+
+pub fn project_scope_under(base: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(base).ok()?;
+    if relative.iter().count() <= 1 || base.join("pom.xml").is_file() {
+        return Some(base.to_path_buf());
+    }
+    Some(base.join(relative.iter().next()?))
+}
+
+pub fn command_plan(path: &Path) -> Result<LaunchPlan> {
     let root = root()?;
     let path = canonicalize_clean(path)?;
     if !path.starts_with(&root) || !path.join("pom.xml").is_file() {
@@ -475,23 +537,204 @@ pub fn command(path: &Path) -> Result<Command> {
         std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("端口 {port} 不可用：{e}"))?;
     }
-    module_command(&path, &toolchain::Toolchain::default())
+    module_plan_with_options(
+        &path,
+        &toolchain::Toolchain::default(),
+        true,
+        None,
+        project_scope_under(&root, &path).as_deref(),
+    )
 }
-pub fn module_command(path: &Path, tools: &toolchain::Toolchain) -> Result<Command> {
+
+fn partition_batchable(
+    web: &Path,
+    items: &[reactor::PendingModule],
+    collapse_single: bool,
+) -> (Vec<reactor::PendingModule>, Vec<reactor::PendingModule>) {
+    let (mut batchable, mut single): (Vec<_>, Vec<_>) = items
+        .iter()
+        .cloned()
+        .partition(|item| item.can_batch && reactor::can_aggregate_dir(web, &item.dir));
+
+    // 同批存在相同 (groupId, artifactId) 的多版本模块时，无法在同一个 Reactor 中共存，降级拆步单装。
+    let mut ga_counts = std::collections::HashMap::<(&str, &str), usize>::new();
+    for item in &batchable {
+        *ga_counts
+            .entry((item.group_id.as_str(), item.artifact_id.as_str()))
+            .or_insert(0) += 1;
+    }
+    let dup_ga: BTreeSet<(String, String)> = ga_counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|((g, a), _)| (g.to_string(), a.to_string()))
+        .collect();
+    if !dup_ga.is_empty() {
+        let mut unique_batch = Vec::with_capacity(batchable.len());
+        for item in batchable {
+            if dup_ga.contains(&(item.group_id.clone(), item.artifact_id.clone())) {
+                single.push(item);
+            } else {
+                unique_batch.push(item);
+            }
+        }
+        batchable = unique_batch;
+    }
+    if collapse_single && batchable.len() == 1 {
+        single.append(&mut batchable);
+    }
+    (batchable, single)
+}
+
+// 只安装实际模块，避免将临时聚合 POM 一并写入本地仓库。
+fn module_selector(items: &[reactor::PendingModule]) -> String {
+    items
+        .iter()
+        .map(|m| format!("{}:{}", m.group_id, m.artifact_id))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn module_plan_with_options(
+    path: &Path,
+    tools: &toolchain::Toolchain,
+    build_deps: bool,
+    local_repo_override: Option<&Path>,
+    scope_root: Option<&Path>,
+) -> Result<LaunchPlan> {
     if canonicalize_clean(path)? != path || !path.join("pom.xml").is_file() {
         return Err("模块路径已变化，请重新添加".into());
     }
-    let mut mvn = tools.command()?;
-    mvn.current_dir(path);
-    if let Some(file) = reactor::aggregate(path)? {
-        mvn.arg("-f").arg(file).args([
-            "compile",
-            "org.apache.tomcat.maven:tomcat7-maven-plugin:2.2:run",
-        ]);
-    } else {
-        mvn.arg("tomcat7:run");
+    let mut serve = tools.command()?;
+    serve.current_dir(path);
+    serve.arg("tomcat7:run");
+
+    if !build_deps {
+        return Ok(LaunchPlan {
+            aggregates: Vec::new(),
+            state: BuildState::default(),
+            prep: Vec::new(),
+            serve,
+            summary: Vec::new(),
+        });
     }
-    Ok(mvn)
+
+    let local_repo = match local_repo_override {
+        Some(repo) => repo.to_path_buf(),
+        None => tools.local_repository()?,
+    };
+    let deps = reactor::plan_dependencies(path, &local_repo, scope_root)?;
+    if deps.is_empty() {
+        return Ok(LaunchPlan {
+            aggregates: Vec::new(),
+            state: deps.state,
+            prep: Vec::new(),
+            serve,
+            summary: Vec::new(),
+        });
+    }
+
+    let mut aggregates = Vec::new();
+    let mut prep = Vec::new();
+    let mut summary = Vec::new();
+
+    if !deps.pom_layers.is_empty() {
+        let all_poms = deps.all_poms();
+        summary.push(format!(
+            "[QuickLauncher] 待安装本地父 POM / BOM（{} 个）：{}",
+            deps.pom_count(),
+            format_pending_list(&all_poms)
+        ));
+        for (layer_idx, layer) in deps.pom_layers.iter().enumerate() {
+            let (batchable, single) = partition_batchable(path, layer, true);
+            if batchable.len() > 1 {
+                let agg_name = format!("quicklauncher-poms-{layer_idx}.xml");
+                let agg_id = format!("quicklauncher-poms-{layer_idx}");
+                let (agg, xml) = reactor::render_aggregator(path, &agg_name, &agg_id, &batchable)?;
+                aggregates.push((agg.clone(), xml));
+                let mut cmd = tools.command()?;
+                cmd.current_dir(path)
+                    .arg("-f")
+                    .arg(agg)
+                    .arg("-pl")
+                    .arg(module_selector(&batchable))
+                    .arg("install");
+                prep.push(LaunchStep {
+                    label: format!("批量安装 {} 个父 POM / BOM", batchable.len()),
+                    command: cmd,
+                });
+            }
+            for item in single {
+                let mut cmd = tools.command()?;
+                cmd.current_dir(&item.dir)
+                    .arg("-f")
+                    .arg(item.dir.join("pom.xml"))
+                    .args(["-N", "install"]);
+                prep.push(LaunchStep {
+                    label: format!("安装父 POM {}", item.artifact_id),
+                    command: cmd,
+                });
+            }
+        }
+    }
+
+    if !deps.jars.is_empty() {
+        summary.push(format!(
+            "[QuickLauncher] 待构建本地子模块（{} 个）：{}",
+            deps.jars.len(),
+            format_pending_list(&deps.jars)
+        ));
+        // 拆步时仅合并拓扑序中相邻的可聚合模块，避免先安装下游。
+        let (_, single) = partition_batchable(path, &deps.jars, false);
+        let singles: BTreeSet<_> = single.iter().map(|m| &m.dir).collect();
+        let batches = deps.jars.chunk_by(|a, b| {
+            a.clean == b.clean && !singles.contains(&a.dir) && !singles.contains(&b.dir)
+        });
+        for (index, batch) in batches.enumerate() {
+            let item = &batch[0];
+            if singles.contains(&item.dir) {
+                let mut cmd = tools.command()?;
+                cmd.current_dir(&item.dir)
+                    .arg("-f")
+                    .arg(item.dir.join("pom.xml"))
+                    .arg("-N")
+                    .args(item.clean.then_some("clean"))
+                    .args(["install", "-Dmaven.test.skip=true"]);
+                prep.push(LaunchStep {
+                    label: format!("构建安装本地子模块 {}", item.artifact_id),
+                    command: cmd,
+                });
+                continue;
+            }
+            let name = if index == 0 {
+                "quicklauncher-deps".to_string()
+            } else {
+                format!("quicklauncher-deps-{index}")
+            };
+            let (agg, xml) =
+                reactor::render_aggregator(path, &format!("{name}.xml"), &name, batch)?;
+            aggregates.push((agg.clone(), xml));
+            let mut cmd = tools.command()?;
+            cmd.current_dir(path)
+                .arg("-f")
+                .arg(agg)
+                .arg("-pl")
+                .arg(module_selector(batch))
+                .args(item.clean.then_some("clean"))
+                .args(["install", "-Dmaven.test.skip=true"]);
+            prep.push(LaunchStep {
+                label: format!("构建安装 {} 个本地子模块", batch.len()),
+                command: cmd,
+            });
+        }
+    }
+
+    Ok(LaunchPlan {
+        aggregates,
+        state: deps.state,
+        prep,
+        serve,
+        summary,
+    })
 }
 #[test]
 fn only_maven_tomcat_goals() {
@@ -556,4 +799,277 @@ fn prunes_source_dirs_and_scans_parallel() {
     let (empty_paths, empty_warnings) = discover_visible_with_cancel(&root, |_| true, || true);
     assert!(empty_paths.is_empty());
     assert!(empty_warnings.is_empty());
+}
+
+#[test]
+fn module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let repo = root.join("m2");
+    let tools_dir = root.join("tools");
+    let bin = tools_dir.join("bin");
+    fs::create_dir_all(&bin)?;
+    #[cfg(unix)]
+    {
+        for exe in ["java", "javac", "mvn"] {
+            std::os::unix::fs::symlink("/usr/bin/true", bin.join(exe))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        for exe in ["java.exe", "javac.exe", "mvn.cmd"] {
+            fs::write(bin.join(exe), b"")?;
+        }
+    }
+    let tools = toolchain::Toolchain {
+        jdk: Some(tools_dir.clone()),
+        maven: Some(tools_dir),
+    };
+
+    let proj = root.join("proj");
+    let web = proj.join("web");
+    let bom_a = proj.join("bom-a");
+    let bom_b = proj.join("bom-b");
+    let nested_bom = proj.join("nested-bom");
+    let nested_sub = nested_bom.join("sub-agg");
+    let dup_v1 = proj.join("dup-v1");
+    let dup_v2 = proj.join("dup-v2");
+    for d in [
+        proj.join(".idea"),
+        web.clone(),
+        bom_a.clone(),
+        bom_b.clone(),
+        nested_sub.clone(),
+        dup_v1.clone(),
+        dup_v2.clone(),
+    ] {
+        fs::create_dir_all(d)?;
+    }
+
+    fs::write(
+        proj.join(".idea/misc.xml"),
+        r#"<project><component name="MavenProjectsManager"><option name="originalFiles"><list>
+            <option value="$PROJECT_DIR$/web/pom.xml"/>
+            <option value="$PROJECT_DIR$/bom-a/pom.xml"/>
+            <option value="$PROJECT_DIR$/bom-b/pom.xml"/>
+            <option value="$PROJECT_DIR$/nested-bom/pom.xml"/>
+            <option value="$PROJECT_DIR$/dup-v1/pom.xml"/>
+            <option value="$PROJECT_DIR$/dup-v2/pom.xml"/>
+        </list></option></component></project>"#,
+    )?;
+    fs::write(
+        bom_a.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>bom-a</artifactId><version>1</version><packaging>pom</packaging></project>",
+    )?;
+    fs::write(
+        bom_b.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>bom-b</artifactId><version>1</version><packaging>pom</packaging></project>",
+    )?;
+    // nested-bom 含嵌套聚合子模块 sub-agg，必须回退单装 -N install。
+    fs::write(
+        nested_bom.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>nested-bom</artifactId><version>1</version><packaging>pom</packaging><modules><module>sub-agg</module></modules></project>",
+    )?;
+    fs::write(
+        nested_sub.join("pom.xml"),
+        "<project><parent><groupId>g</groupId><artifactId>nested-bom</artifactId><version>1</version></parent><artifactId>sub-agg</artifactId><packaging>pom</packaging><modules><module>leaf</module></modules></project>",
+    )?;
+    // dup-v1 / dup-v2 同 (g, dup-bom) 不同版本，必须降级单装 -N install。
+    fs::write(
+        dup_v1.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>dup-bom</artifactId><version>1</version><packaging>pom</packaging></project>",
+    )?;
+    fs::write(
+        dup_v2.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>dup-bom</artifactId><version>2</version><packaging>pom</packaging></project>",
+    )?;
+    fs::write(
+        web.join("pom.xml"),
+        r#"<project><groupId>g</groupId><artifactId>web</artifactId><version>1</version><packaging>war</packaging>
+            <dependencyManagement><dependencies>
+                <dependency><groupId>g</groupId><artifactId>bom-a</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+                <dependency><groupId>g</groupId><artifactId>bom-b</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+                <dependency><groupId>g</groupId><artifactId>nested-bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+                <dependency><groupId>g</groupId><artifactId>dup-bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+                <dependency><groupId>g</groupId><artifactId>dup-bom</artifactId><version>2</version><type>pom</type><scope>import</scope></dependency>
+            </dependencies></dependencyManagement>
+        </project>"#,
+    )?;
+
+    let plan = module_plan_with_options(&web, &tools, true, Some(&repo), None)?;
+    // 预期：bom-a + bom-b 合并 1 步批量 -pl；nested-bom + dup-v1 + dup-v2 各自独立 1 步 -N install，共 4 步。
+    assert_eq!(plan.prep.len(), 4);
+    let batch_args: Vec<String> = plan.prep[0]
+        .command
+        .get_args()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(batch_args.iter().any(|a| a == "-pl"));
+    assert!(batch_args.iter().any(|a| a == "g:bom-a,g:bom-b"));
+    for step in &plan.prep[1..] {
+        let args: Vec<String> = step
+            .command
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-N"));
+        assert!(args.iter().any(|a| a == "install"));
+    }
+    Ok(())
+}
+
+#[test]
+fn module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregator_poms()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let repo = root.join("m2");
+    let tools_dir = root.join("tools");
+    let bin = tools_dir.join("bin");
+    fs::create_dir_all(&bin)?;
+    #[cfg(unix)]
+    {
+        for exe in ["java", "javac", "mvn"] {
+            std::os::unix::fs::symlink("/usr/bin/true", bin.join(exe))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        for exe in ["java.exe", "javac.exe", "mvn.cmd"] {
+            fs::write(bin.join(exe), b"")?;
+        }
+    }
+    let tools = toolchain::Toolchain {
+        jdk: Some(tools_dir.clone()),
+        maven: Some(tools_dir),
+    };
+
+    let proj = root.join("proj");
+    let web = proj.join("web");
+    let agg_a = proj.join("agg-a");
+    let agg_b = proj.join("agg-b");
+    let dup_jar_v1 = proj.join("dup-jar-v1");
+    let dup_jar_v2 = proj.join("dup-jar-v2");
+    let ok_jar = proj.join("ok-jar");
+    for d in [
+        proj.join(".idea"),
+        web.clone(),
+        agg_a.join("sub"),
+        agg_b.join("sub"),
+        dup_jar_v1.clone(),
+        dup_jar_v2.clone(),
+        ok_jar.clone(),
+    ] {
+        fs::create_dir_all(d)?;
+    }
+
+    fs::write(
+        proj.join(".idea/misc.xml"),
+        r#"<project><component name="MavenProjectsManager"><option name="originalFiles"><list>
+            <option value="$PROJECT_DIR$/web/pom.xml"/>
+            <option value="$PROJECT_DIR$/agg-a/pom.xml"/>
+            <option value="$PROJECT_DIR$/agg-b/pom.xml"/>
+            <option value="$PROJECT_DIR$/dup-jar-v1/pom.xml"/>
+            <option value="$PROJECT_DIR$/dup-jar-v2/pom.xml"/>
+            <option value="$PROJECT_DIR$/ok-jar/pom.xml"/>
+        </list></option></component></project>"#,
+    )?;
+    // 两个同层父 POM 各自含同名子模块 sub，因带 <modules> 均必须回退单装 -N install。
+    fs::write(
+        agg_a.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>agg-a</artifactId><version>1</version><packaging>pom</packaging><modules><module>sub</module></modules></project>",
+    )?;
+    fs::write(
+        agg_a.join("sub/pom.xml"),
+        "<project><parent><groupId>g</groupId><artifactId>agg-a</artifactId><version>1</version></parent><artifactId>same-sub</artifactId></project>",
+    )?;
+    fs::write(
+        agg_b.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>agg-b</artifactId><version>1</version><packaging>pom</packaging><modules><module>sub</module></modules></project>",
+    )?;
+    fs::write(
+        agg_b.join("sub/pom.xml"),
+        "<project><parent><groupId>g</groupId><artifactId>agg-b</artifactId><version>1</version></parent><artifactId>same-sub</artifactId></project>",
+    )?;
+    fs::write(
+        dup_jar_v1.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>dup-jar</artifactId><version>1</version><dependencies><dependency><groupId>g</groupId><artifactId>dup-jar</artifactId><version>2</version></dependency></dependencies></project>",
+    )?;
+    fs::write(
+        dup_jar_v2.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>dup-jar</artifactId><version>2</version><dependencies><dependency><groupId>g</groupId><artifactId>ok-jar</artifactId><version>1</version></dependency></dependencies></project>",
+    )?;
+    fs::write(
+        ok_jar.join("pom.xml"),
+        "<project><groupId>g</groupId><artifactId>ok-jar</artifactId><version>1</version></project>",
+    )?;
+    fs::write(
+        web.join("pom.xml"),
+        r#"<project><groupId>g</groupId><artifactId>web</artifactId><version>1</version><packaging>war</packaging>
+            <dependencyManagement><dependencies>
+                <dependency><groupId>g</groupId><artifactId>agg-a</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+                <dependency><groupId>g</groupId><artifactId>agg-b</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+            </dependencies></dependencyManagement>
+            <dependencies>
+                <dependency><groupId>g</groupId><artifactId>dup-jar</artifactId><version>1</version></dependency>
+                <dependency><groupId>g</groupId><artifactId>dup-jar</artifactId><version>2</version></dependency>
+                <dependency><groupId>g</groupId><artifactId>ok-jar</artifactId><version>1</version></dependency>
+            </dependencies>
+        </project>"#,
+    )?;
+
+    let aggregate = web.join("target/quicklauncher-deps.xml");
+    fs::create_dir_all(web.join("target"))?;
+    fs::write(&aggregate, "old pipeline")?;
+    let mut plan = module_plan_with_options(&web, &tools, true, Some(&repo), Some(&proj))?;
+    assert_eq!(fs::read_to_string(&aggregate)?, "old pipeline");
+    plan.prepare()?;
+    assert!(fs::read_to_string(&aggregate)?.contains("ok-jar"));
+    let mut other = module_plan_with_options(&web, &tools, true, Some(&repo), Some(&proj))?;
+    fs::write(&aggregate, "active")?;
+    assert!(other.prepare().is_err());
+    assert_eq!(fs::read_to_string(&aggregate)?, "active");
+    // 预期：agg-a + agg-b 各自单装（2 步），先聚合安装 ok-jar，再依次单装 dup-jar v2、v1，共 5 步。
+    assert_eq!(plan.prep.len(), 5);
+    for step in &plan.prep[..2] {
+        let args: Vec<String> = step
+            .command
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-N"));
+        assert!(!args.iter().any(|a| a == "-pl"));
+    }
+    assert_eq!(
+        plan.prep[3].command.get_current_dir(),
+        Some(dup_jar_v2.as_path())
+    );
+    assert_eq!(
+        plan.prep[4].command.get_current_dir(),
+        Some(dup_jar_v1.as_path())
+    );
+    for step in &plan.prep[3..] {
+        let args: Vec<String> = step
+            .command
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "-N"));
+        assert!(args.iter().any(|a| a == "clean"));
+        assert!(args.iter().any(|a| a == "-Dmaven.test.skip=true"));
+    }
+    let agg_args: Vec<String> = plan.prep[2]
+        .command
+        .get_args()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        agg_args
+            .iter()
+            .any(|a| a.ends_with("quicklauncher-deps.xml"))
+    );
+    assert!(agg_args.windows(2).any(|a| a == ["-pl", "g:ok-jar"]));
+    assert!(agg_args.iter().any(|a| a == "-Dmaven.test.skip=true"));
+    assert!(!agg_args.iter().any(|a| a == "-DskipTests"));
+    Ok(())
 }

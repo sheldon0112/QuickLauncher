@@ -33,6 +33,8 @@ import {
   Maximize2,
   Minimize2,
   Pencil,
+  Hammer,
+  Zap,
 } from "lucide-vue-next";
 import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
 import { version, type Options } from "./tools";
@@ -115,6 +117,7 @@ const list = computed(() =>
     ),
 );
 const projects = computed(() => [...new Set(modules.value.map(group))]);
+const autoBuildDeps = computed(() => prefs.value?.autoBuildDeps ?? true);
 function sidebarLabel(p: string) {
   const text = label(p);
   if (
@@ -530,7 +533,7 @@ async function poll() {
     if (pending === ticket) pending = 0;
   }
 }
-async function run(op: string, id = current.value) {
+async function run(op: string, id = current.value, buildDeps?: boolean) {
   if (busy.value.has(id)) return;
   busy.value.add(id);
   warning.value = "";
@@ -540,7 +543,12 @@ async function run(op: string, id = current.value) {
   ++request;
   pending = 0;
   try {
-    await invoke("action", { op, id, instance: instances.value[id] });
+    await invoke(
+      "action",
+      buildDeps === undefined
+        ? { op, id, instance: instances.value[id] }
+        : { op, id, instance: instances.value[id], buildDeps },
+    );
     if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
       closeFind();
       resetCopied();
@@ -819,7 +827,7 @@ setInterval(() => {
                 <i
                   :class="{
                     green: states[m.id] === '运行中',
-                    orange: states[m.id] === '启动中',
+                    orange: states[m.id] === '启动中' || states[m.id] === '构建中',
                     red: states[m.id]?.includes('异常') || states[m.id] === '停止失败' || states[m.id] === '进程组残留',
                   }"
                 />{{ states[m.id] || "已停止" }}
@@ -840,6 +848,17 @@ setInterval(() => {
               @click="run('browser', m.id)"
             >
               <Globe />
+            </button>
+            <button
+              :title="
+                autoBuildDeps
+                  ? active(m.id) ? '跳过依赖直接重启' : '跳过依赖直接启动'
+                  : active(m.id) ? '构建依赖并重启' : '构建依赖并启动'
+              "
+              :disabled="!prefs || busy.has(m.id) || states[m.id] === '处理中'"
+              @click.stop="run(active(m.id) ? 'restart' : 'start', m.id, !autoBuildDeps)"
+            >
+              <Zap v-if="autoBuildDeps" /><Hammer v-else />
             </button>
             <button
               v-if="active(m.id)"

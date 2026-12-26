@@ -31,6 +31,7 @@ pub struct Preferences {
     notify_ready: bool,
     notify_failure: bool,
     notify_exit: bool,
+    pub auto_build_deps: bool,
     pub default_jdk: Option<PathBuf>,
     pub default_maven: Option<PathBuf>,
 }
@@ -60,6 +61,7 @@ impl Default for Preferences {
             notify_ready: true,
             notify_failure: true,
             notify_exit: true,
+            auto_build_deps: true,
             default_jdk: None,
             default_maven: None,
         }
@@ -379,7 +381,7 @@ mod tests {
         .unwrap();
         let prefs = load(&path).unwrap();
         assert_eq!(prefs.font_size, 18);
-        assert!(prefs.silent && prefs.auto_update && prefs.wrap);
+        assert!(prefs.silent && prefs.auto_update && prefs.wrap && prefs.auto_build_deps);
         quicklauncher::atomic_write(&path, &serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert_eq!(load(&path).unwrap(), prefs);
         fs::write(&path, b"{broken").unwrap();

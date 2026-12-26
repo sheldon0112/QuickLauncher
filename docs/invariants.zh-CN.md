@@ -31,7 +31,7 @@ git diff --cached --check
 | 包 | 测试名 | 覆盖内容 |
 | --- | --- | --- |
 | 核心 | `only_maven_tomcat_goals` | 筛选 IDEA Maven 目标与 XML 转义 |
-| 核心 | `follows_sibling_dependencies_once`、`rejects_incompatible_coordinates` | 同级依赖递归去重、坐标不匹配 |
+| 核心 | `resolves_nested_idea_modules_bom_and_detects_missing_and_outdated`、`merges_nested_idea_misc_xml_and_handles_non_utf8_pom`、`deep_bom_truncation_does_not_poison_shallow_cache`、`respects_scope_root_and_filters_classifier_and_non_jar_type`、`module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga`、`rejects_mismatched_version_coordinates`、`resolves_local_repository_priority_and_ignores_comments` | IDEA 多级模块清单合并、非 UTF-8 POM 容错、嵌套子模块、BOM 拓扑分层与深度截断防污染、安全批量 `-pl` 与嵌套/重复坐标回退、工作目录边界与 classifier 过滤、本地仓库优先级、缺失与源码/POM 更新增量判定及噪音过滤 |
 | 核心 | `selects_only_child_environment` | 检查工具路径和子进程环境 |
 | 桌面 | `removes_only_launcher_records` | 旧配置、同名前缀、保留原 POM 与扫描隐藏 |
 | 桌面 | `tool_selection_is_scoped_and_resettable` | 环境按项目保存、隔离及恢复默认 |
@@ -43,7 +43,7 @@ git diff --cached --check
 | 桌面 | `active_module_survives_background_refresh` | 刷新期间保留正在处理的模块与日志，任务结束后可移除 |
 | 桌面 | `external_without_workspace` | 缺少默认目录时登记、迁移、重读设置和移除 |
 | 桌面 | `scan_keeps_modules_with_unknown_or_invalid_ports` | 继承端口和无效端口均保留模块，仅无效端口产生扫描提示并阻止启动 |
-| 桌面 | `lifecycle`、`owned_listener`、`wrapped_listener` | 端口变更、组长和同组子进程监听、外部监听拒绝、预检拒绝不写聚合文件、过期重启、慢停止期间可查询、损坏配置保留 |
+| 桌面 | `lifecycle`、`pipeline_aborts_on_build_failure_and_supports_skip_mode`、`pipeline_survives_refresh_restart_precheck_failure_and_supports_stop`、`transition_window_blocks_restart_and_allows_stop_all`、`pump_ignores_tomcat_signals_and_failure_keywords_while_building`、`owned_listener`、`wrapped_listener` | 端口变更、多阶段依赖构建衔接、构建中高频刷新与预检失败恢复、阶段切换过渡态拒绝重启并支持 `stop_all`、构建期日志防误报、构建失败中止不启动旧代码、跳过依赖直启、组长和同组子进程监听、外部监听拒绝、预检拒绝不写聚合文件、过期重启、慢停止期间可查询、损坏配置保留 |
 | 桌面 | `leader_exits_first`、`escalates_after_timeout` | 组长先退出、信号失败和超时回收 |
 | 桌面 | `overlapping_starts_ignore_scan_port`、`restart_reserves_live_and_target_ports` | A 的端口改动后 B 可使用旧扫描端口，重启时仍保护旧实例与预留目标 |
 | 桌面 | `residual_group_logs_once`、`query_failure_is_not_startup_failure` | 组长先退出、状态查询失败、重复轮询诊断去重、原实例可停止 |
@@ -74,6 +74,28 @@ git diff --cached --check
 - 日志现有保留策略见 `src-tauri/src/main.rs` 的 `Output` 与 `pump`（单周期完整保留，清屏或重启时清空）。验证自动跟随时需核对上滑暂停与滚回恢复后的增量补齐。
 - 性能结论须在相同机器和输入下比较。分开记录扫描、编译、连接器启动和首次 HTTP 响应耗时。
 - 打包后核对实际打开的路径。可用 `codesign --verify --deep --strict src-tauri/target/release/bundle/macos/QuickLauncher.app` 检查本地签名。Apple 公证需另行核实。
+
+### 本地依赖回归检查
+
+- `isolates_same_gav_across_worktrees` 用两份同坐标工程按 A → B → A 安装。用 `javap -constants` 核对每次的来源，无改动再次启动应为零构建。`unattributed_replacement_reinstalls_local_jar` 覆盖无来源记录的旧仓库在建立基线之后被外部替换。
+- `shared_artifact_rejects_overlapping_writers_and_allows_readers` 检查不同 Web 同时写入一个产物会被拒绝，多个只读计划可以并存。`stale_plan_cannot_acknowledge_shared_updates` 在预检后和提交前替换上游 JAR，应拒绝过期记录并保留下游重建计划。
+- `inherited_management_uses_child_project_version`、`managed_classifier_type_and_scope`、`child_dependency_overrides_parent` 核对父子项目版本不同、分类器和类型不同、继承测试作用域及子项目覆盖父依赖时的最终安装范围。
+- `pom_resource_exclusion_requires_clean` 只修改模块 POM 排除旧资源，必须安排清理。真实构建后用 `jar tf` 确认旧文件消失。核对聚合安装含 `-pl` 及目标坐标，临时仓库中不应新增 `local/quicklauncher-deps*`。
+- `repository_preserves_xml_entities` 验证路径中的预定义实体、十进制和十六进制字符引用以及 CDATA。用 Maven 调试输出对照实际仓库路径。
+- `pipeline_survives_refresh_restart_precheck_failure_and_supports_stop` 让模拟 Maven 收到 TERM 后等待放行，分别执行全部停止及退出清理，验证进程退出前无法再次获取锁，退出后可获取。持久残留场景也须保持锁。
+
+- `shared_install_invalidates_other_web_downstream` 先让 A 安装共享组件，再启动 B，检查 B 的下游被重编译。用 `parent_and_imported_bom_invalidate_only_consumers` 确认父 POM 和导入 BOM 的变更只影响使用它们的模块。
+- `explicit_management_beats_import_in_either_order` 交换显式版本与导入 BOM 的顺序，均应选显式版本。移除显式版本后应选首个声明该依赖的 BOM。
+- `only_used_broken_poms_block_launch` 分别损坏已引用、无关及已移除模块的 POM。核对相关错误路径及首次扫描可读取坐标时的诊断。
+- `added_old_source_detected_even_from_empty_baseline` 在已记录的空目录添加旧时间戳文件，确认产生构建计划。
+- `build_lock_protects_pending_and_rejects_stale_plans` 验证另一计划不能提交或覆盖持锁者的记录。实际用两个进程启动同一模块，检查后发请求被拒绝、原记录不变、锁释放后可重试。
+- `builds_provided_with_own_and_inherited_revision` 覆盖编译期依赖和模块、父 POM 定义的版本占位符。
+- `deletion_rename_and_failed_rebuild_preserve_last_success` 验证删除 Java 文件、重命名 XML、跨两级传播清理和失败重试。安装前写入 Web 模块的 `target/quicklauncher-sources.pending`，全部安装成功才替换文件清单并移除待重试记录。跳过依赖时不更新记录。
+- 连续重启时让旧构建在收到停止信号后读取聚合 POM，应仍能看到旧内容。预检仅生成内存中的 XML，旧进程停止后才原子写入。
+- 在隔离 Maven 仓库中修改上游常量，用 `javap -constants` 核对下游新值。删除类和重命名资源后，用 `jar tf` 确认旧条目消失。破坏接口后应中止，修复后重试，再次启动应无构建步骤。
+- 让同坐标不同版本的两个 JAR 依次依赖另一个可合批的上游 JAR，检查安装计划从上游开始，拆步后仍保持依赖顺序。
+- 在工作区外层 IDEA 清单中同时列出两个项目，移除当前项目的同名组件。CLI 和桌面端都应隔离平行项目。桌面端使用最深的启用扫描根，一级 Web 和聚合根保留同级组件。
+- 用户仓库路径展开后为空或仍含占位符时，检查全局配置和默认仓库的回退顺序。构建管道的尾行即使在服务阶段才读到，也只能追加日志。
 
 ## 自动更新与发布验证
 

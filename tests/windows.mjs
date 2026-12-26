@@ -73,6 +73,7 @@ async function windowFor(t, scenario) {
             hideSuccess: true, scope: "all", sort: "current", runningAction: "restart",
             fontSize: 12, wrap: true, highlight: true, level: "all", autoUpdate: true,
             notifyReady: true, notifyFailure: true, notifyExit: true,
+            autoBuildDeps: true,
             defaultJdk: null, defaultMaven: null,
           };
           if (a.defaults) return [defaults, false, true];
@@ -80,8 +81,9 @@ async function windowFor(t, scenario) {
             throw "无法读取 /demo/settings.json，原文件已保留：JSON 语法错误";
           }
           const custom = s === "preferences" ? { autoUpdate: false, level: "error", fontSize: 18, wrap: false, highlight: false }
+            : s === "manual-build-deps" ? { autoBuildDeps: false }
             : s === "quick-pref-residual" ? { scope: "running", runningAction: "logs", hideSuccess: false, clearQuery: false }
-            : s === "quick-browser-starting" ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
+            : (s === "quick-browser-starting" || s === "quick-browser-building") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
             : s === "quick-sorted" ? { sort: "name" } : {};
           return [{ ...defaults, ...custom, ...window.saved }, false, true];
         }
@@ -144,7 +146,7 @@ async function windowFor(t, scenario) {
             if (!opens++) throw new Error("列表失败");
             return items;
           }
-          if (s === "quick-pref-residual" || s === "quick-browser-starting") return items;
+          if (s === "quick-pref-residual" || s === "quick-browser-starting" || s === "quick-browser-building") return items;
           if (++opens === 2) await new Promise((r) => (window.finish = r));
           return opens === 1 ? items : items.slice(1);
         }
@@ -161,7 +163,7 @@ async function windowFor(t, scenario) {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
               states: allStopped
                 ? { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" }
-                : { "Demo/Frame": "运行中", "Demo/Bidder": "启动中" },
+                : { "Demo/Frame": "运行中", "Demo/Bidder": "构建中" },
               instances: allStopped ? {} : { "Demo/Frame": 10, "Demo/Bidder": 11 },
               timings: allStopped
                 ? {}
@@ -205,11 +207,14 @@ async function windowFor(t, scenario) {
               log_reset: !start,
             };
           }
-          if (s === "quick-browser-starting") {
+          if (s === "quick-browser-starting" || s === "quick-browser-building") {
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
               instances: { "Demo/Frame": 1 },
-              states: { "Demo/Frame": "启动中", "Demo/Bidder": "已停止" },
+              states: {
+                "Demo/Frame": s === "quick-browser-building" ? "构建中" : "启动中",
+                "Demo/Bidder": "已停止",
+              },
               lines: [],
             };
           }
@@ -1023,14 +1028,18 @@ test("主窗口弹窗打开时收到 show-logs 会关闭弹窗并直接定位目
   assert.equal(await p.locator(".backdrop").count(), 0);
 });
 
-test("运行中服务总览展示耗时、弹窗内报单条错误并支持全部停止", async (t) => {
+test("运行中服务总览展示耗时、构建中样式、弹窗内报单条错误并支持全部停止", async (t) => {
   const p = await windowFor(t, "running-overview");
   await p.locator("article .timing").filter({ hasText: "启动 24s" }).waitFor();
+  await p.locator("article i.orange").waitFor();
+  await p.locator("article .timing").filter({ hasText: /\ds/ }).nth(1).waitFor();
   await p.getByRole("button", { name: "2 个活动进程" }).click();
   const dlg = p.locator('dialog[aria-label="运行中服务总览"]');
   await dlg.waitFor();
   await dlg.getByText("Demo · Frame").waitFor();
   await dlg.getByText("Demo · Bidder").waitFor();
+  await dlg.locator(".meta i.orange").waitFor();
+  await dlg.locator(".meta small").filter({ hasText: /\ds/ }).nth(1).waitFor();
   await dlg.getByTitle("重启").first().click();
   await dlg.getByText(/端口 9080 已被占用：java \(PID 12345\)/).waitFor();
   await dlg.getByRole("button", { name: "全部停止" }).click();
@@ -1082,4 +1091,45 @@ test("扫描管理切换页签时弹窗尺寸保持固定", async (t) => {
   assert.deepEqual(await rect(), first);
   await dlg.getByRole("button", { name: "扫描设置" }).click();
   assert.deepEqual(await rect(), first);
+});
+
+test("自动构建本地依赖开关与主窗口互补启动按钮联动", async (t) => {
+  // 1. 设置页默认开启，可取消勾选并保存
+  const settingsPage = await windowFor(t, "settings-default-tools");
+  const toggle = settingsPage.getByLabel("启动前自动构建缺失或已修改的本地依赖");
+  await toggle.waitFor();
+  assert.ok(await toggle.isChecked());
+  await toggle.uncheck();
+  await settingsPage.getByRole("button", { name: "保存" }).click();
+  await settingsPage.waitForFunction(() => window.dismissed === true);
+  const saved = (await settingsPage.evaluate(() => window.calls)).find(
+    ([cmd]) => cmd === "save_preferences",
+  )?.[1]?.value;
+  assert.equal(saved.autoBuildDeps, false);
+
+  // 2. 开启自动构建时，主窗口卡片显示「跳过依赖直接启动」，点击传 buildDeps: false
+  const autoPage = await windowFor(t, "preferences");
+  await autoPage.getByTitle("跳过依赖直接启动").first().click();
+  const autoCalls = await autoPage.evaluate(() => window.calls);
+  assert.deepEqual(autoCalls.at(-1), [
+    "action",
+    { op: "start", id: "Demo/Frame", instance: undefined, buildDeps: false },
+  ]);
+
+  // 3. 关闭自动构建时，主窗口卡片显示「构建依赖并启动」，点击传 buildDeps: true
+  const manualPage = await windowFor(t, "manual-build-deps");
+  await manualPage.getByTitle("构建依赖并启动").first().click();
+  const manualCalls = await manualPage.evaluate(() => window.calls);
+  assert.deepEqual(manualCalls.at(-1), [
+    "action",
+    { op: "start", id: "Demo/Frame", instance: undefined, buildDeps: true },
+  ]);
+
+  // 4. 快捷窗口处于「构建中」状态执行打开网页应提示尚未就绪且不触发 action
+  const quickBuilding = await windowFor(t, "quick-browser-building");
+  await quickBuilding.locator(".matches button:enabled").first().waitFor();
+  assert.ok((await quickBuilding.locator(".matches button").first().innerText()).includes("构建中"));
+  await quickBuilding.locator("input").press("Enter");
+  assert.equal(await quickBuilding.locator("footer.red").innerText(), "服务尚未就绪，暂无法打开网页");
+  assert.deepEqual(await quickBuilding.evaluate(() => window.calls), []);
 });

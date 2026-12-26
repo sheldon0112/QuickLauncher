@@ -19,7 +19,7 @@ use std::{
 };
 use tauri::{Manager, State};
 type Result<T> = std::result::Result<T, String>;
-type Jobs = Mutex<HashMap<String, Job>>;
+type Jobs = Arc<Mutex<HashMap<String, Job>>>;
 #[derive(Clone, Serialize)]
 struct Module {
     project: String,
@@ -42,6 +42,7 @@ struct Output {
     epoch: u64,
     lines: Vec<String>,
     ready: bool,
+    building: bool,
     url: Option<String>,
     failed: bool,
     stopping: bool,
@@ -60,6 +61,7 @@ impl Default for Output {
             notified: None,
             exited: false,
             ready: false,
+            building: false,
             url: None,
             failed: false,
             stopping: false,
@@ -93,6 +95,19 @@ impl Output {
         self.lines.clear();
         self.epoch = NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+
+    pub(crate) fn mark_stopped(&mut self) {
+        self.process_issue = None;
+        self.stop_failed = false;
+        self.failed = false;
+        self.exited = false;
+        self.ready = false;
+        self.building = false;
+        self.url = None;
+        self.started_at = None;
+        self.ready_ms = None;
+        self.push_line("已停止服务".into());
+    }
 }
 struct Job {
     module: Module,
@@ -101,6 +116,7 @@ struct Job {
     busy: bool,
     instance: Option<u64>,
     pending: Option<u16>,
+    pipeline: Option<process::LaunchPipeline>,
     output: Arc<Mutex<Output>>,
 }
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
@@ -145,7 +161,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::R
 
 const PUMP_BATCH_LIMIT: usize = 32;
 
-fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
+fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_serve: bool) {
     thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::with_capacity(512);
@@ -161,22 +177,25 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>) {
             }
             let mut out = output.lock().unwrap();
             for line in batch.drain(..) {
-                if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
-                    out.url = Some(format!(
-                        "http://localhost:{}/",
-                        url.trim().trim_end_matches('/')
-                    ));
-                }
-                if line.contains("Starting ProtocolHandler") && !out.ready {
-                    out.ready = true;
-                    if out.ready_ms.is_none() {
-                        out.ready_ms = out.started_instant.map(|t| t.elapsed().as_millis() as u64);
+                if detect_serve {
+                    if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
+                        out.url = Some(format!(
+                            "http://localhost:{}/",
+                            url.trim().trim_end_matches('/')
+                        ));
                     }
-                }
-                if (line.contains("BUILD FAILURE") || line.contains("startup failed"))
-                    && !out.stopping
-                {
-                    out.failed = true;
+                    if line.contains("Starting ProtocolHandler") && !out.ready {
+                        out.ready = true;
+                        if out.ready_ms.is_none() {
+                            out.ready_ms =
+                                out.started_instant.map(|t| t.elapsed().as_millis() as u64);
+                        }
+                    }
+                    if (line.contains("BUILD FAILURE") || line.contains("startup failed"))
+                        && !out.stopping
+                    {
+                        out.failed = true;
+                    }
                 }
                 out.push_line(line.chars().take(3000).collect());
             }
@@ -306,6 +325,7 @@ fn load_catalog_with_cancel(
                 busy: false,
                 instance: None,
                 pending: None,
+                pipeline: None,
                 output: Default::default(),
             });
     }
@@ -396,7 +416,7 @@ fn read_snapshot_since(
         {
             data.instances.insert(key.clone(), instance);
         }
-        if j.child.is_some() {
+        if j.child.is_some() || j.pipeline.is_some() {
             if out.started_at.is_some() || out.ready_ms.is_some() {
                 data.timings.insert(
                     key.clone(),
@@ -440,38 +460,64 @@ async fn stop_all(app: tauri::AppHandle) -> Result<usize> {
     .map_err(error)?
 }
 
+pub(crate) fn run_job_action(
+    app: &tauri::AppHandle,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    build_deps: Option<bool>,
+) -> Result<()> {
+    let jobs = app.state::<Jobs>();
+    let should_build = build_deps.unwrap_or_else(|| preferences::current(app).auto_build_deps);
+    let scope_root = if op != "stop" && should_build {
+        let path = jobs.lock().unwrap().get(id).map(|j| j.path.clone());
+        path.and_then(|p| projects::scope_for(app, &p))
+    } else {
+        None
+    };
+    let (result, attempted) = process::perform_with_state(
+        &jobs,
+        id,
+        op,
+        instance,
+        should_build,
+        scope_root.as_deref(),
+        || {
+            let project = jobs
+                .lock()
+                .unwrap()
+                .get(id)
+                .ok_or("请重新扫描项目")?
+                .module
+                .project
+                .clone();
+            let defaults = preferences::current(app).default_tools();
+            Ok(projects::configured(app)?
+                .remove(&project)
+                .unwrap_or_default()
+                .with_defaults(&defaults))
+        },
+    );
+    if op != "stop" && attempted && result.is_err() {
+        preferences::notify(app, id, preferences::Notice::Failure, None);
+    }
+    desktop::sync_tray(app);
+    result
+}
+
 #[tauri::command]
 async fn action(
     app: tauri::AppHandle,
     id: String,
     op: String,
     instance: Option<u64>,
+    build_deps: Option<bool>,
 ) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
-        let jobs = app.state::<Jobs>();
         if matches!(op.as_str(), "start" | "stop" | "restart") {
-            let (result, attempted) =
-                process::perform_with_state(&jobs, &id, &op, instance, || {
-                    let project = jobs
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .ok_or("请重新扫描项目")?
-                        .module
-                        .project
-                        .clone();
-                    let defaults = preferences::current(&app).default_tools();
-                    Ok(projects::configured(&app)?
-                        .remove(&project)
-                        .unwrap_or_default()
-                        .with_defaults(&defaults))
-                });
-            if op != "stop" && attempted && result.is_err() {
-                preferences::notify(&app, &id, preferences::Notice::Failure, None);
-            }
-            desktop::sync_tray(&app);
-            return result;
+            return run_job_action(&app, &id, &op, instance, build_deps);
         }
+        let jobs = app.state::<Jobs>();
         let (path, output, running) = {
             let entries = jobs.lock().unwrap();
             let j = entries.get(&id).ok_or("请重新扫描项目")?;
@@ -720,7 +766,11 @@ fn pump_micro_batch_detects_signals_and_retains_all_lines() {
     }
     payload.push_str("BUILD FAILURE\n");
     let output = Arc::new(Mutex::new(Output::new_started()));
-    pump(std::io::Cursor::new(payload.into_bytes()), output.clone());
+    pump(
+        std::io::Cursor::new(payload.into_bytes()),
+        output.clone(),
+        true,
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let out = output.lock().unwrap();
@@ -752,6 +802,7 @@ fn pump_suppresses_failure_while_stopping() {
     pump(
         std::io::Cursor::new(b"BUILD FAILURE\nstartup failed\n".to_vec()),
         output.clone(),
+        true,
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -763,5 +814,35 @@ fn pump_suppresses_failure_while_stopping() {
         drop(out);
         assert!(std::time::Instant::now() < deadline);
         thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pump_ignores_tomcat_signals_and_failure_keywords_while_building() {
+    // 同时覆盖构建中和切入服务阶段后才读到构建管道尾行的情况。
+    for building in [true, false] {
+        let output = Arc::new(Mutex::new(Output::new_started()));
+        output.lock().unwrap().building = building;
+        pump(
+        std::io::Cursor::new(
+            b"Running war on http://localhost:9080/fake\nStarting ProtocolHandler\nBUILD FAILURE\nstartup failed\n"
+                .to_vec(),
+        ),
+        output.clone(),
+        false,
+    );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let out = output.lock().unwrap();
+            if out.lines.len() == 4 {
+                assert!(!out.ready);
+                assert!(out.url.is_none());
+                assert!(!out.failed);
+                break;
+            }
+            drop(out);
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

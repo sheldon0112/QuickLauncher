@@ -9,17 +9,44 @@ pub use unix::ManagedProcess;
 pub use windows::ManagedProcess;
 
 use crate::{Job, Jobs, Output, Result, error, pump};
-use quicklauncher::toolchain::Toolchain;
+use quicklauncher::{LaunchStep, toolchain::Toolchain};
 use std::{
+    collections::VecDeque,
     io,
     net::TcpListener,
-    process::ExitStatus,
+    path::Path,
+    process::{Command, ExitStatus},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
+
+pub(crate) enum PipelineStep {
+    Install(LaunchStep),
+    Serve {
+        cmd: Command,
+        port: Option<u16>,
+        state: quicklauncher::BuildState,
+    },
+}
+
+pub(crate) struct LaunchPipeline {
+    steps: VecDeque<PipelineStep>,
+    cancelled: bool,
+}
+
+#[cfg(test)]
+impl LaunchPipeline {
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            steps: VecDeque::new(),
+            cancelled: false,
+        }
+    }
+}
 
 static CLOSING: RwLock<bool> = RwLock::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -45,20 +72,23 @@ pub(crate) struct PortOccupant {
 
 impl Job {
     pub fn active(&self) -> bool {
-        self.busy || self.child.is_some()
+        self.busy || self.child.is_some() || self.pipeline.is_some()
     }
     pub fn status_label(&self, out: &Output) -> &'static str {
+        let alive = self.child.is_some() || self.pipeline.is_some();
         if self.busy {
             "处理中"
         } else if out.stop_failed && self.child.is_some() {
             "停止失败"
         } else if let Some(issue) = out.process_issue {
             issue
-        } else if out.failed && self.child.is_some() {
+        } else if out.failed && alive {
             "启动异常"
         } else if out.failed {
             "异常"
-        } else if self.child.is_none() {
+        } else if out.building && alive {
+            "构建中"
+        } else if !alive {
             "已停止"
         } else if out.ready {
             "运行中"
@@ -70,7 +100,19 @@ impl Job {
         // busy 也可能仅表示正在读取工具配置，扫描端口不代表已占用。
         (self.instance.is_some() && self.module.port == Some(port)) || self.pending == Some(port)
     }
+    // 中止后不再推进阶段。仍有进程时保留管线持有的锁，直到确认整个进程组退出。
+    fn cancel_pipeline(&mut self) {
+        if self.child.is_none() {
+            self.pipeline = None;
+        } else if let Some(pipeline) = self.pipeline.as_mut() {
+            pipeline.cancelled = true;
+        }
+    }
     pub fn refresh(&mut self) {
+        if self.pipeline.as_ref().is_some_and(|p| !p.cancelled) {
+            // 构建管线运行期间由后台推进线程统一处理步骤退出与衔接，避免误判“进程已退出”。
+            return;
+        }
         let Some(c) = self.child.as_mut() else { return };
         let pid = c.id();
         let state = c.poll_state();
@@ -82,6 +124,7 @@ impl Job {
             }
             Ok(ProcessState::ExitedClean(status)) => {
                 self.child = None;
+                self.pipeline = None;
                 self.instance = None;
                 out.process_issue = None;
                 out.failed |= !status.success();
@@ -159,7 +202,7 @@ pub fn perform(
     instance: Option<u64>,
     tools: impl FnOnce() -> Result<Toolchain>,
 ) -> Result<()> {
-    perform_with_state(jobs, id, op, instance, tools).0
+    perform_with_state(jobs, id, op, instance, true, None, tools).0
 }
 
 pub fn perform_with_state(
@@ -167,14 +210,30 @@ pub fn perform_with_state(
     id: &str,
     op: &str,
     instance: Option<u64>,
+    build_deps: bool,
+    scope_root: Option<&Path>,
+    tools: impl FnOnce() -> Result<Toolchain>,
+) -> (Result<()>, bool) {
+    perform_with_repo(jobs, id, op, instance, build_deps, None, scope_root, tools)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn perform_with_repo(
+    jobs: &Jobs,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    build_deps: bool,
+    local_repo: Option<&Path>,
+    scope_root: Option<&Path>,
     tools: impl FnOnce() -> Result<Toolchain>,
 ) -> (Result<()>, bool) {
     let closing = CLOSING.read().unwrap();
     if *closing {
         return (Err("应用正在退出".into()), false);
     }
-    // busy 期间禁止移除或替换模块，慢操作只持有该次操作的子进程。
-    let (path, mut child, mut output, mut port) = {
+    // busy 期间禁止移除或替换模块，慢操作只持有该次操作的子进程；不提前 take j.pipeline，避免预检期间误触发取消。
+    let (path, mut child, mut output, mut port, had_pipeline) = {
         let mut entries = jobs.lock().unwrap();
         let Some(j) = entries.get_mut(id) else {
             return (Err("请重新扫描项目".into()), false);
@@ -183,12 +242,16 @@ pub fn perform_with_state(
             return (Err("该应用正在处理中".into()), false);
         }
         j.refresh();
+        let has_pipeline = j.pipeline.is_some();
+        let alive = j.child.is_some() || has_pipeline;
         if op == "start" {
-            if j.child.is_some() {
+            if alive {
                 return (Err("应用已启动".into()), false);
             }
-        } else if j.child.is_none() || instance.is_none() || instance != j.instance {
+        } else if !alive || instance.is_none() || instance != j.instance {
             return (Err("服务实例已变化，请刷新".into()), false);
+        } else if op == "restart" && j.child.is_none() && has_pipeline {
+            return (Err("正在切换构建阶段，请稍后重试".into()), false);
         }
         j.busy = true;
         (
@@ -196,8 +259,11 @@ pub fn perform_with_state(
             j.child.take(),
             j.output.clone(),
             j.module.port,
+            has_pipeline,
         )
     };
+    let mut next_pipeline: Option<LaunchPipeline> = None;
+    let mut clear_old_pipeline = false;
     let result = (|| {
         let mut launch = None;
         if op != "stop" {
@@ -217,12 +283,24 @@ pub fn perform_with_state(
                 }
                 check_port(p, child.as_ref().filter(|_| port == target))?;
             }
-            // 构造命令可能写聚合 POM，必须晚于冲突检查，早于停止旧服务。
-            let cmd = quicklauncher::module_command(&path, &tools).map_err(error)?;
-            launch = Some((cmd, target, paths));
+            // 预检只构造计划，保留旧管线正在使用的聚合 POM。
+            let mut plan = quicklauncher::module_plan_with_options(
+                &path, &tools, build_deps, local_repo, scope_root,
+            )
+            .map_err(error)?;
+            // 本实例仍在构建时旧管线持锁，停止后由 prepare 重新获取。
+            if op == "restart" && !had_pipeline {
+                plan.reserve_build().map_err(error)?;
+            }
+            launch = Some((plan, target, paths));
         }
         if let Some(c) = child.as_mut() {
-            output.lock().unwrap().stopping = true;
+            clear_old_pipeline = true;
+            {
+                let mut out = output.lock().unwrap();
+                out.stopping = true;
+                out.building = false;
+            }
             if let Err(e) = c.stop() {
                 let mut out = output.lock().unwrap();
                 out.stopping = false;
@@ -231,48 +309,306 @@ pub fn perform_with_state(
                 return Err(e);
             }
             child = None;
-            jobs.lock().unwrap().get_mut(id).unwrap().instance = None;
+            {
+                let mut entries = jobs.lock().unwrap();
+                let j = entries.get_mut(id).unwrap();
+                j.instance = None;
+                j.pipeline = None;
+            }
+            output.lock().unwrap().mark_stopped();
+        } else if had_pipeline {
+            // 恰好命中构建管线两阶段切换间隙点击停止：立即取消后续阶段并标记为已停止。
+            clear_old_pipeline = true;
+            {
+                let mut entries = jobs.lock().unwrap();
+                let j = entries.get_mut(id).unwrap();
+                j.instance = None;
+                j.pipeline = None;
+            }
             let mut out = output.lock().unwrap();
-            out.process_issue = None;
-            out.stop_failed = false;
-            out.failed = false;
-            out.ready = false;
-            out.url = None;
-            out.started_at = None;
-            out.ready_ms = None;
-            out.push_line("已停止服务".into());
+            out.stopping = true;
+            out.mark_stopped();
         }
-        if let Some((cmd, target, (jdk, maven))) = launch {
+        if let Some((mut plan, target, (jdk, maven))) = launch {
             if op == "restart"
                 && let Some(p) = target
             {
                 check_port(p, None)?;
             }
-            let (proc, stdout, stderr) = ManagedProcess::spawn_piped(cmd)?;
-            output = Arc::new(Mutex::new(Output::new_started()));
-            output.lock().unwrap().push_line(format!(
+            plan.prepare().map_err(error)?;
+            let mut prep = VecDeque::from(plan.prep);
+            let (first_cmd, first_label, summary, pipeline) = if let Some(first) = prep.pop_front()
+            {
+                let mut steps: VecDeque<PipelineStep> =
+                    prep.into_iter().map(PipelineStep::Install).collect();
+                steps.push_back(PipelineStep::Serve {
+                    state: plan.state,
+                    cmd: plan.serve,
+                    port: target,
+                });
+                (
+                    first.command,
+                    Some(first.label),
+                    plan.summary,
+                    Some(LaunchPipeline {
+                        steps,
+                        cancelled: false,
+                    }),
+                )
+            } else {
+                (plan.serve, None, Vec::new(), None)
+            };
+            let (proc, stdout, stderr) = ManagedProcess::spawn_piped(first_cmd)?;
+            let mut fresh = Output::new_started();
+            fresh.building = pipeline.is_some();
+            fresh.push_line(format!(
                 "JDK {}  ·  Maven {}",
                 jdk.display(),
                 maven.display()
             ));
-            pump(stdout, output.clone());
-            pump(stderr, output.clone());
+            for line in summary {
+                fresh.push_line(line);
+            }
+            if let Some(label) = first_label {
+                fresh.push_line(format!("[QuickLauncher] 正在{label}…"));
+            }
+            output = Arc::new(Mutex::new(fresh));
+            pump(stdout, output.clone(), pipeline.is_none());
+            pump(stderr, output.clone(), pipeline.is_none());
             child = Some(proc);
             port = target;
+            next_pipeline = pipeline;
         }
         Ok(())
     })();
-    let mut entries = jobs.lock().unwrap();
-    let j = entries.get_mut(id).unwrap();
-    if result.is_ok() && child.is_some() {
-        j.instance = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+    let spawn_pipeline_instance = {
+        let mut entries = jobs.lock().unwrap();
+        let j = entries.get_mut(id).unwrap();
+        let mut assigned = None;
+        if result.is_ok() && child.is_some() {
+            let next_id = NEXT.fetch_add(1, Ordering::Relaxed);
+            j.instance = Some(next_id);
+            if next_pipeline.is_some() {
+                assigned = Some(next_id);
+            }
+        }
+        j.child = child;
+        j.module.port = port;
+        j.output = output;
+        if result.is_ok() {
+            j.pipeline = next_pipeline;
+        } else if clear_old_pipeline {
+            j.cancel_pipeline();
+        }
+        j.pending = None;
+        j.busy = false;
+        assigned
+    };
+    if let Some(expected_instance) = spawn_pipeline_instance {
+        let jobs_bg = Arc::clone(jobs);
+        let id_bg = id.to_string();
+        thread::spawn(move || advance_pipeline(jobs_bg, id_bg, expected_instance));
     }
-    j.child = child;
-    j.module.port = port;
-    j.output = output;
-    j.pending = None;
-    j.busy = false;
     (result, true)
+}
+
+/// 等待 `j.busy` 释放并在确认当前管线实例依然有效且未处于停止中时执行回调。
+fn with_live_pipeline<R>(
+    jobs: &Jobs,
+    id: &str,
+    expected_instance: u64,
+    f: impl FnOnce(&mut Job) -> R,
+) -> Option<R> {
+    loop {
+        let mut entries = jobs.lock().unwrap();
+        let j = entries.get_mut(id)?;
+        if j.busy {
+            drop(entries);
+            thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        if j.instance != Some(expected_instance)
+            || j.pipeline.as_ref().is_none_or(|p| p.cancelled)
+            || j.output.lock().unwrap().stopping
+        {
+            return None;
+        }
+        return Some(f(j));
+    }
+}
+
+fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
+    let mut residual_checks: u8 = 0;
+    loop {
+        thread::sleep(Duration::from_millis(80));
+        let next_step = {
+            let closing = CLOSING.read().unwrap();
+            if *closing {
+                return;
+            }
+            let mut entries = jobs.lock().unwrap();
+            let Some(j) = entries.get_mut(&id) else {
+                return;
+            };
+            if j.busy {
+                // 等待正在进行中的预检/重启判断完成，不提前退出，防止重启预检失败后断链。
+                continue;
+            }
+            if j.instance != Some(expected_instance)
+                || j.pipeline.as_ref().is_none_or(|p| p.cancelled)
+            {
+                return;
+            }
+            if j.output.lock().unwrap().stopping {
+                j.cancel_pipeline();
+                return;
+            }
+            let Some(c) = j.child.as_mut() else {
+                j.pipeline = None;
+                return;
+            };
+            let pid = c.id();
+            match c.poll_state() {
+                Ok(ProcessState::Running) => {
+                    residual_checks = 0;
+                    continue;
+                }
+                Ok(ProcessState::ExitedClean(status)) if status.success() => {
+                    residual_checks = 0;
+                    // 先取走已退出子进程，但保持 j.pipeline 为 Some 直至下一阶段成功写回 j.child，
+                    // 避免过渡窗口内 refresh() 误收割旧进程或前端状态闪烁。
+                    j.child = None;
+                    let step = j.pipeline.as_mut().and_then(|p| p.steps.pop_front());
+                    let Some(step) = step else {
+                        j.pipeline = None;
+                        j.instance = None;
+                        j.output.lock().unwrap().building = false;
+                        return;
+                    };
+                    (step, j.output.clone())
+                }
+                Ok(ProcessState::ExitedClean(status)) => {
+                    j.child = None;
+                    j.instance = None;
+                    j.pipeline = None;
+                    let mut out = j.output.lock().unwrap();
+                    out.building = false;
+                    out.process_issue = None;
+                    out.failed = true;
+                    out.exited = true;
+                    out.push_line(format!(
+                        "[QuickLauncher] 依赖构建失败（{status}），已中止启动"
+                    ));
+                    return;
+                }
+                Ok(ProcessState::LeaderExitedWithResiduals(status)) => {
+                    // Windows Job Object（mvn.cmd -> java.exe）退出瞬间可能短暂残留句柄，给予短宽限复查。
+                    if residual_checks < 3 {
+                        residual_checks += 1;
+                        continue;
+                    }
+                    j.cancel_pipeline();
+                    let mut out = j.output.lock().unwrap();
+                    out.building = false;
+                    out.failed = true;
+                    out.process_issue = Some(RESIDUAL_ISSUE);
+                    out.push_line(format!(
+                        "组长已退出（{status}），进程组 {pid} 仍有子进程，可点击停止清理"
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    j.cancel_pipeline();
+                    let mut out = j.output.lock().unwrap();
+                    out.building = false;
+                    out.failed = true;
+                    out.process_issue = Some("状态查询异常");
+                    out.push_line(format!("无法确认进程组 {pid} 的状态：{e}"));
+                    return;
+                }
+            }
+        };
+
+        let (step, output) = next_step;
+        let (is_serve, label, cmd, preflight) = match step {
+            PipelineStep::Install(s) => (false, Some(s.label), s.command, Ok(())),
+            PipelineStep::Serve { cmd, port, state } => {
+                if with_live_pipeline(&jobs, &id, expected_instance, |_| ()).is_none() {
+                    return;
+                }
+                let ready = state.finish().map_err(error).and_then(|()| match port {
+                    Some(p) => check_port(p, None),
+                    None => Ok(()),
+                });
+                (true, None, cmd, ready)
+            }
+        };
+
+        // 锁外执行可能耗时的端口检查；随后的 spawn_piped 与入表操作全程持有 CLOSING 读锁，
+        // 确保 shutdown 的 CLOSING 写锁会等待新进程入表后再统一回收，杜绝退出孤儿进程。
+        let closing = CLOSING.read().unwrap();
+        if *closing {
+            return;
+        }
+
+        let spawned = match preflight {
+            Ok(()) => {
+                // 在拉起下一阶段子进程前先确认管线未被停止或替换，避免已停止后仍短暂 fork 新进程。
+                if with_live_pipeline(&jobs, &id, expected_instance, |_| ()).is_none() {
+                    return;
+                }
+                ManagedProcess::spawn_piped(cmd)
+            }
+            Err(e) => Err(e),
+        };
+        match spawned {
+            Ok((proc, stdout, stderr)) => {
+                // 若此时另一线程正持有 j.busy（例如正在执行不改变原管线的停止/重启预检），
+                // 在继续持有 CLOSING 读锁的前提下等待 j.busy 释放后再决策，避免误判取消。
+                let mut proc = Some(proc);
+                let mut pipes = Some((stdout, stderr));
+                let mut next_label = label;
+                let attached = with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                    j.child = proc.take();
+                    let mut out = output.lock().unwrap();
+                    if is_serve {
+                        j.pipeline = None;
+                        out.building = false;
+                        out.push_line("[QuickLauncher] 本地依赖构建完成，正在启动应用…".into());
+                    } else if let Some(lbl) = next_label.take() {
+                        out.push_line(format!("[QuickLauncher] 正在{lbl}…"));
+                    }
+                    drop(out);
+                    if let Some((out_pipe, err_pipe)) = pipes.take() {
+                        pump(out_pipe, output.clone(), is_serve);
+                        pump(err_pipe, output.clone(), is_serve);
+                    }
+                });
+                if attached.is_none() {
+                    if let Some(mut p) = proc {
+                        let _ = p.stop();
+                    }
+                    return;
+                }
+                if is_serve {
+                    return;
+                }
+            }
+            Err(e) => {
+                with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                    j.child = None;
+                    j.instance = None;
+                    j.pipeline = None;
+                    let mut out = j.output.lock().unwrap();
+                    out.building = false;
+                    out.failed = true;
+                    out.exited = true;
+                    out.push_line(format!("[QuickLauncher] 启动后续阶段失败：{e}"));
+                });
+                return;
+            }
+        }
+    }
 }
 
 pub fn ensure_idle(jobs: &Jobs) -> Result<()> {
@@ -310,6 +646,7 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
     }
     let mut targets = Vec::new();
     let mut skipped_busy = Vec::new();
+    let mut stopped = 0usize;
     {
         let mut entries = jobs.lock().unwrap();
         for (id, j) in entries.iter_mut() {
@@ -320,18 +657,33 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
             j.refresh();
             if let Some(child) = j.child.take() {
                 j.busy = true;
+                j.pending = None;
                 targets.push((id.clone(), child, j.output.clone()));
+            } else if j.pipeline.is_some() {
+                j.pipeline = None;
+                j.instance = None;
+                j.pending = None;
+                let mut out = j.output.lock().unwrap();
+                out.stopping = true;
+                out.mark_stopped();
+                stopped += 1;
             }
         }
     }
     if targets.is_empty() {
         if !skipped_busy.is_empty() {
+            if stopped > 0 {
+                return Err(format!(
+                    "已停止 {stopped} 个服务，另有 {} 个应用正在处理中",
+                    skipped_busy.len()
+                ));
+            }
             return Err(format!(
                 "有 {} 个应用正在处理中，请稍后重试",
                 skipped_busy.len()
             ));
         }
-        return Ok(0);
+        return Ok(stopped);
     }
     let results: Vec<(String, Option<ManagedProcess>, Result<()>)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(targets.len());
@@ -340,15 +692,7 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
                 output.lock().unwrap().stopping = true;
                 match child.stop() {
                     Ok(()) => {
-                        let mut out = output.lock().unwrap();
-                        out.process_issue = None;
-                        out.stop_failed = false;
-                        out.failed = false;
-                        out.ready = false;
-                        out.url = None;
-                        out.started_at = None;
-                        out.ready_ms = None;
-                        out.push_line("已停止服务".into());
+                        output.lock().unwrap().mark_stopped();
                         (id, None, Ok(()))
                     }
                     Err(e) => {
@@ -363,7 +707,6 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
         }
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    let mut stopped = 0usize;
     let mut errors = Vec::new();
     {
         let mut entries = jobs.lock().unwrap();
@@ -372,11 +715,13 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
                 match res {
                     Ok(()) => {
                         j.child = None;
+                        j.pipeline = None;
                         j.instance = None;
                         stopped += 1;
                     }
                     Err(e) => {
                         j.child = child;
+                        j.cancel_pipeline();
                         errors.push(format!("{id}：{e}"));
                     }
                 }
@@ -398,6 +743,10 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
 
 pub fn shutdown(jobs: &Jobs) {
     *CLOSING.write().unwrap() = true;
+    drain_jobs(jobs);
+}
+
+fn drain_jobs(jobs: &Jobs) {
     let entries = std::mem::take(&mut *jobs.lock().unwrap());
     thread::scope(|scope| {
         for (id, j) in entries {
@@ -406,6 +755,7 @@ pub fn shutdown(jobs: &Jobs) {
                     if let Err(e) = child.stop() {
                         eprintln!("{id} 停止失败：{e}");
                     }
+                    drop(j.pipeline);
                 });
             }
         }
@@ -426,6 +776,7 @@ pub(crate) fn test_job(id: &str, path: std::path::PathBuf, port: Option<u16>) ->
         busy: false,
         instance: None,
         pending: None,
+        pipeline: None,
         output: Default::default(),
     }
 }
@@ -465,18 +816,58 @@ mod tests {
         jobs.lock().unwrap().insert("demo/web".into(), job);
 
         let (missing_res, missing_attempted) =
-            perform_with_state(&jobs, "demo/missing", "start", None, || {
+            perform_with_state(&jobs, "demo/missing", "start", None, true, None, || {
                 Ok(Toolchain::default())
             });
         assert!(missing_res.is_err() && !missing_attempted);
 
-        let (busy_res, busy_attempted) = perform_with_state(
-            &jobs,
-            "demo/web",
-            "start",
-            None,
-            || Ok(Toolchain::default()),
-        );
+        let (busy_res, busy_attempted) =
+            perform_with_state(&jobs, "demo/web", "start", None, true, None, || {
+                Ok(Toolchain::default())
+            });
         assert!(busy_res.is_err() && !busy_attempted);
+    }
+
+    #[test]
+    fn mark_stopped_clears_exited_and_with_live_pipeline_blocks_stopped_err() {
+        let jobs = Jobs::default();
+        let mut job = test_job("demo/web", Default::default(), Some(9080));
+        job.instance = Some(9);
+        job.pipeline = Some(LaunchPipeline::empty_for_test());
+        job.busy = true;
+        {
+            let mut out = job.output.lock().unwrap();
+            out.building = true;
+            out.failed = true;
+            out.exited = true;
+        }
+        jobs.lock().unwrap().insert("demo/web".into(), job);
+
+        // 模拟停止操作在另一线程释放 busy 并完成 mark_stopped()，with_live_pipeline 等待后必须放弃写入失败状态。
+        let jobs_bg = Arc::clone(&jobs);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let mut entries = jobs_bg.lock().unwrap();
+            let j = entries.get_mut("demo/web").unwrap();
+            j.instance = None;
+            j.pipeline = None;
+            let mut out = j.output.lock().unwrap();
+            out.stopping = true;
+            out.mark_stopped();
+            j.busy = false;
+        });
+
+        let applied = with_live_pipeline(&jobs, "demo/web", 9, |j| {
+            let mut out = j.output.lock().unwrap();
+            out.failed = true;
+            out.exited = true;
+        });
+        stopper.join().unwrap();
+        assert!(applied.is_none());
+
+        let entries = jobs.lock().unwrap();
+        let mut out = entries["demo/web"].output.lock().unwrap();
+        assert!(!out.failed && !out.exited);
+        assert_eq!(out.notice(), None);
     }
 }

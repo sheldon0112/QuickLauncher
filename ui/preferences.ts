@@ -20,6 +20,7 @@ export type Preferences = {
   notifyReady: boolean;
   notifyFailure: boolean;
   notifyExit: boolean;
+  autoBuildDeps: boolean;
   defaultJdk: string | null;
   defaultMaven: string | null;
 };

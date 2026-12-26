@@ -108,7 +108,7 @@ async function stopAll() {
             <i
               :class="{
                 green: states[m.id] === '运行中',
-                orange: states[m.id] === '启动中',
+                orange: states[m.id] === '启动中' || states[m.id] === '构建中',
                 red:
                   states[m.id]?.includes('异常') ||
                   states[m.id] === '停止失败' ||

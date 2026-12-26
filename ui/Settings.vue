@@ -117,6 +117,7 @@ async function save() {
           <label>启动时隐藏主窗口<input type="checkbox" v-model="prefs.silent" /></label>
           <label>退出时若有服务运行则提醒<input type="checkbox" v-model="prefs.confirmExit" /></label>
           <label>启动时自动检查更新<input type="checkbox" v-model="prefs.autoUpdate" /></label>
+          <label>启动前自动构建缺失或已修改的本地依赖<input type="checkbox" v-model="prefs.autoBuildDeps" /></label>
           <template v-for="t in toolFields" :key="t.kind">
             <label :for="`default-${t.kind}`">
               {{ t.label }}
