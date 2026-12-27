@@ -145,35 +145,61 @@ impl Job {
     }
 }
 
-fn format_port_conflict(port: u16, e: &io::Error) -> String {
+fn is_port_conflict_error(e: &io::Error) -> bool {
     if e.kind() == io::ErrorKind::AddrInUse {
+        return true;
+    }
+    // Windows 下 Java/Tomcat 等以独占模式监听通配地址（0.0.0.0 / [::]）时，
+    // 探测绑定回环地址 127.0.0.1 会返回 WSAEACCES（os error 10013）。
+    #[cfg(windows)]
+    {
+        const WSAEACCES: i32 = 10013;
+        if e.raw_os_error() == Some(WSAEACCES) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn format_port_occupants(port: u16, occupants: &[PortOccupant]) -> String {
+    let shown: Vec<String> = occupants
+        .iter()
+        .take(3)
+        .map(|o| {
+            if o.name.is_empty() {
+                format!("PID {}", o.pid)
+            } else {
+                format!("{} (PID {})", o.name, o.pid)
+            }
+        })
+        .collect();
+    let suffix = if occupants.len() > 3 {
+        format!(" 等 {} 个进程", occupants.len())
+    } else {
+        String::new()
+    };
+    format!("端口 {port} 已被占用：{}{suffix}", shown.join("、"))
+}
+
+fn format_port_conflict(port: u16, e: &io::Error) -> String {
+    if is_port_conflict_error(e) {
         let occupants = port_occupants(port);
         if !occupants.is_empty() {
-            let shown: Vec<String> = occupants
-                .iter()
-                .take(3)
-                .map(|o| {
-                    if o.name.is_empty() {
-                        format!("PID {}", o.pid)
-                    } else {
-                        format!("{} (PID {})", o.name, o.pid)
-                    }
-                })
-                .collect();
-            let suffix = if occupants.len() > 3 {
-                format!(" 等 {} 个进程", occupants.len())
-            } else {
-                String::new()
-            };
-            return format!("端口 {port} 已被占用：{}{suffix}", shown.join("、"));
+            return format_port_occupants(port, &occupants);
         }
     }
     format!("端口 {port} 不可用：{e}")
 }
 
 pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()> {
+    // Windows 下非独占通配监听（0.0.0.0 / [::]）不会被回环 bind 拦截，独占通配监听会返回 10013；
+    // 单次查询只读 TCP 监听表（不触发防火墙提示）统一处理通配与回环监听的归属及冲突溯源。
+    #[cfg(windows)]
+    if let Some(res) = windows::check_listeners(port, owner) {
+        return res;
+    }
     if let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
-        if e.kind() == io::ErrorKind::AddrInUse
+        if is_port_conflict_error(&e)
             && let Some(child) = owner
             && child.owns_port_listeners(port)
         {

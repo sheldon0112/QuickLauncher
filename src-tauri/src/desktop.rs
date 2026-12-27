@@ -367,6 +367,17 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
     }
 }
 
+pub(crate) fn create_startup_windows<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    for window_config in &app.config().app.windows {
+        if matches!(window_config.label.as_str(), "main" | "quick")
+            && app.get_webview_window(&window_config.label).is_none()
+        {
+            tauri::WebviewWindowBuilder::from_config(app, window_config)?.build()?;
+        }
+    }
+    Ok(())
+}
+
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let prefs = preferences::load(&projects::file(app.handle())?.with_file_name("settings.json"))
         .unwrap_or_else(|e| {
@@ -379,9 +390,10 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         "快捷启动（快捷键不可用）".to_string()
     };
     let silent = prefs.silent;
-    app.manage(preferences::Store::new(prefs));
-    let menu = build_tray_menu(app.handle(), &title, &[])?;
+    preferences::set(app.handle(), prefs);
+    create_startup_windows(app.handle())?;
 
+    let menu = build_tray_menu(app.handle(), &title, &[])?;
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("QuickLauncher")
         .menu(&menu)
@@ -425,5 +437,54 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
             let _ = window.hide();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_creates_only_main_and_quick_after_store_init() {
+        let config: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let labels: Vec<&str> = config
+            .app
+            .windows
+            .iter()
+            .map(|w| w.label.as_str())
+            .collect();
+        assert_eq!(labels, ["main", "quick"]);
+        assert!(
+            config.app.windows.iter().all(|w| !w.create),
+            "配置窗口必须声明 create: false，避免 Windows WebView2 在 desktop::setup 前泵消息触发早期 IPC"
+        );
+
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        let mut windows = config.app.windows;
+        let mut on_demand = windows[0].clone();
+        on_demand.label = "settings".into();
+        on_demand.create = false;
+        windows.push(on_demand);
+        context.config_mut().app.windows = windows;
+
+        let app = tauri::test::mock_builder()
+            .manage(preferences::Store::default())
+            .build(context)
+            .unwrap();
+        assert!(app.get_webview_window("main").is_none());
+        assert!(app.get_webview_window("quick").is_none());
+
+        let mut custom = preferences::Preferences::default();
+        custom.silent = true;
+        custom.hide_blur = false;
+        preferences::set(app.handle(), custom.clone());
+        create_startup_windows(app.handle()).unwrap();
+        create_startup_windows(app.handle()).unwrap();
+
+        assert!(app.get_webview_window("main").is_some());
+        assert!(app.get_webview_window("quick").is_some());
+        assert!(app.get_webview_window("settings").is_none());
+        assert_eq!(preferences::current(app.handle()), custom);
     }
 }

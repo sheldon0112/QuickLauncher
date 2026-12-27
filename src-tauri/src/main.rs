@@ -579,6 +579,7 @@ fn main() {
         .manage(Jobs::default())
         .manage(diagnostics::Report::default())
         .manage(ScanCancel::default())
+        .manage(preferences::Store::default())
         .invoke_handler(tauri::generate_handler![
             scan,
             diagnostics::scan_action,

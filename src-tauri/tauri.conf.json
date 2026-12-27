@@ -15,7 +15,9 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "QuickLauncher",
+        "create": false,
         "visible": false,
         "width": 1080,
         "height": 740,
@@ -26,6 +28,7 @@
       {
         "label": "quick",
         "title": "快捷启动",
+        "create": false,
         "url": "index.html?quick",
         "width": 640,
         "height": 425,
