@@ -43,7 +43,7 @@ git diff --cached --check
 | 桌面 | `active_module_survives_background_refresh` | 刷新期间保留正在处理的模块与日志，任务结束后可移除 |
 | 桌面 | `external_without_workspace` | 缺少默认目录时登记、迁移、重读设置和移除 |
 | 桌面 | `scan_keeps_modules_with_unknown_or_invalid_ports` | 继承端口和无效端口均保留模块，仅无效端口产生扫描提示并阻止启动 |
-| 桌面 | `lifecycle`、`pipeline_aborts_on_build_failure_and_supports_skip_mode`、`pipeline_survives_refresh_restart_precheck_failure_and_supports_stop`、`transition_window_blocks_restart_and_allows_stop_all`、`pump_ignores_tomcat_signals_and_failure_keywords_while_building`、`owned_listener`、`wrapped_listener` | 端口变更、多阶段依赖构建衔接、构建中高频刷新与预检失败恢复、阶段切换过渡态拒绝重启并支持 `stop_all`、构建期日志防误报、构建失败中止不启动旧代码、跳过依赖直启、组长和同组子进程监听、外部监听拒绝、预检拒绝不写聚合文件、过期重启、慢停止期间可查询、损坏配置保留 |
+| 桌面 | `lifecycle`、`pipeline_aborts_on_build_failure_and_supports_skip_mode`、`pipeline_survives_refresh_restart_precheck_failure_and_supports_stop`、`transition_window_blocks_restart_and_allows_stop_all`、`pump_ignores_tomcat_signals_and_failure_keywords_while_building`、`owned_listener`、`wrapped_listener`、`wildcard_exclusive_and_shared_listeners_handle_restart_and_conflict`、`windows_restart_lifecycle_with_wildcard_listener` | 端口变更、多阶段依赖构建衔接、构建中高频刷新与预检失败恢复、阶段切换过渡态拒绝重启并支持 `stop_all`、构建期日志防误报、构建失败中止不启动旧代码、跳过依赖直启、组长和同组子进程监听、Windows 通配地址（`0.0.0.0` / `[::]`）独占（`os error 10013`）及共享监听下的同端口重启、混合占口过滤、外部占口溯源与完整启动/重启/停止链路、外部监听拒绝、预检拒绝不写聚合文件、过期重启、慢停止期间可查询、损坏配置保留 |
 | 桌面 | `leader_exits_first`、`escalates_after_timeout` | 组长先退出、信号失败和超时回收 |
 | 桌面 | `overlapping_starts_ignore_scan_port`、`restart_reserves_live_and_target_ports` | A 的端口改动后 B 可使用旧扫描端口，重启时仍保护旧实例与预留目标 |
 | 桌面 | `residual_group_logs_once`、`query_failure_is_not_startup_failure` | 组长先退出、状态查询失败、重复轮询诊断去重、原实例可停止 |

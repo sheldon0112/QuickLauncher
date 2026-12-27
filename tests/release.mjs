@@ -19,7 +19,13 @@ test("桌面版本、锁文件和下载链接同步，保留历史版本说明",
   const [config, cargo, lock, readme] = changes(files, current, "9.8.7");
   assert.equal(JSON.parse(config).version, "9.8.7");
   assert.match(cargo, /^version\s*=\s*"9\.8\.7"/m);
-  assert.ok(lock.includes('name = "quicklauncher-desktop"\nversion = "9.8.7"'));
+  assert.match(lock, /name = "quicklauncher-desktop"\r?\nversion = "9\.8\.7"/);
+  for (const eol of ["\n", "\r\n"]) {
+    const sample = [...files];
+    sample[2] = files[2].replace(/\r?\n/g, eol);
+    const [, , updatedLock] = changes(sample, current, "9.8.7");
+    assert.ok(updatedLock.includes(`name = "quicklauncher-desktop"${eol}version = "9.8.7"`));
+  }
   assert.ok(readme.includes("download/v9.8.7/QuickLauncher_9.8.7_aarch64.dmg.sha256"));
   assert.ok(readme.includes("shasum -a 256 -c QuickLauncher_9.8.7_aarch64.dmg.sha256"));
   assert.ok(readme.includes("从桌面版 v0.2.0 起"));
@@ -48,6 +54,7 @@ test("只允许退出用户应用目录中的单个空闲实例", () => {
   const path = join(homedir(), "Applications/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop");
   const idle = "101 1 " + path;
   assert.equal(launcher("201 1 /usr/bin/java"), undefined);
+  assert.equal(launcher("201 1 quicklauncher-desktop"), undefined);
   assert.equal(launcher(idle), "101");
   assert.throws(() => launcher(idle + "\n202 101 /usr/bin/java"), /停止/);
   assert.throws(() => launcher("101 1 /tmp/quicklauncher-desktop"), /退出/);

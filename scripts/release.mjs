@@ -34,7 +34,7 @@ export function changes(original, current, version) {
   const patterns = [
     /("version"\s*:\s*")([^"]+)/,
     /(^version\s*=\s*")([^"]+)/m,
-    /(name = "quicklauncher-desktop"\nversion = ")([^"]+)/,
+    /(name = "quicklauncher-desktop"\r?\nversion = ")([^"]+)/,
   ];
   const updated = patterns.map((pattern, i) => {
     ensure(original[i].match(pattern)?.[2] === current, files[i] + " 版本不一致");
@@ -229,10 +229,10 @@ function publish(tag, assets, work) {
 
 const applications = join(homedir(), "Applications");
 const destination = join(applications, app);
-const binary = destination + "/Contents/MacOS/quicklauncher-desktop";
+const binary = join(destination, "Contents", "MacOS", "quicklauncher-desktop");
 export function launcher(list = output("ps", "-axo", "pid=,ppid=,comm=")) {
-  const processes = list.split("\n").map(line => line.trim().split(/\s+/));
-  const instances = processes.filter(parts => parts.slice(2).join(" ").endsWith("/quicklauncher-desktop"));
+  const processes = list.split(/\r?\n/).map(line => line.trim().split(/\s+/));
+  const instances = processes.filter(parts => /[\\/]quicklauncher-desktop$/.test(parts.slice(2).join(" ")));
   if (!instances.length) return;
   const [pid, , ...path] = instances[0];
   ensure(instances.length === 1 && path.join(" ") === binary, "请先退出其他目录中的 QuickLauncher");
