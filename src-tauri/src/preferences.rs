@@ -177,8 +177,15 @@ pub fn load(path: &Path) -> Result<Preferences> {
 }
 
 pub type Store = Mutex<Preferences>;
-pub fn current(app: &AppHandle) -> Preferences {
-    app.state::<Store>().lock().unwrap().clone()
+
+pub fn set<R: tauri::Runtime>(app: &AppHandle<R>, prefs: Preferences) {
+    *app.state::<Store>().lock().unwrap() = prefs;
+}
+
+pub fn current<R: tauri::Runtime>(app: &AppHandle<R>) -> Preferences {
+    app.try_state::<Store>()
+        .map(|s| s.lock().unwrap().clone())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -273,7 +280,7 @@ pub fn save_preferences(
             rollback_errors.join("；")
         ));
     }
-    *app.state::<Store>().lock().unwrap() = value;
+    set(&app, value);
     desktop::sync_tray(&app);
     for label in ["main", "quick"] {
         if let Some(w) = app.get_webview_window(label) {
@@ -496,5 +503,25 @@ mod tests {
             loaded.default_tools().maven.as_deref(),
             Some(mvn_dir.as_path())
         );
+    }
+
+    #[test]
+    fn store_set_updates_managed_state_and_unmanaged_current_falls_back() {
+        let unmanaged = tauri::test::mock_app();
+        assert_eq!(current(unmanaged.handle()), Preferences::default());
+
+        let managed = tauri::test::mock_builder()
+            .manage(Store::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        assert_eq!(current(managed.handle()), Preferences::default());
+
+        let custom = Preferences {
+            font_size: 16,
+            silent: true,
+            ..Default::default()
+        };
+        set(managed.handle(), custom.clone());
+        assert_eq!(current(managed.handle()), custom);
     }
 }

@@ -109,6 +109,6 @@ git diff --cached --check
 
 ## 设置回归
 
-- `cargo test --manifest-path src-tauri/Cargo.toml preferences::tests` 验证缺省字段、非法字号与组合键、损坏文件保留、通知去重及清屏行为。
+- `cargo test --manifest-path src-tauri/Cargo.toml preferences::tests` 与 `desktop::tests::startup_creates_only_main_and_quick_after_store_init` 验证缺省字段、非法字号与组合键、损坏文件保留、通知去重、清屏行为、托管 `Store` 更新与未托管回退，以及 `tauri.conf.json` 配置反序列化后 `main`/`quick` 均声明 `create: false`、启动仅创建常驻窗口且晚于 `Store` 初始化（避免 Windows 下 WebView2 建窗期 `wait_with_pump` 提前派发前端 `preferences` IPC 或焦点事件触发 `extern "system"` 边界内 `abort`）。
 - `npm run test:ui` 覆盖设置草稿保存与取消、最小尺寸、快捷键冲突和更换、列表排序及运行中筛选、日志显示与完整复制、关闭自动检查后的手动检查。浏览器使用模拟 IPC，不能验证系统注册。
 - 实机分别在 macOS 和 Windows 验证已占用组合键不能替换旧组合、托盘入口、登录自启与静默启动、服务运行中取消退出、手动停止无异常通知及关闭通知后不再弹出。修改系统配置的测试结束后恢复原值。
