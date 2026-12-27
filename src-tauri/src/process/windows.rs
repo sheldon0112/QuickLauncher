@@ -479,11 +479,7 @@ mod tests {
             let (mut proc, stdout, _) = ManagedProcess::spawn_piped(cmd).unwrap();
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line).unwrap();
-            let port: u16 = line
-                .trim()
-                .trim_start_matches('\u{feff}')
-                .parse()
-                .unwrap();
+            let port: u16 = line.trim().trim_start_matches('\u{feff}').parse().unwrap();
             if let Ok(foreign_v6) = TcpListener::bind(("::1", port)) {
                 let err = check_port(port, Some(&proc)).unwrap_err();
                 let my_pid = std::process::id().to_string();
@@ -517,7 +513,10 @@ mod tests {
 
     #[test]
     fn windows_restart_lifecycle_with_wildcard_listener() {
-        use crate::{Jobs, process::{perform_with_state, test_job}};
+        use crate::{
+            Jobs,
+            process::{perform_with_state, test_job},
+        };
         use quicklauncher::toolchain::Toolchain;
         use std::fs;
 
@@ -586,10 +585,15 @@ mod tests {
         let inst1 = wait_ready(&jobs);
 
         // 2. 同端口重启（覆盖 check_port(p, Some(&child)) -> stop -> check_port(p, None) -> 重启完整链路）
-        let (res, _) =
-            perform_with_state(&jobs, "demo/web", "restart", Some(inst1), false, None, || {
-                Ok(tools.clone())
-            });
+        let (res, _) = perform_with_state(
+            &jobs,
+            "demo/web",
+            "restart",
+            Some(inst1),
+            false,
+            None,
+            || Ok(tools.clone()),
+        );
         res.unwrap_or_else(|e| panic!("同端口重启失败：{e}"));
         let inst2 = wait_ready(&jobs);
         assert_ne!(inst1, inst2);
