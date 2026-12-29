@@ -3008,7 +3008,7 @@ mod tests {
         let lib = root.join("lib");
         fixture_module(&root, "lib", "")?;
         fixture_module(&root, "web", &depends_on("lib"))?;
-        let jar = repo.join("g/lib/1/lib-1.jar");
+        let jar = repo_artifact_dir(&repo, "g", "lib", "1").join("lib-1.jar");
         let stamp = artifact_stamp(&jar).unwrap();
         let record = repo
             .join(".quicklauncher")
@@ -3909,7 +3909,10 @@ mod tests {
         assert!(hit.cache_hit && hit.jars.len() == 1);
         let time = fs::metadata(&external)?.modified()?;
         fs::write(&external, xml.replace(">lib<", ">alt<"))?;
-        fs::File::open(&external)?.set_modified(time)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&external)?
+            .set_modified(time)?;
         assert!(hit.state.begin().is_err());
         assert!(!plan()?.cache_hit);
         assert!(plan()?.state.artifacts.is_empty());
@@ -4325,7 +4328,10 @@ mod tests {
             .path;
         let stamp = fs::metadata(root_jar)?.modified()?;
         fs::write(root_jar, vec![0; fs::metadata(root_jar)?.len() as usize])?;
-        fs::File::open(root_jar)?.set_modified(stamp)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root_jar)?
+            .set_modified(stamp)?;
         assert!(next.state.finish().is_err());
         assert!(!plan()?.is_empty());
         Ok(())
@@ -4391,7 +4397,10 @@ mod tests {
         assert_eq!(partial.jars.len(), 1);
         assert_eq!(partial.jars[0].artifact_id, "private");
         fs::write(&private, b"fake-jar")?;
-        fs::File::open(&private)?.set_modified(saved)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&private)?
+            .set_modified(saved)?;
         follower.state.begin()?;
         follower.state.finish()?;
         assert!(plan("b")?.is_empty());
