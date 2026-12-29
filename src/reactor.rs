@@ -1295,6 +1295,86 @@ pub(crate) fn fingerprint(value: impl Hash) -> u64 {
 }
 
 #[derive(Debug)]
+struct PomInstallSnapshot {
+    content_hash: Option<u64>,
+    remote_repos: Option<(String, u64)>,
+    version_meta: Option<(String, u64)>,
+    #[cfg(unix)]
+    file_meta: Option<(u64, i64, i64)>,
+    #[cfg(not(unix))]
+    artifact_meta: Option<(String, u64)>,
+}
+
+fn bounded_file_hash(path: &Path, max_bytes: u64) -> Option<u64> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(fingerprint(buf))
+}
+
+fn metadata_signature(path: &Path) -> Option<(String, u64)> {
+    Some((artifact_stamp(path)?, bounded_file_hash(path, 1024 * 1024)?))
+}
+
+#[cfg(unix)]
+fn unix_file_meta(path: &Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file()
+        .then(|| (meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
+impl PomInstallSnapshot {
+    fn capture(pom_path: &Path) -> Self {
+        let ver_dir = pom_path.parent();
+        Self {
+            content_hash: bounded_file_hash(pom_path, crate::abi::MAX_JAR),
+            remote_repos: ver_dir.and_then(|d| metadata_signature(&d.join("_remote.repositories"))),
+            version_meta: ver_dir
+                .and_then(|d| metadata_signature(&d.join("maven-metadata-local.xml"))),
+            #[cfg(unix)]
+            file_meta: unix_file_meta(pom_path),
+            #[cfg(not(unix))]
+            artifact_meta: ver_dir
+                .and_then(Path::parent)
+                .and_then(|d| metadata_signature(&d.join("maven-metadata-local.xml"))),
+        }
+    }
+
+    fn updated(&self, pom_path: &Path) -> bool {
+        let after = Self::capture(pom_path);
+        if (after.content_hash.is_some() && after.content_hash != self.content_hash)
+            || (after.remote_repos.is_some() && after.remote_repos != self.remote_repos)
+            || (after.version_meta.is_some() && after.version_meta != self.version_meta)
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        if after.file_meta.is_some() && after.file_meta != self.file_meta {
+            return true;
+        }
+        #[cfg(not(unix))]
+        if self.remote_repos.is_none()
+            && after.remote_repos.is_none()
+            && self.version_meta.is_none()
+            && after.version_meta.is_none()
+            && after.artifact_meta.is_some()
+            && after.artifact_meta != self.artifact_meta
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
 struct Artifact {
     path: PathBuf,
     coord: (String, String, String),
@@ -1305,6 +1385,7 @@ struct Artifact {
     install: bool,
     rewrite_source: Option<u64>,
     pom_was_outdated: bool,
+    pom_before: Option<PomInstallSnapshot>,
     target_name: Option<String>,
     input: u64,
     external: Option<u64>,
@@ -1380,6 +1461,7 @@ impl Artifact {
             install: false,
             rewrite_source,
             pom_was_outdated: false,
+            pom_before: None,
             target_name: None,
         })
     }
@@ -1446,10 +1528,19 @@ impl Artifact {
         self.module_dir.join("target").join(name)
     }
 
-    // 可复现构建或粗粒度时间戳可能保留仓库文件的 stamp。
-    // POM 仅在预检时不同且安装后内容一致时放行；JAR 仅在本轮新生成的目标与仓库逐字节一致时放行。
+    // 可复现构建、粗粒度时间戳或 flatten 跳过覆写可能保留仓库文件的 stamp。
+    // 普通 POM 仅在预检时不同且安装后内容一致时放行；
+    // 改写型 POM 需确认仓库 POM 内容、文件状态或同版本元数据在本轮安装期间实际更新（随后由 pom_record 校验 XML 与坐标）；
+    // JAR 仅在本轮新生成的目标与仓库逐字节一致时放行。
     fn rebuilt_identically(&self) -> bool {
         if self.source.is_none() {
+            if self.rewrite_source.is_some() {
+                return self.pom_was_outdated
+                    && self
+                        .pom_before
+                        .as_ref()
+                        .is_some_and(|before| before.updated(&self.path));
+            }
             return self.pom_was_outdated
                 && fs::read(self.module_dir.join("pom.xml"))
                     .is_ok_and(|raw| !pom_bytes_differ(&raw, &self.path));
@@ -1698,8 +1789,12 @@ impl BuildState {
     pub(crate) fn begin(&mut self) -> Result<()> {
         self.reserve()?;
         for artifact in &mut self.artifacts {
-            if artifact.install && artifact.source.is_some() && artifact.stamp.is_some() {
-                artifact.target_before = artifact_stamp(&artifact.target_jar());
+            if artifact.install && artifact.stamp.is_some() {
+                if artifact.source.is_some() {
+                    artifact.target_before = artifact_stamp(&artifact.target_jar());
+                } else if artifact.rewrite_source.is_some() {
+                    artifact.pom_before = Some(PomInstallSnapshot::capture(&artifact.path));
+                }
             }
         }
         if !self.pending.is_empty() {
@@ -4196,6 +4291,166 @@ mod tests {
             .set_modified(mtime2)?;
         assert!(state2.finish().is_err());
         assert!(web2.join("target/quicklauncher-sources.pending").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_parent_pom_reinstall_accepts_same_stamp_only_when_installed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let settings_file = root.join("settings.xml");
+        let write_settings = |profile: &str| {
+            fs::write(
+                &settings_file,
+                format!(
+                    "<settings><localRepository>{}</localRepository><activeProfiles><activeProfile>{profile}</activeProfile></activeProfiles></settings>",
+                    repo.display()
+                ),
+            )
+        };
+        write_settings("p1")?;
+
+        fixture_module(
+            &root,
+            "parent",
+            "<packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+        )?;
+        fixture_module(
+            &root,
+            "lib",
+            "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+        )?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+
+        let ver_dir = repo.join("g/parent/1");
+        let repo_pom = ver_dir.join("parent-1.pom");
+        let repo_jar = repo.join("g/lib/1/lib-1.jar");
+        let remote_repos = ver_dir.join("_remote.repositories");
+        let version_meta = ver_dir.join("maven-metadata-local.xml");
+        let flattened_v1 = "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><description>v1</description></project>";
+        let flattened_v2 = "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><description>v2</description></project>";
+        assert_eq!(flattened_v1.len(), flattened_v2.len());
+        let install_lib = |tag: &str| -> Result<()> {
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&repo_jar, format!("rebuilt-lib-{tag}"))?;
+            Ok(())
+        };
+
+        let plan = || -> Result<DependencyPlan> {
+            let (resolved_repo, settings) =
+                crate::toolchain::BuildSettings::read(&root, None, Some(&settings_file))?;
+            plan_with_receipts(&web, &resolved_repo, Some(&root), &[], settings)
+        };
+
+        // 首次安装改写型父 POM 与版本目录元数据。
+        fs::remove_file(&repo_pom)?;
+        let mut first = plan()?;
+        assert_eq!(first.pom_count(), 1);
+        first.state.begin()?;
+        fs::write(&repo_pom, flattened_v1)?;
+        fs::write(&remote_repos, "#t1\nparent-1.pom>=\n")?;
+        install_lib("first")?;
+        first.state.finish()?;
+        assert!(plan()?.is_empty());
+
+        // 1. 假安装 / maven.install.skip=true：仓库 POM 与元数据均未更新，必须拒绝提交并保留重试记录。
+        write_settings("p2")?;
+        let mut skipped = plan()?;
+        assert_eq!(skipped.pom_count(), 1);
+        skipped.state.begin()?;
+        install_lib("skipped")?;
+        let err = skipped.state.finish().unwrap_err().to_string();
+        assert!(err.contains("无法确认 Maven 已更新安装产物"), "{err}");
+        assert!(web.join("target/quicklauncher-sources.pending").exists());
+        assert_eq!(plan()?.pom_count(), 1);
+
+        // 2. 仅删除 _remote.repositories 不得误判为已安装。
+        let mut deleted_meta = plan()?;
+        deleted_meta.state.begin()?;
+        fs::remove_file(&remote_repos)?;
+        install_lib("deleted")?;
+        assert!(deleted_meta.state.finish().is_err());
+        fs::write(&remote_repos, "#t1\nparent-1.pom>=\n")?;
+
+        // 3. 模拟 flatten 跳过覆写导致仓库 POM mtime 与内容未变，但版本目录 _remote.repositories 已更新。
+        let mut meta_reinstalled = plan()?;
+        assert_eq!(meta_reinstalled.pom_count(), 1);
+        meta_reinstalled.state.begin()?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&remote_repos, "#t2\nparent-1.pom>=\n")?;
+        install_lib("meta")?;
+        meta_reinstalled.state.finish()?;
+        assert!(!web.join("target/quicklauncher-sources.pending").exists());
+        assert!(plan()?.is_empty());
+
+        // 4. 模拟 SNAPSHOT 场景仅更新同版本目录 maven-metadata-local.xml，仓库 POM 自身保持不动。
+        write_settings("p3")?;
+        let mut snapshot_meta = plan()?;
+        assert_eq!(snapshot_meta.pom_count(), 1);
+        snapshot_meta.state.begin()?;
+        fs::write(
+            &version_meta,
+            "<metadata><versioning><lastUpdated>20261229140001</lastUpdated></versioning></metadata>",
+        )?;
+        install_lib("snapshot")?;
+        snapshot_meta.state.finish()?;
+        assert!(plan()?.is_empty());
+
+        // 5. 同秒等长内容更新（v1 -> v2，mtime 与长度均不变且无元数据变化）应通过提交并恢复热启动。
+        write_settings("p4")?;
+        let fixed_time = fs::metadata(&repo_pom)?.modified()?;
+        let mut same_len_content = plan()?;
+        assert_eq!(same_len_content.pom_count(), 1);
+        same_len_content.state.begin()?;
+        fs::write(&repo_pom, flattened_v2)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&repo_pom)?
+            .set_modified(fixed_time)?;
+        install_lib("content")?;
+        same_len_content.state.finish()?;
+        assert!(plan()?.is_empty());
+
+        // 6. Unix 下无版本元数据变更但仓库 POM 被覆写并恢复原 mtime（模拟 Maven 3.6 -llr 同内容重装）应通过。
+        #[cfg(unix)]
+        {
+            write_settings("p5")?;
+            let saved_time = fs::metadata(&repo_pom)?.modified()?;
+            let mut unix_rewrite = plan()?;
+            assert_eq!(unix_rewrite.pom_count(), 1);
+            unix_rewrite.state.begin()?;
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&repo_pom, flattened_v2)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&repo_pom)?
+                .set_modified(saved_time)?;
+            install_lib("unix")?;
+            unix_rewrite.state.finish()?;
+            assert!(plan()?.is_empty());
+        }
+
+        // 7. 安全底线：即使版本元数据已更新，损坏或错配坐标的仓库 POM 仍必须被 pom_record 拒绝。
+        write_settings("p6")?;
+        let saved_time = fs::metadata(&repo_pom)?.modified()?;
+        let mut broken = plan()?;
+        assert_eq!(broken.pom_count(), 1);
+        broken.state.begin()?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&remote_repos, "#t3\nparent-1.pom>=\n")?;
+        fs::write(
+            &repo_pom,
+            "<project><groupId>g</groupId><artifactId>wrong</artifactId><version>1</version></project>",
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&repo_pom)?
+            .set_modified(saved_time)?;
+        install_lib("broken")?;
+        assert!(broken.state.finish().is_err());
+        assert!(web.join("target/quicklauncher-sources.pending").exists());
         Ok(())
     }
 
