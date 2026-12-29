@@ -66,7 +66,12 @@ pub async fn open_settings(app: AppHandle) -> crate::Result<()> {
 }
 
 #[tauri::command]
-pub fn show_logs(app: AppHandle, window: tauri::WebviewWindow, id: String) -> crate::Result<()> {
+pub fn show_logs(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    diagnosis: Option<bool>,
+) -> crate::Result<()> {
     if window.label() != "quick" {
         return Err("仅可从快捷窗口定位日志".into());
     }
@@ -75,9 +80,13 @@ pub fn show_logs(app: AppHandle, window: tauri::WebviewWindow, id: String) -> cr
     }
     let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
     show(&app, "main");
-    let id = serde_json::to_string(&id).map_err(error)?;
+    let detail = if diagnosis == Some(true) {
+        serde_json::json!({ "id": id, "diagnosis": true })
+    } else {
+        serde_json::Value::String(id)
+    };
     main.eval(format!(
-        "window.dispatchEvent(new CustomEvent('show-logs',{{detail:{id}}}))"
+        "window.dispatchEvent(new CustomEvent('show-logs',{{detail:{detail}}}))"
     ))
     .map_err(error)
 }

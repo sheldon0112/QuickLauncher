@@ -15,7 +15,21 @@ export type Timing = {
   startedAt: number | null;
   readyMs: number | null;
 };
+export type Diagnosis = {
+  code: string;
+  stage: string;
+  title: string;
+  summary: string;
+  suggestions: string[];
+  causes: string[];
+  line: number | null;
+  epoch: number;
+  restart: boolean;
+  rebuild: boolean;
+};
 export type Snapshot = {
+  diagnosis?: Diagnosis;
+  failures?: Record<string, string>;
   catalog?: Module[];
   ports: Record<string, number | null>;
   instances: Record<string, number>;

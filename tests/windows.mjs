@@ -80,7 +80,7 @@ async function windowFor(t, scenario) {
           if (s === "settings-broken" && !window.repaired) {
             throw "无法读取 /demo/settings.json，原文件已保留：JSON 语法错误";
           }
-          const custom = s === "preferences" ? { autoUpdate: false, level: "error", fontSize: 18, wrap: false, highlight: false }
+          const custom = s === "diagnosis" ? { level: "error" } : s === "preferences" ? { autoUpdate: false, level: "error", fontSize: 18, wrap: false, highlight: false }
             : s === "manual-build-deps" ? { autoBuildDeps: false }
             : s === "quick-pref-residual" ? { scope: "running", runningAction: "logs", hideSuccess: false, clearQuery: false }
             : (s === "quick-browser-starting" || s === "quick-browser-building") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
@@ -161,6 +161,43 @@ async function windowFor(t, scenario) {
         if (cmd === "snapshot") {
           const n = ++seq;
           window.seq = n;
+          if (s === "quick-twins") {
+            const catalog = ["admin", "public"].map((dir, i) => ({
+              id: `/tmp/long-path-for-quick-window/Demo/${dir}/web`, project: "Demo", port: 9080 + i,
+            }));
+            const map = f => Object.fromEntries(catalog.map(m => [m.id, f(m)]));
+            return { catalog, ports: map(m => m.port), instances: {},
+              states: map(() => "异常"), failures: map(() => "端口被占用") };
+          }
+          if (s === "rebuild-diagnosis") {
+            return { states: { "Demo/Frame": "启动异常" }, ports: {}, instances: { "Demo/Frame": 17 },
+              lines: [], diagnosis: { code: "JVM003", title: "运行时找不到类", stage: "Tomcat 启动",
+              suggestions: [], causes: [], rebuild: true, epoch: 7, line: null } };
+          }
+          if (s === "diagnosis" || s === "quick-diagnosis" || s === "paused-diagnosis") {
+            if (window.externalStart) {
+              return { states: { "Demo/Frame": "运行中" }, instances: { "Demo/Frame": 19 },
+                ports: {}, log_epoch: 9, log_reset: a.epoch !== 9, log_end: 1,
+                lines: a.includeLogs && a.epoch !== 9 ? ["ERROR 新实例日志"] : [] };
+            }
+            const failed = !cleared.has("Demo/Frame") && !window.restarted;
+            const show = failed && a.id === "Demo/Frame";
+            const start = a.since || 0;
+            const paused = s === "paused-diagnosis" && !window.failed;
+            if (window.holdPage && a.includeLogs && start === 512) {
+              await new Promise(resolve => window.releasePage = resolve);
+            }
+            const end = show ? Math.min(paused ? 512 : 1024, start + 512) : 0;
+            return {
+              states: { "Demo/Frame": failed ? "异常" : "已停止", "Demo/Bidder": "已停止" },
+              ports: {}, instances: {},
+              failures: failed ? { "Demo/Frame": "缺少配置属性" } : {},
+              diagnosis: show && !paused ? { code: "APP004", title: "缺少配置属性", stage: "Tomcat 启动",
+                summary: "<b>token=secret</b>", suggestions: ["请检查配置"], causes: [], epoch: 8, line: 717 } : undefined,
+              lines: Array.from({length: end-start}, (_,i) => start+i === 717 ? "目标属性" : "普通输出"),
+              log_more: !paused && end === 512, log_epoch: show ? 8 : 9, log_reset: !start, log_end: end,
+            };
+          }
           if (s === "running-overview") {
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
@@ -391,6 +428,7 @@ async function windowFor(t, scenario) {
         }
         if (cmd === "action" && s === "running-overview" && a.op === "restart")
           throw new Error("端口 9080 已被占用：java (PID 12345)");
+        if (cmd === "action" && s === "diagnosis" && a.op === "start") window.restarted = true;
         if (cmd === "action" && a.op === "clear") cleared.add(a.id);
         if (cmd === "action" && s === "quick-retry") throw new Error("启动失败");
         if (cmd === "action" && s === "rescan")
@@ -1377,3 +1415,163 @@ for (const field of ["jdk", "maven_settings"]) {
     });
   });
 }
+
+test("诊断按原始行号定位跨页日志，折叠、脱敏复制和重试", async (t) => {
+  const p = await windowFor(t, "diagnosis");
+  await p.setViewportSize({ width: 960, height: 640 });
+  const card = p.locator(".diagnosis");
+  await card.waitFor();
+  assert.equal(await card.locator(".explanation b").count(), 0);
+  assert.ok((await p.locator(".output").boundingBox()).height > 30);
+  assert.ok(await card.evaluate(el => el.scrollHeight <= el.clientHeight));
+  await card.getByText("复制诊断").click();
+  const copy = await p.evaluate(() => window.calls.at(-1)[1].text);
+  assert.match(copy, /APP004/);
+  assert.equal(await card.getByText("已复制诊断").count(), 1);
+  assert.equal(await p.getByTitle("复制全部日志").count(), 1);
+  assert.doesNotMatch(copy, /secret/);
+  await card.locator(".diagnosis-title").click();
+  const seq = await p.evaluate(() => window.seq);
+  await p.waitForFunction(n => window.seq > n, seq);
+  assert.equal(await card.locator(".diagnosis-title").getAttribute("aria-expanded"), "false");
+  await card.getByText("定位日志").click();
+  const row = p.locator(".diagnostic-line");
+  await row.waitFor();
+  assert.equal(await row.textContent(), "目标属性");
+  await p.waitForFunction(() => {
+    const target = document.querySelector(".diagnostic-line")?.getBoundingClientRect();
+    const view = document.querySelector(".output").getBoundingClientRect();
+    return target && target.top >= view.top && target.bottom <= view.bottom;
+  });
+  await p.locator('button[title="跟随最新日志"]').click();
+  await p.getByText("没有符合筛选条件的日志").waitFor();
+  await card.locator(".diagnosis-title").click();
+  await card.getByText("重新启动").click();
+  await card.waitFor({state: "detached"});
+  assert.equal(await p.evaluate(() => window.calls.at(-1)[1].op), "start");
+});
+
+test("日志工具栏常驻诊断入口，可折叠报告、查看空状态并随模块重置", async (t) => {
+  const p = await windowFor(t, "diagnosis");
+  const button = p.locator(".tools").getByRole("button", { name: "诊断", exact: true });
+  const details = p.locator(".diagnosis .explanation");
+  await details.waitFor();
+  await button.click();
+  await details.waitFor({ state: "detached" });
+  await button.click();
+  await details.waitFor();
+  await p.locator(".tools select").selectOption("Demo/Bidder");
+  const hint = p.getByText(/暂无失败诊断/);
+  await button.click();
+  await hint.waitFor();
+  await button.click();
+  await hint.waitFor({ state: "detached" });
+  await button.click();
+  await p.locator(".tools select").selectOption("Demo/Frame");
+  await details.waitFor();
+  await hint.waitFor({ state: "detached" });
+  await p.locator('button[title="清空日志"]').click();
+  await details.waitFor({ state: "detached" });
+  await button.click();
+  await hint.waitFor();
+});
+
+test("切换模块和清屏移除旧诊断", async (t) => {
+  const p = await windowFor(t, "diagnosis");
+  const card = p.locator(".diagnosis");
+  await card.waitFor();
+  await p.locator(".tools select").selectOption("Demo/Bidder");
+  await card.waitFor({state: "detached"});
+  await p.locator(".tools select").selectOption("Demo/Frame");
+  await card.waitFor();
+  await p.locator('button[title="清空日志"]').click();
+  await card.waitFor({state: "detached"});
+});
+
+test("快捷窗只显示摘要并定位主窗口诊断", async (t) => {
+  const p = await windowFor(t, "quick-diagnosis");
+  await p.getByText("缺少配置属性").waitFor();
+  await p.getByText("查看诊断").click();
+  assert.deepEqual(await p.evaluate(() => window.calls), [["show_logs", {id:"Demo/Frame", diagnosis:true}]]);
+});
+
+test("暂停期间收到诊断不打断阅读，点击后补拉缺失页", async (t) => {
+  const p = await windowFor(t, "paused-diagnosis");
+  await p.getByText("普通输出").first().waitFor();
+  await p.getByTitle("暂停跟随").click();
+  await p.evaluate(() => window.failed = true);
+  await p.getByText("定位日志").waitFor();
+  assert.equal(await p.getByTitle("跟随最新日志").count(), 1);
+  await p.getByText("定位日志").click();
+  assert.equal(await p.locator(".diagnostic-line").textContent(), "目标属性");
+});
+
+test("诊断定位后外部换代恢复跟随，主动暂停不受影响", async t => {
+  for (const locate of [true, false]) {
+    const p = await windowFor(t, "diagnosis");
+    await p.locator(".diagnosis").waitFor();
+    if (locate) {
+      await p.getByText("定位日志").click();
+      await p.locator(".diagnostic-line").waitFor();
+    } else await p.getByTitle("暂停跟随").click();
+    await p.evaluate(() => window.externalStart = true);
+    await p.locator(".diagnosis").waitFor({ state: "detached" });
+    await p.getByTitle(locate ? "暂停跟随" : "跟随最新日志").waitFor();
+    if (locate) await p.getByText("ERROR 新实例日志").waitFor();
+    else assert.equal(await p.getByText("ERROR 新实例日志").count(), 0);
+  }
+});
+
+test("快捷窗口同名失败应用仍可按路径和端口区分", async t => {
+  const p = await windowFor(t, "quick-twins");
+  await p.setViewportSize({ width: 640, height: 425 });
+  for (const [dir, port] of [["admin", 9080], ["public", 9081]]) {
+    const row = p.locator(`.matches button[title$="Demo/${dir}/web"]`);
+    await row.waitFor();
+    const identity = row.locator(".identity");
+    assert.ok((await identity.boundingBox()).height < 24);
+    assert.ok(await identity.evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector(".parent").clientWidth > 45));
+    const text = await row.innerText();
+    assert.ok(text.includes(dir) && text.includes(String(port)) && text.includes("端口被占用"));
+  }
+});
+
+test("查看日志保持折叠，查看诊断展开当前报告", async t => {
+  const p = await windowFor(t, "diagnosis");
+  await p.locator(".diagnosis-title").click();
+  const show = detail => p.evaluate(detail =>
+    window.dispatchEvent(new CustomEvent("show-logs", { detail })), detail);
+  await show("Demo/Frame");
+  assert.equal(await p.locator(".diagnosis-title").getAttribute("aria-expanded"), "false");
+  await show({ id: "Demo/Frame", diagnosis: true });
+  await p.locator(".diagnosis .explanation").waitFor();
+});
+
+test("诊断强制构建重启携带原实例和构建参数", async t => {
+  const p = await windowFor(t, "rebuild-diagnosis");
+  await p.getByText("构建依赖并重启").click();
+  assert.deepEqual(await p.evaluate(() => window.calls.at(-1)),
+    ["action", { op: "restart", id: "Demo/Frame", instance: 17, buildDeps: true }]);
+});
+
+test("跨页定位期间切换日志级别，补页完成后保留新筛选", async t => {
+  const p = await windowFor(t, "paused-diagnosis");
+  await p.getByText("普通输出").first().waitFor();
+  await p.getByTitle("暂停跟随").click();
+  await p.evaluate(() => { window.failed = true; window.holdPage = true; });
+  await p.getByText("定位日志").click();
+  await p.waitForFunction(() => !!window.releasePage);
+  await p.evaluate(() => {
+    window.saved = { level: "error" };
+    window.dispatchEvent(new Event("preferences-changed"));
+  });
+  await p.getByText("没有符合筛选条件的日志").waitFor();
+  const before = await p.evaluate(() => {
+    window.holdPage = false;
+    window.releasePage();
+    return window.seq;
+  });
+  await p.waitForFunction(n => window.seq > n, before);
+  assert.equal(await p.locator(".diagnostic-line").count(), 0);
+  await p.getByText("没有符合筛选条件的日志").waitFor();
+});

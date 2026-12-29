@@ -128,6 +128,8 @@ impl Job {
                 self.pipeline = None;
                 self.instance = None;
                 out.process_issue = None;
+                out.evidence.preflight = None;
+                out.evidence.exit = Some(status.to_string());
                 out.failed |= !status.success();
                 out.exited = true;
                 out.push_line(format!("进程已退出 · {status}"));
@@ -324,6 +326,7 @@ fn perform_request(
         )
     };
     let mut next_pipeline: Option<LaunchPipeline> = None;
+    let mut preflight = !resume && op != "stop";
     let mut clear_old_pipeline = false;
     let mut waiting = None;
     let result = (|| {
@@ -374,6 +377,7 @@ fn perform_request(
                 {
                     let mut out = output.lock().unwrap();
                     out.building = true;
+                    out.evidence.begin(true);
                     out.push_line(format!("[QuickLauncher] {}", wait.message()));
                 }
                 port = target;
@@ -387,6 +391,7 @@ fn perform_request(
             }
             launch = Some((plan, target, tool_key));
         }
+        preflight = false;
         if let Some(c) = child.as_mut() {
             clear_old_pipeline = true;
             if had_pipeline {
@@ -408,6 +413,7 @@ fn perform_request(
                 let mut out = output.lock().unwrap();
                 out.stopping = false;
                 out.stop_failed = true;
+                out.evidence.preflight = None;
                 out.push_line(format!("停止失败：{e}"));
                 return Err(e);
             }
@@ -468,6 +474,8 @@ fn perform_request(
                 fresh.push_line("[QuickLauncher] 等待结束，已重新检查本地依赖".into());
             }
             fresh.building = pipeline.is_some();
+            fresh.evidence.begin(pipeline.is_some());
+            fresh.evidence.skipped = !options.build_deps;
             if let Some(settings) = maven_settings {
                 fresh.push_line(format!(
                     "JDK {}  ·  Maven {}  ·  配置 {}",
@@ -497,6 +505,14 @@ fn perform_request(
         }
         Ok(())
     })();
+    if preflight && let Err(message) = &result {
+        let mut out = output.lock().unwrap();
+        out.evidence.preflight = Some(crate::launch_diagnosis::preflight(
+            message,
+            op == "restart",
+            out.epoch,
+        ));
+    }
     let spawn_pipeline_instance = {
         let mut entries = jobs.lock().unwrap();
         let j = entries.get_mut(id).unwrap();
@@ -580,6 +596,8 @@ fn fail_wait(j: &mut Job, message: &str) {
     out.failed = true;
     out.building = false;
     out.exited = true;
+    let index = out.archive.count + out.lines.len();
+    out.evidence.record(index, message);
     out.push_line(format!("[QuickLauncher] {message}"));
 }
 
@@ -674,6 +692,8 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     out.process_issue = None;
                     out.failed = true;
                     out.exited = true;
+                    out.evidence.preflight = None;
+                    out.evidence.exit = Some(status.to_string());
                     out.push_line(format!(
                         "[QuickLauncher] 依赖构建失败（{status}），已中止启动"
                     ));
@@ -796,6 +816,7 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                 let attached = with_live_pipeline(&jobs, &id, expected_instance, |j| {
                     j.child = proc.take();
                     let mut out = output.lock().unwrap();
+                    out.evidence.begin(!is_serve);
                     if is_serve {
                         j.pipeline = None;
                         out.building = false;
@@ -828,6 +849,9 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     out.building = false;
                     out.failed = true;
                     out.exited = true;
+                    out.evidence.begin(!is_serve);
+                    let index = out.archive.count + out.lines.len();
+                    out.evidence.record(index, &e);
                     out.push_line(format!("[QuickLauncher] 启动后续阶段失败：{e}"));
                 });
                 return;

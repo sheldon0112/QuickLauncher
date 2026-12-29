@@ -8,6 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct ManagedProcess {
     child: Child,
 }
@@ -43,6 +48,10 @@ impl ManagedProcess {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_STOP.replace(false) {
+            return Err("模拟停止失败".into());
+        }
         stop_with(&mut self.child, signal)
     }
 
@@ -461,6 +470,9 @@ time.sleep(10)"#,
             .0
             .is_err()
         );
+        let blocked = crate::read_snapshot(&jobs, id).diagnosis.unwrap();
+        assert_eq!(blocked.code, "NET001");
+        assert!(blocked.line.is_none() && blocked.summary.contains(&port.to_string()));
         assert!(!aggregate.exists());
         let free = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
@@ -520,6 +532,24 @@ time.sleep(10)"#,
         assert_eq!(jobs.lock().unwrap()[id].instance, Some(instance));
         assert!(!web.join("stopping").exists());
         drop(external);
+        super::FAIL_NEXT_STOP.set(true);
+        let err = crate::process::perform_with_repo(
+            &jobs,
+            id,
+            "restart",
+            Some(instance),
+            true,
+            Some(&repo),
+            None,
+            tools,
+        )
+        .0
+        .unwrap_err();
+        assert_eq!(err, "模拟停止失败");
+        let failed = crate::read_snapshot(&jobs, id);
+        assert_eq!(failed.states[id], "停止失败");
+        assert_eq!(failed.instances[id], instance);
+        assert!(failed.diagnosis.is_none());
         assert!(
             crate::process::perform_with_repo(
                 &jobs,
@@ -901,6 +931,10 @@ esac
         start("b");
         fs::write(root.join("release"), "").unwrap();
         wait(&|| crate::read_snapshot(&jobs, "b").states["b"] == "异常");
+        assert_eq!(
+            crate::read_snapshot(&jobs, "b").diagnosis.unwrap().code,
+            "QL001"
+        );
         assert!(!root.join("b/served").exists());
         assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "install\n");
         // 三组互不相交的依赖，前两个安装进程被闸门阻塞，第三个必须等待名额。
@@ -961,7 +995,7 @@ esac
         let mvn = dir.join("bin/mvn");
         fs::write(
             &mvn,
-            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && echo 'BUILD FAILURE' && exit 1; done\ntouch served\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && echo '[ERROR] Could not find artifact demo:core:jar:1' >&2 && echo 'BUILD FAILURE' && exit 1; done\ntouch served\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
         fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
@@ -993,6 +1027,16 @@ esac
             let snap = crate::read_snapshot(&jobs, id);
             if snap.states[id] == "异常" {
                 assert!(snap.lines.iter().any(|l| l.contains("依赖构建失败")));
+                if snap.lines.iter().any(|l| l.contains("demo:core")) {
+                    let diagnosis = snap.diagnosis.unwrap();
+                    assert_eq!(diagnosis.code, "MVN002");
+                    assert_eq!(diagnosis.stage, "依赖构建");
+                    assert!(snap.lines[diagnosis.line.unwrap()].contains("demo:core"));
+                } else {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 assert!(!web.join("served").exists());
                 assert!(!web.join("target/quicklauncher-sources").exists());
                 assert!(web.join("target/quicklauncher-sources.pending").exists());
@@ -1133,6 +1177,10 @@ esac
                         .0
                         .is_err()
                     );
+                    let failed = crate::read_snapshot(&jobs, id);
+                    assert_eq!(failed.instances.get(id).copied(), inst);
+                    let report = failed.diagnosis.unwrap();
+                    assert!(report.restart && report.line.is_none());
                     assert_eq!(fs::read_to_string(aggregate).unwrap(), "active plan");
                 }
             }

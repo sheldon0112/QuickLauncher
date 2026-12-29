@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LaunchDiagnosis from "./LaunchDiagnosis.vue";
 import UpdateControl from "./UpdateControl.vue";
 import { useVirtualizer } from "@tanstack/vue-virtual";
 import { ref, shallowReactive, computed, nextTick, watch } from "vue";
@@ -17,6 +18,7 @@ import {
   RotateCw,
   Globe,
   Terminal,
+  Stethoscope,
   Trash2,
   Settings,
   Pause,
@@ -73,6 +75,10 @@ const modules = ref<Mod[]>([]),
   now = ref(Date.now()),
   showRunning = ref(false),
   lines = ref(shallowReactive<LogRow[]>([]));
+const diagnosis = ref<Snap["diagnosis"]>();
+const highlighted = ref<number>();
+let centerPending = false;
+let locating: Snap["diagnosis"];
 const history = ref(shallowReactive<LogRow[]>([]));
 function matchesLevel(row: LogRow) {
   return prefs.value!.level === "all" || row.level === "red" ||
@@ -103,6 +109,13 @@ const label = (p: string) =>
 const project = ref(localStorage.project || "河北省大众拍卖平台升级项目"),
   current = ref(""),
   query = ref("");
+const diagnosisOpen = ref(false);
+const diagnosisKey = computed(() =>
+  JSON.stringify([current.value, diagnosis.value?.epoch, diagnosis.value?.stage]),
+);
+watch(diagnosisKey, () => {
+  diagnosisOpen.value = !!diagnosis.value;
+});
 const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
 const busy = ref(new Set<string>()),
   loading = ref(false),
@@ -183,6 +196,8 @@ function rename() {
 function resetLogHistory() {
   if (menu.value?.kind === "log") menu.value = undefined;
   resetCopied();
+  centerPending = false;
+  highlighted.value = undefined;
   resetRows([]);
   logEpoch = undefined;
   logEnd = undefined;
@@ -191,6 +206,7 @@ function select(id: string) {
   if (current.value !== id) {
     closeFind();
     resetLogHistory();
+    diagnosis.value = locating = undefined;
     ++selection;
     ++request;
     current.value = id;
@@ -298,16 +314,16 @@ function settingsSaved(next: ScanSettings) {
 }
 const log = ref<HTMLElement>(),
   follow = ref(true),
-  copied = ref(false);
+  copied = ref<"log" | "diagnosis">();
 let copyTimer: number | undefined;
 function resetCopied() {
-  copied.value = false;
+  copied.value = undefined;
   if (copyTimer !== undefined) {
     clearTimeout(copyTimer);
     copyTimer = undefined;
   }
 }
-async function copyLog(text?: string) {
+async function copyLog(text?: string, kind: "log" | "diagnosis" = "log") {
   if (text !== undefined ? !text : !history.value.length) return;
   const content = text ?? history.value.map((l) => l.text).join("\n");
   const ticket = selection;
@@ -315,12 +331,9 @@ async function copyLog(text?: string) {
   try {
     await invoke("copy_text", { text: content });
     if (ticket !== selection || epoch !== logEpoch) return;
-    copied.value = true;
+    copied.value = kind;
     if (copyTimer !== undefined) clearTimeout(copyTimer);
-    copyTimer = window.setTimeout(() => {
-      copied.value = false;
-      copyTimer = undefined;
-    }, 1500);
+    copyTimer = window.setTimeout(resetCopied, 1500);
   } catch (e) {
     if (ticket === selection && epoch === logEpoch) warning.value = String(e);
   }
@@ -454,15 +467,49 @@ const spacers = computed(() => ({
   paddingBottom: Math.max(0, viewport.value.getTotalSize() - (blocks.value.at(-1)?.end ?? 0)) + "px",
 }));
 const { searching, term, findInput, hit, results, parts, centerMatch, move, openFind, closeFind } =
-  useLogSearch(lines, (row) => {
-    const offset = viewport.value.getOffsetForIndex(Math.floor(row / blockSize), "center");
-    if (offset) viewport.value.scrollToOffset(offset[0]);
-  });
+  useLogSearch(lines, revealLogRow);
+function revealLogRow(row: number) {
+  const offset = viewport.value.getOffsetForIndex(Math.floor(row / blockSize), "center");
+  if (offset) viewport.value.scrollToOffset(offset[0]);
+}
 watch(term, (value) => {
   if (!value && follow.value && log.value)
     log.value.scrollTop = log.value.scrollHeight;
 }, { flush: "post" });
-watch(() => prefs.value!.level, () => resetRows(history.value));
+function restoreFilter(levelChanged = false) {
+  locating = undefined;
+  centerPending = false;
+  if (levelChanged || highlighted.value !== undefined) {
+    highlighted.value = undefined;
+    resetRows(history.value);
+  }
+}
+function locateDiagnosis() {
+  const d = diagnosis.value;
+  if (d?.line == null) return;
+  closeFind();
+  if (logEpoch !== d.epoch || !history.value[d.line]) {
+    locating = d;
+    follow.value = true;
+    void poll();
+    return;
+  }
+  locating = undefined;
+  follow.value = false;
+  lines.value = history.value;
+  highlighted.value = history.value[d.line].id;
+  centerPending = true;
+  const row = d.line;
+  void nextTick(() => {
+    if (centerPending) revealLogRow(row);
+  });
+}
+function centerDiagnosis(el: Element | null) {
+  if (!el || !centerPending) return;
+  centerPending = false;
+  void nextTick(() => el.scrollIntoView({ block: "center" }));
+}
+watch(() => prefs.value!.level, () => restoreFilter(true));
 watch(() => [prefs.value!.wrap, prefs.value!.fontSize], () => {
   viewport.value.measure();
   if (log.value && follow.value && !term.value)
@@ -484,7 +531,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && searching.value) closeFind();
 });
 function updateFollow() {
-  if (searching.value) return;
+  if (searching.value || highlighted.value !== undefined) return;
   const el = log.value;
   if (!el || el.scrollHeight <= el.clientHeight) return;
   const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
@@ -493,6 +540,7 @@ function updateFollow() {
   if (atBottom) void poll();
 }
 function toggleFollow() {
+  restoreFilter();
   closeFind();
   follow.value = !follow.value;
   if (follow.value) {
@@ -523,10 +571,22 @@ async function poll() {
     if (Object.keys(timings.value).some((key) =>
       s.states[key] === "构建中" || s.states[key] === "启动中"))
       now.value = Date.now();
+    diagnosis.value = s.diagnosis;
+    if (locating && locating.epoch !== s.diagnosis?.epoch) locating = undefined;
+    if (highlighted.value !== undefined && logEpoch !== s.log_epoch) {
+      restoreFilter();
+      follow.value = true;
+      if (!requestedLogs) {
+        void poll();
+        return;
+      }
+    } else if (highlighted.value !== undefined && !s.diagnosis && s.states[id] !== "处理中") {
+      restoreFilter();
+    }
     if (!requestedLogs || !includeLogs.value) return;
     logWarning.value = s.log_error ?? "";
     if (s.log_reset || s.log_epoch !== logEpoch) resetLogHistory();
-    if (s.log_error) return;
+    if (s.log_error) { locating = undefined; return; }
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
     if (s.log_reset === false) {
@@ -536,6 +596,10 @@ async function poll() {
       lines.value.push(...(prefs.value!.level === "all" ? rows : rows.filter(matchesLevel)));
     } else {
       resetRows(s.lines.map(toLogRow));
+    }
+    if (locating && s.diagnosis?.line != null && logEpoch === s.diagnosis.epoch && history.value[s.diagnosis.line]) {
+      locateDiagnosis();
+      return;
     }
     await nextTick();
     const el = log.value;
@@ -573,6 +637,7 @@ async function run(op: string, id = current.value, buildDeps?: boolean) {
     );
     if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
       closeFind();
+      restoreFilter();
       resetCopied();
       follow.value = true;
     }
@@ -585,7 +650,9 @@ async function run(op: string, id = current.value, buildDeps?: boolean) {
 }
 window.addEventListener("check-update", () => void updates.value?.check(true));
 window.addEventListener("show-logs", (event) => {
-  const target = modules.value.find(m => m.id === (event as CustomEvent).detail);
+  const { detail } = event as CustomEvent<string | { id: string; diagnosis: boolean }>;
+  const id = typeof detail === "string" ? detail : detail.id;
+  const target = modules.value.find(m => m.id === id);
   dialog.value = undefined;
   menu.value = undefined;
   editing.value = false;
@@ -605,6 +672,7 @@ window.addEventListener("show-logs", (event) => {
   }
   large.value = true;
   if (current.value === target.id) {
+    if (typeof detail !== "string" && detail.diagnosis) diagnosisOpen.value = true;
     void poll();
   } else {
     select(target.id);
@@ -920,6 +988,14 @@ setInterval(() => {
               </option>
             </select>
             <button
+              title="启动诊断"
+              :aria-expanded="diagnosisOpen"
+              :class="{ blue: diagnosisOpen }"
+              @click="diagnosisOpen = !diagnosisOpen"
+            >
+              <Stethoscope />诊断
+            </button>
+            <button
               :title="`搜索日志 ${findShortcutLabel}`"
               :class="{ blue: searching }"
               @click="openFind"
@@ -935,17 +1011,35 @@ setInterval(() => {
               <Pause v-if="follow" /><ChevronsDown v-else />
             </button>
             <button
-              :title="copied ? '已复制日志' : '复制全部日志'"
+              :title="copied === 'log' ? '已复制日志' : '复制全部日志'"
               :disabled="!history.length"
-              :class="{ blue: copied }"
+              :class="{ blue: copied === 'log' }"
               @click="copyLog()"
             >
-              <Check v-if="copied" /><Copy v-else />
+              <Check v-if="copied === 'log'" /><Copy v-else />
             </button>
             <button title="清空日志" @click="run('clear')"><Trash2 /></button
             ><button title="切换大小" @click="large = !large">
               <Minimize2 v-if="large" /><Maximize2 v-else />
             </button>
+          </div>
+          <LaunchDiagnosis
+            v-if="diagnosis"
+            :key="diagnosisKey"
+            v-model:expanded="diagnosisOpen"
+            :report="diagnosis"
+            :running="states[current] === '运行中'"
+            :busy="busy.has(current) || states[current] === '处理中'"
+            :environment="!!options"
+            @locate="locateDiagnosis"
+            :copied="copied === 'diagnosis'"
+            @copy="copyLog($event, 'diagnosis')"
+            @idea="run('idea')"
+            @environment="dialog = { mode: 'edit', key: project }"
+            @retry="(build) => run(active(current) ? 'restart' : 'start', current, build)"
+          />
+          <div v-else-if="diagnosisOpen" class="diagnosis-hint" role="status">
+            暂无失败诊断。启动失败或进程意外退出时，将自动显示原因和处理建议。
           </div>
           <div v-if="searching" class="findbar">
             <input
@@ -985,7 +1079,12 @@ setInterval(() => {
                 :data-index="block.index"
                 :ref="(el) => viewport.measureElement(el as HTMLElement | null)"
               >
-                <div v-for="(line, i) in block.rows" :key="line.id" :class="prefs!.highlight && line.level">
+                <div
+                  v-for="(line, i) in block.rows"
+                  :key="line.id"
+                  :ref="line.id === highlighted ? (el) => centerDiagnosis(el as Element | null) : undefined"
+                  :class="[prefs!.highlight && line.level, { 'diagnostic-line': highlighted === line.id }]"
+                >
                   <template v-if="term"
                     ><template v-for="(part, j) in parts(block.startRow + i)" :key="j"
                       ><mark

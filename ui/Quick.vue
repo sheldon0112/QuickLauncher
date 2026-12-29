@@ -25,6 +25,7 @@ const middlePath = (m: Module) => {
   }
   return pathSegments(m.id).slice(1, -1).join("/") || project(m);
 };
+const failures = ref<Record<string, string>>({});
 const instances = ref<Snapshot["instances"]>({});
 const active = (m: Module) => Object.hasOwn(instances.value, m.id);
 const favorites = ref<string[]>([]);
@@ -50,6 +51,7 @@ function invalidate() {
   ++session;
   ready.value = false;
   items.value = [];
+  failures.value = {};
   states.value = {};
   instances.value = {};
   loadError.value = "";
@@ -76,6 +78,7 @@ async function refresh(ticket: number) {
   try {
     const s = await invoke<Snapshot>("snapshot", { id: "" });
     if (ticket !== session || busy.value) return;
+    failures.value = s.failures ?? {};
     states.value = stableRecord(states.value, s.states);
     const id = results.value[selected.value]?.id;
     if (s.catalog) {
@@ -131,7 +134,7 @@ function open() {
   input.value?.focus();
   void load(session);
 }
-async function run(m?: Module, stop = false) {
+async function run(m?: Module, action?: "stop" | "diagnosis") {
   if (
     !ready.value ||
     !m ||
@@ -139,10 +142,10 @@ async function run(m?: Module, stop = false) {
     !items.value.includes(m) ||
     !states.value[m.id] ||
     states.value[m.id] === "处理中" ||
-    (stop && !active(m))
+    (action === "stop" && !active(m))
   )
     return;
-  const op = stop ? "stop" : active(m) ? prefs.value!.runningAction : "start";
+  const op = action ?? (active(m) ? prefs.value!.runningAction : "start");
   if (op === "browser" && states.value[m.id] !== "运行中") {
     warning.value = "服务尚未就绪，暂无法打开网页";
     return;
@@ -151,7 +154,8 @@ async function run(m?: Module, stop = false) {
   busy.value = true;
   warning.value = "";
   try {
-    if (op === "logs") await invoke("show_logs", { id: m.id });
+    if (op === "diagnosis") await invoke("show_logs", { id: m.id, diagnosis: true });
+    else if (op === "logs") await invoke("show_logs", { id: m.id });
     else await invoke("action", { id: m.id, op, instance: instances.value[m.id] });
     if (ticket === session && prefs.value!.hideSuccess) await dismiss();
   } catch (e) {
@@ -218,7 +222,7 @@ setInterval(() => {
         @keydown.enter.prevent="
           !$event.isComposing &&
           !$event.repeat &&
-          run(results[selected], $event.shiftKey)
+          run(results[selected], $event.shiftKey ? 'stop' : undefined)
         "
       /><kbd>{{ shortcutLabel }}</kbd><button title="设置" @click.prevent="openSettings"><Settings /></button></div
     >
@@ -234,12 +238,11 @@ setInterval(() => {
       >
         <PanelTop />
         <div>
-          <b>{{ label(m) }} · {{ baseName(m.id) }}</b
-          ><small
-            >{{ middlePath(m) }}　:{{
-              m.port ?? "待定"
-            }}</small
-          >
+          <b>{{ label(m) }} · {{ baseName(m.id) }}</b>
+          <small class="identity">
+            <span class="parent"><bdi>{{ middlePath(m) }}</bdi></span>:{{ m.port ?? "待定" }}
+            <span v-if="failures[m.id]" class="red">· {{ failures[m.id] }}</span>
+          </small>
         </div>
         <span>{{ states[m.id] }}</span
         ><template v-if="!active(m)"><Play />启动</template>
@@ -251,20 +254,22 @@ setInterval(() => {
         {{ items.length ? "没有匹配的应用" : "正在等待主窗口扫描项目…" }}
       </p>
     </div>
-    <footer v-if="loadError || warning" class="red">
-      {{ loadError || warning }}
-    </footer>
-    <footer v-else>
-      {{
+    <footer :class="{ red: loadError || warning }">
+      <template v-if="loadError || warning">{{ loadError || warning }}</template>
+      <template v-else>{{
         busy
           ? "处理中…"
           : selected < 0
             ? "列表已更新，请重新选择"
             : "↑ ↓ 选择　 ↵ 执行　 Esc 收起"
-      }}<button
-        v-if="results[selected] && active(results[selected]!)"
+      }}</template><button
+        v-if="results[selected] && failures[results[selected]!.id]"
         @mousedown.prevent
-        @click="run(results[selected], true)"
+        @click="run(results[selected], 'diagnosis')"
+      >查看诊断</button><button
+        v-if="!loadError && !warning && results[selected] && active(results[selected]!)"
+        @mousedown.prevent
+        @click="run(results[selected], 'stop')"
       >
         <Square />停止 ⇧↵
       </button>
@@ -327,14 +332,24 @@ kbd {
   margin-right: 6px;
   color: var(--accent);
 }
-span,
+.matches button > span,
 small {
   font-size: 12px;
   color: var(--muted);
   margin: 0 8px 0 0;
 }
-small {
-  display: block;
+.identity {
+  display: flex;
+  white-space: nowrap;
+}
+.identity .red {
+  flex: none;
+  margin-left: 6px;
+}
+.identity .parent {
+  margin-right: 8px;
+  direction: rtl;
+  text-align: left;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

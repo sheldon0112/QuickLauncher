@@ -362,7 +362,14 @@ code {
   padding: 8px 24px;
   font-weight: 600;
 }
+.diagnosis-hint {
+  padding: 6px 24px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--side);
+}
 .tools select {
+  min-width: 0;
   font-size: 12px;
   font-weight: 400;
   padding: 4px 7px;
@@ -486,4 +493,8 @@ mark.current {
 .project-menu button:hover:not(:disabled) {
   background: var(--accent);
   color: white;
+}
+.output .diagnostic-line {
+  background: light-dark(#ffe2ad, #64451c);
+  box-shadow: inset 3px 0 #e69935;
 }

@@ -3,6 +3,7 @@
 mod catalog;
 mod desktop;
 mod diagnostics;
+mod launch_diagnosis;
 mod log_archive;
 mod platform;
 mod preferences;
@@ -38,6 +39,7 @@ struct Timing {
 }
 
 struct Output {
+    evidence: launch_diagnosis::Evidence,
     notified: Option<preferences::Notice>,
     exited: bool,
     epoch: u64,
@@ -58,6 +60,7 @@ struct Output {
 impl Default for Output {
     fn default() -> Self {
         Self {
+            evidence: Default::default(),
             epoch: NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             archive: Default::default(),
             lines: Vec::new(),
@@ -96,12 +99,14 @@ impl Output {
     }
 
     fn clear(&mut self) {
+        self.evidence.clear(self.failed || self.exited);
         self.archive = Default::default();
         self.lines = Vec::new();
         self.epoch = NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn mark_stopped(&mut self) {
+        self.evidence = Default::default();
         self.process_issue = None;
         self.stop_failed = false;
         self.failed = false;
@@ -168,6 +173,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::R
 const PUMP_BATCH_LIMIT: usize = 32;
 
 fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_serve: bool) {
+    let generation = output.lock().unwrap().evidence.batch;
     thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::with_capacity(512);
@@ -181,8 +187,16 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
             {
                 batch.push(platform::decode_output_line(&bytes));
             }
+            let mut candidates = [false; PUMP_BATCH_LIMIT];
+            for (flag, line) in candidates.iter_mut().zip(&batch) {
+                *flag = launch_diagnosis::relevant(line);
+            }
             let mut out = output.lock().unwrap();
-            for mut line in batch.drain(..) {
+            for (mut line, candidate) in batch.drain(..).zip(candidates) {
+                if candidate && generation == out.evidence.batch && !out.stopping {
+                    let index = out.archive.count + out.lines.len();
+                    out.evidence.record(index, &line);
+                }
                 if detect_serve {
                     if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
                         out.url = Some(format!(
@@ -191,6 +205,10 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                         ));
                     }
                     if line.contains("Starting ProtocolHandler") && !out.ready {
+                        // 就绪前的可恢复异常不能解释日后的异常退出。
+                        if !out.failed && !out.exited {
+                            out.evidence.clear(false);
+                        }
                         out.ready = true;
                         if out.ready_ms.is_none() {
                             out.ready_ms =
@@ -200,6 +218,7 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                     if (line.contains("BUILD FAILURE") || line.contains("startup failed"))
                         && !out.stopping
                     {
+                        out.evidence.preflight = None;
                         out.failed = true;
                     }
                 }
@@ -359,6 +378,10 @@ fn modules(jobs: State<'_, Jobs>) -> Vec<Module> {
 }
 #[derive(Serialize)]
 struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<launch_diagnosis::Report>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    failures: HashMap<String, &'static str>,
     log_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_error: Option<String>,
@@ -409,6 +432,8 @@ fn read_snapshot_since(
     include_logs: bool,
 ) -> Snapshot {
     let mut data = Snapshot {
+        diagnosis: None,
+        failures: HashMap::new(),
         log_more: false,
         log_error: None,
         catalog: id.is_empty().then(Vec::new),
@@ -423,6 +448,7 @@ fn read_snapshot_since(
         log_reset: None,
     };
     let mut selected = None;
+    let mut pending = Vec::new();
     for (key, j) in jobs.lock().unwrap().iter_mut() {
         j.refresh();
         let out = j.output.lock().unwrap();
@@ -451,13 +477,42 @@ fn read_snapshot_since(
         }
         let status = j.status_label(&out);
         data.states.insert(key.clone(), status.into());
-        if include_logs && key == id {
-            selected = Some(Arc::clone(&j.output));
+        if (id.is_empty() || key == id)
+            && !j.busy
+            && (!out.stopping || out.evidence.preflight.is_some())
+            && let Some(item) = out
+                .evidence
+                .snapshot(out.failed, out.exited, out.ready, out.epoch)
+        {
+            pending.push((key.clone(), item));
+        }
+        if key == id {
+            // 暂停阅读时也返回周期，便于区分实例换代和临时处理中。
+            data.log_epoch = Some(out.epoch);
+            if include_logs {
+                selected = Some(Arc::clone(&j.output));
+            }
+        }
+    }
+    // 规则匹配和摘要生成都在 Jobs 和 Output 锁外进行。
+    for (key, item) in pending {
+        let report = item.resolve();
+        if id.is_empty() {
+            data.failures.insert(key, report.title);
+        } else {
+            data.diagnosis = Some(report);
         }
     }
     // 只持有所选实例的输出锁，避免复制日志时阻塞其他服务的操作。
     if let Some(output) = selected {
         let out = output.lock().unwrap();
+        if data
+            .diagnosis
+            .as_ref()
+            .is_some_and(|d| d.epoch != out.epoch)
+        {
+            data.diagnosis = None;
+        }
         let cursor = since.filter(|_| epoch == Some(out.epoch));
         let total = out.archive.count + out.lines.len();
         let start = cursor.unwrap_or(0).min(total as u64) as usize;
@@ -911,4 +966,46 @@ fn pump_ignores_tomcat_signals_and_failure_keywords_while_building() {
             thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn diagnosis_tracks_archived_rows_paused_snapshot_and_same_named_modules() {
+    let jobs = Jobs::default();
+    let job = process::test_job("one/web", Default::default(), None);
+    let output = job.output.clone();
+    for key in ["two/web", "three/web"] {
+        jobs.lock()
+            .unwrap()
+            .insert(key.into(), process::test_job(key, Default::default(), None));
+    }
+    jobs.lock().unwrap().insert("one/web".into(), job);
+    let mut payload = String::from("[ERROR] Connection refused\nStarting ProtocolHandler\n");
+    payload.push_str(&"normal output\n".repeat(5000));
+    payload.push_str("Caused by: NoSuchMethodError\n");
+    payload.push_str(&"normal output\n".repeat(5000));
+    payload.push_str("BUILD FAILURE\n");
+    pump(std::io::Cursor::new(payload), output.clone(), true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !output.lock().unwrap().failed {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let paused = read_snapshot_since(&jobs, "one/web", None, None, false);
+    assert!(paused.lines.is_empty());
+    let d = paused.diagnosis.unwrap();
+    assert_eq!(paused.log_epoch, Some(d.epoch));
+    assert_eq!(
+        (d.code, d.line, d.stage),
+        ("JVM004", Some(5002), "运行期间")
+    );
+    let page = read_snapshot_since(&jobs, "one/web", Some(d.epoch), Some(5002), true);
+    assert_eq!(page.lines[0], "Caused by: NoSuchMethodError");
+    let quick = read_snapshot(&jobs, "");
+    assert_eq!(quick.failures.len(), 1);
+    assert_eq!(quick.failures["one/web"], d.title);
+    assert!(quick.diagnosis.is_none());
+    assert!(read_snapshot(&jobs, "two/web").diagnosis.is_none());
+    output.lock().unwrap().clear();
+    assert!(read_snapshot(&jobs, "one/web").diagnosis.is_none());
+    assert!(read_snapshot(&jobs, "").failures.is_empty());
 }
