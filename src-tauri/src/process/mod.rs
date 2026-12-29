@@ -12,7 +12,6 @@ pub use windows::ManagedProcess;
 use crate::{Job, Jobs, Output, Result, error, pump};
 use quicklauncher::{LaunchStep, toolchain::Toolchain};
 use std::{
-    collections::VecDeque,
     io,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -26,6 +25,7 @@ use std::{
 };
 
 struct Serve {
+    steps: std::vec::IntoIter<LaunchStep>,
     cmd: Command,
     port: Option<u16>,
     state: quicklauncher::BuildState,
@@ -33,7 +33,6 @@ struct Serve {
 
 #[derive(Default)]
 pub(crate) struct LaunchPipeline {
-    steps: VecDeque<LaunchStep>,
     serve: Option<Serve>,
     claim: Option<scheduler::Claim>,
     cancelled: bool,
@@ -234,6 +233,7 @@ pub fn perform(
     perform_with_state(jobs, id, op, instance, true, None, tools).0
 }
 
+#[cfg(test)]
 pub fn perform_with_state(
     jobs: &Jobs,
     id: &str,
@@ -246,6 +246,7 @@ pub fn perform_with_state(
     perform_with_repo(jobs, id, op, instance, build_deps, None, scope_root, tools)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn perform_with_repo(
     jobs: &Jobs,
@@ -257,18 +258,46 @@ pub(crate) fn perform_with_repo(
     scope_root: Option<&Path>,
     tools: impl FnOnce() -> Result<Toolchain>,
 ) -> (Result<()>, bool) {
-    let options = BuildOptions {
-        build_deps,
-        local_repo: local_repo.map(Path::to_owned),
-        scope_root: scope_root.map(Path::to_owned),
+    let scope = scope_root.map(Path::to_owned);
+    let fixed = if op == "stop" {
+        Ok(Toolchain::default())
+    } else {
+        tools()
     };
-    perform_request(jobs, id, op, instance, options, tools, None)
+    perform_with_loader(
+        jobs,
+        id,
+        op,
+        instance,
+        build_deps,
+        local_repo,
+        move |_, _| Ok((fixed.clone()?, scope.clone())),
+    )
 }
+
+type LoadTools = dyn Fn(&Path, &str) -> Result<(Toolchain, Option<PathBuf>)> + Send;
 
 struct BuildOptions {
     build_deps: bool,
     local_repo: Option<PathBuf>,
-    scope_root: Option<PathBuf>,
+    load: Box<LoadTools>,
+}
+
+pub(crate) fn perform_with_loader(
+    jobs: &Jobs,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    build_deps: bool,
+    local_repo: Option<&Path>,
+    load: impl Fn(&Path, &str) -> Result<(Toolchain, Option<PathBuf>)> + Send + 'static,
+) -> (Result<()>, bool) {
+    let options = BuildOptions {
+        build_deps,
+        local_repo: local_repo.map(Path::to_owned),
+        load: Box::new(load),
+    };
+    perform_request(jobs, id, op, instance, options, None)
 }
 
 fn perform_request(
@@ -277,7 +306,6 @@ fn perform_request(
     op: &str,
     instance: Option<u64>,
     options: BuildOptions,
-    tools: impl FnOnce() -> Result<Toolchain>,
     wait: Option<&scheduler::Wait>,
 ) -> (Result<()>, bool) {
     let closing = CLOSING.read().unwrap();
@@ -286,7 +314,7 @@ fn perform_request(
     }
     // busy 期间禁止移除或替换模块，慢操作只持有该次操作的子进程；不提前 take j.pipeline，避免预检期间误触发取消。
     let resume = wait.is_some();
-    let (path, mut child, mut output, mut port, had_pipeline) = {
+    let (path, project, mut child, mut output, mut port, had_pipeline) = {
         let mut entries = jobs.lock().unwrap();
         let Some(j) = entries.get_mut(id) else {
             return (Err("请重新扫描项目".into()), false);
@@ -319,6 +347,7 @@ fn perform_request(
         j.busy = true;
         (
             j.path.clone(),
+            j.module.project.clone(),
             j.child.take(),
             j.output.clone(),
             j.module.port,
@@ -332,8 +361,8 @@ fn perform_request(
     let result = (|| {
         let mut launch = None;
         if op != "stop" {
-            let tools = tools()?;
-            let (jdk, maven) = tools.paths().map_err(error)?;
+            // 等待期间项目环境和全局默认值都可能变化，恢复后在 Jobs 锁外重新读取。
+            let (tools, scope) = (options.load)(&path, &project)?;
             let target = quicklauncher::module_port(&path).map_err(error)?;
             if let Some(p) = target {
                 {
@@ -355,7 +384,7 @@ fn perform_request(
                 &tools,
                 options.build_deps,
                 options.local_repo.as_deref(),
-                options.scope_root.as_deref(),
+                scope.as_deref(),
                 &wait.map(scheduler::Wait::receipts).unwrap_or_default(),
             )
             .map_err(error)?;
@@ -366,7 +395,11 @@ fn perform_request(
                     plan.prep.len()
                 ));
             }
-            let tool_key = (jdk, maven, plan.maven_settings.clone());
+            let tool_key = (
+                plan.jdk.clone(),
+                plan.maven.clone(),
+                plan.maven_settings.clone(),
+            );
             if let Some(wait) = scheduler::reserve(jobs, id, &plan, &tool_key, wait)? {
                 if op == "restart" {
                     return Err("正在构建共享依赖或名额已满，原服务保持运行，请稍后重试".into());
@@ -381,7 +414,7 @@ fn perform_request(
                     out.push_line(format!("[QuickLauncher] {}", wait.message()));
                 }
                 port = target;
-                waiting = Some((wait, tools, options));
+                waiting = Some((wait, options));
                 next_pipeline = Some(LaunchPipeline::default());
                 return Ok(());
             }
@@ -445,26 +478,26 @@ fn perform_request(
                 check_port(p, None)?;
             }
             plan.prepare().map_err(error)?;
-            let mut prep = VecDeque::from(plan.prep);
-            let (first_cmd, first_label, summary, pipeline) = if let Some(first) = prep.pop_front()
-            {
-                (
-                    first.command,
-                    Some(first.label),
-                    plan.summary,
-                    Some(LaunchPipeline {
-                        steps: prep,
-                        serve: Some(Serve {
-                            state: plan.state,
-                            cmd: plan.serve,
-                            port: target,
+            let mut prep = plan.prep.into_iter();
+            let (first_cmd, first_label, summary, pipeline) =
+                if let Some((label, command)) = plan.state.next_install(&mut prep) {
+                    (
+                        command,
+                        Some(label),
+                        plan.summary,
+                        Some(LaunchPipeline {
+                            serve: Some(Serve {
+                                steps: prep,
+                                state: plan.state,
+                                cmd: plan.serve,
+                                port: target,
+                            }),
+                            ..Default::default()
                         }),
-                        ..Default::default()
-                    }),
-                )
-            } else {
-                (plan.serve, None, plan.summary, None)
-            };
+                    )
+                } else {
+                    (plan.serve, None, plan.summary, None)
+                };
             let (proc, stdout, stderr) = ManagedProcess::spawn_piped(first_cmd)?;
             if !resume {
                 output = Arc::new(Mutex::new(Output::new_started()));
@@ -559,9 +592,9 @@ fn start_pipeline(
     jobs_bg: Jobs,
     id_bg: String,
     expected_instance: u64,
-    waiting: Option<(scheduler::Wait, Toolchain, BuildOptions)>,
+    waiting: Option<(scheduler::Wait, BuildOptions)>,
 ) {
-    let Some((wait, tools, options)) = waiting else {
+    let Some((wait, options)) = waiting else {
         return advance_pipeline(jobs_bg, id_bg, expected_instance);
     };
     loop {
@@ -584,7 +617,6 @@ fn start_pipeline(
         "start",
         Some(expected_instance),
         options,
-        || Ok(tools),
         Some(&wait),
     );
 }
@@ -670,18 +702,7 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     // 避免过渡窗口内 refresh() 误收割旧进程或前端状态闪烁。
                     j.child = None;
                     let pipeline = j.pipeline.as_mut().unwrap();
-                    let step = pipeline.steps.pop_front();
-                    let serve = if step.is_none()
-                        || pipeline
-                            .serve
-                            .as_ref()
-                            .is_some_and(|s| s.state.can_check_reuse())
-                    {
-                        pipeline.serve.take()
-                    } else {
-                        None
-                    };
-                    (step, j.output.clone(), serve)
+                    (j.output.clone(), pipeline.serve.take())
                 }
                 Ok(ProcessState::ExitedClean(status)) => {
                     j.child = None;
@@ -727,49 +748,35 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
             }
         };
 
-        let (mut step, output, check) = next_step;
+        let (output, Some(mut target)) = next_step else {
+            return;
+        };
         output.lock().unwrap().push_line(format!(
             "[QuickLauncher] 安装批次 {batch_number} 完成，耗时 {} ms",
             batch_started.elapsed().as_millis()
         ));
         batch_number += 1;
-        let mut serve = check;
-        if step.is_some()
-            && let Some(mut target) = serve.take()
-        {
-            let reused = target.state.reuse_after_first_install();
-            if reused > 0 {
-                output.lock().unwrap().push_line(format!(
-                    "[QuickLauncher] 公共模块编译接口未变，复用 {reused} 个下游模块"
-                ));
-                let Some(next) = with_live_pipeline(&jobs, &id, expected_instance, |j| {
-                    let steps = &mut j.pipeline.as_mut().unwrap().steps;
-                    if let Some(first) = step.take() {
-                        steps.push_front(first);
-                    }
-                    steps.retain_mut(|s| s.retain_pending(&target.state));
-                    steps.pop_front()
-                }) else {
-                    return;
-                };
-                step = next;
-            }
-            if step.is_none() {
-                serve = Some(target);
-            } else if with_live_pipeline(&jobs, &id, expected_instance, |j| {
-                j.pipeline.as_mut().unwrap().serve = Some(target);
-            })
-            .is_none()
-            {
-                return;
-            }
+        let reused = target.state.reuse_after_first_install();
+        if reused > 0 {
+            output.lock().unwrap().push_line(format!(
+                "[QuickLauncher] 公共模块编译接口未变，复用 {reused} 个下游模块"
+            ));
         }
-        let (is_serve, label, cmd, preflight) = match step {
-            Some(s) => (false, Some(s.label), s.command, Ok(())),
-            None => {
-                let Some(Serve { cmd, port, state }) = serve else {
+        let (is_serve, label, cmd, preflight) = match target.state.next_install(&mut target.steps) {
+            Some((label, cmd)) => {
+                if with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                    j.pipeline.as_mut().unwrap().serve = Some(target);
+                })
+                .is_none()
+                {
                     return;
-                };
+                }
+                (false, Some(label), cmd, Ok(()))
+            }
+            None => {
+                let Serve {
+                    cmd, port, state, ..
+                } = target;
                 if with_live_pipeline(&jobs, &id, expected_instance, |_| ()).is_none() {
                     return;
                 }

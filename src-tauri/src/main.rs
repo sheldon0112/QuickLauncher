@@ -487,10 +487,11 @@ fn read_snapshot_since(
             pending.push((key.clone(), item));
         }
         if key == id {
-            // 暂停阅读时也返回周期，便于区分实例换代和临时处理中。
-            data.log_epoch = Some(out.epoch);
             if include_logs {
                 selected = Some(Arc::clone(&j.output));
+            } else {
+                // 暂停阅读时也返回周期，便于区分实例换代和临时处理中。
+                data.log_epoch = Some(out.epoch);
             }
         }
     }
@@ -557,36 +558,20 @@ pub(crate) fn run_job_action(
 ) -> Result<()> {
     let jobs = app.state::<Jobs>();
     let should_build = build_deps.unwrap_or_else(|| preferences::current(app).auto_build_deps);
-    let loaded = if op != "stop" {
-        let target = jobs
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|j| (j.path.clone(), j.module.project.clone()));
-        target.map(|(path, project)| (path, project, projects::load_for(app)))
-    } else {
-        None
-    };
-    let scope_root = loaded.as_ref().and_then(|(path, _, res)| {
-        let root = quicklauncher::desktop_root().ok()?;
-        res.as_ref().ok()?.project_scope(&root, path)
-    });
-    let (result, attempted) = process::perform_with_state(
+    let handle = app.clone();
+    let (result, attempted) = process::perform_with_loader(
         &jobs,
         id,
         op,
         instance,
         should_build,
-        scope_root.as_deref(),
-        move || {
-            let (_, project, res) = loaded.ok_or("请重新扫描项目")?;
-            let defaults = preferences::current(app).default_tools();
-            Ok(res?
-                .tools()
-                .get(&project)
-                .cloned()
-                .unwrap_or_default()
-                .with_defaults(&defaults))
+        None,
+        move |path, project| {
+            let data = projects::load_for(&handle)?;
+            let scope = data.project_scope(&quicklauncher::desktop_root().map_err(error)?, path);
+            let defaults = preferences::current(&handle).default_tools();
+            let tools = data.tools_for(project, &defaults);
+            Ok((tools, scope))
         },
     );
     if op != "stop" && attempted && result.is_err() {

@@ -124,6 +124,13 @@ impl Projects {
     pub fn tools(&self) -> &BTreeMap<String, Toolchain> {
         &self.tools
     }
+    pub fn tools_for(&self, project: &str, defaults: &Toolchain) -> Toolchain {
+        self.tools
+            .get(project)
+            .cloned()
+            .unwrap_or_default()
+            .with_defaults(defaults)
+    }
     pub fn idea_path(&self) -> Option<PathBuf> {
         self.idea_path.clone()
     }
@@ -220,9 +227,6 @@ impl Projects {
                 }
                 let canon = quicklauncher::canonicalize_clean(&path)
                     .map_err(|_| format!("未找到 Maven 配置文件 {}", path.display()))?;
-                if !quicklauncher::toolchain::has_maven_settings(&canon) {
-                    return Err(format!("未找到 Maven 配置文件 {}", path.display()));
-                }
                 Some(canon)
             }
             _ => None,
@@ -488,6 +492,17 @@ fn tool_selection_is_scoped_and_resettable() {
     assert!(data.set_tools("河北", bad_settings).is_err());
 
     let settings = dir.join("settings_cqs.xml");
+    fs::write(&settings, "<settings>").unwrap();
+    assert!(
+        data.set_tools(
+            "河北",
+            Toolchain {
+                maven_settings: Some(settings.clone()),
+                ..tools.clone()
+            }
+        )
+        .is_err()
+    );
     fs::write(&settings, "<settings/>").unwrap();
     let settings_canon = quicklauncher::canonicalize_clean(&settings).unwrap();
     let tools = Toolchain {

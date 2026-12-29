@@ -4,15 +4,62 @@ mod reactor;
 pub mod toolchain;
 pub use path::{atomic_write, canonicalize_clean, user_home};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 pub use toolchain::discover_idea_maven_settings;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// 进程级路径索引有界缓存：按路径去重、最近写入优先，并同时受条目数和字节预算限制。
+pub(crate) struct BoundedCache<V> {
+    entries: Mutex<VecDeque<(PathBuf, usize, V)>>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<V> BoundedCache<V> {
+    pub(crate) const fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::new()),
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn get<T>(&self, path: &Path, map: impl FnOnce(&V) -> Option<T>) -> Option<T> {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .iter()
+            .find(|(p, _, _)| p.as_os_str() == path.as_os_str())
+            .and_then(|(_, _, value)| map(value))
+    }
+
+    pub(crate) fn insert(&self, path: PathBuf, size: usize, value: V) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|(p, _, _)| p.as_os_str() != path.as_os_str());
+        entries.push_front((path, size, value));
+        let mut budget = self.max_bytes;
+        let keep = entries
+            .iter()
+            .take(self.max_entries)
+            .take_while(|(_, bytes, _)| {
+                let Some(left) = budget.checked_sub(*bytes) else {
+                    return false;
+                };
+                budget = left;
+                true
+            })
+            .count();
+        entries.truncate(keep);
+    }
+}
 
 /// 最大目录探测深度（root 为 0，一级项目为 1，最多支持到 4 层嵌套项目目录）。
 const MAX_SCAN_DEPTH: usize = 4;
@@ -70,14 +117,6 @@ fn is_pruned_dir(name: &str, depth: usize) -> bool {
         )
 }
 
-fn configurations(input: impl BufRead) -> Result<Vec<String>> {
-    Ok(toolchain::parse_idea_xml(input)?
-        .run_configs
-        .into_iter()
-        .map(|cfg| cfg.working_dir)
-        .collect())
-}
-
 pub fn scan(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let (paths, warnings) = discover(root);
     for warning in warnings {
@@ -122,10 +161,7 @@ fn read_config_file(
     paths: &mut BTreeSet<PathBuf>,
     warnings: &mut Vec<Diagnostic>,
 ) {
-    let dirs = match File::open(xml_path)
-        .map_err(Into::into)
-        .and_then(|file| configurations(BufReader::with_capacity(64 * 1024, file)))
-    {
+    let parsed = match toolchain::read_idea_file(xml_path) {
         Ok(d) => d,
         Err(e) => {
             warnings.push(Diagnostic::new(xml_path, "IDEA 配置读取失败", e));
@@ -133,9 +169,9 @@ fn read_config_file(
         }
     };
     let home = user_home().ok();
-    for dir in dirs {
-        let path = toolchain::expand_idea_path(&dir, project, home.as_deref())
-            .unwrap_or_else(|| project.join(&dir));
+    for cfg in &parsed.run_configs {
+        let path = toolchain::expand_idea_path(&cfg.working_dir, project, home.as_deref())
+            .unwrap_or_else(|| project.join(&cfg.working_dir));
         match canonicalize_clean(&path) {
             Ok(dir) if !visible(&dir) => continue,
             Ok(dir) if !dir.starts_with(root) => warnings.push(Diagnostic::new(
@@ -159,46 +195,6 @@ fn read_config_file(
     }
 }
 
-fn inspect_config_dir(
-    dir: &Path,
-    project: &Path,
-    root: &Path,
-    visible: &(impl Fn(&Path) -> bool + Sync),
-    paths: &mut BTreeSet<PathBuf>,
-    warnings: &mut Vec<Diagnostic>,
-    is_cancelled: &(impl Fn() -> bool + Sync),
-) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            if visible(dir) {
-                warnings.push(Diagnostic::new(dir, "目录读取失败", e));
-            }
-            return;
-        }
-    };
-    for item in entries {
-        if is_cancelled() {
-            return;
-        }
-        let entry = match item {
-            Ok(e) => e,
-            Err(e) => {
-                if visible(dir) {
-                    warnings.push(Diagnostic::new(dir, "目录读取失败", e));
-                }
-                continue;
-            }
-        };
-        let p = entry.path();
-        if entry.file_type().is_ok_and(|ft| ft.is_file())
-            && p.extension().is_some_and(|s| s == "xml")
-        {
-            read_config_file(&p, project, root, visible, paths, warnings);
-        }
-    }
-}
-
 fn inspect_project_dir(
     project: &Path,
     root: &Path,
@@ -210,42 +206,16 @@ fn inspect_project_dir(
     if is_cancelled() {
         return;
     }
-    let idea_dir = project.join(".idea");
-    if idea_dir.is_dir() {
-        let workspace = idea_dir.join("workspace.xml");
-        if workspace.is_file() {
-            read_config_file(&workspace, project, root, visible, paths, warnings);
+    let files = toolchain::idea_config_files(project, false, is_cancelled, |dir, e| {
+        if visible(dir) {
+            warnings.push(Diagnostic::new(dir, "目录读取失败", e));
         }
+    });
+    for file in files {
         if is_cancelled() {
             return;
         }
-        let run_configs = idea_dir.join("runConfigurations");
-        if run_configs.is_dir() {
-            inspect_config_dir(
-                &run_configs,
-                project,
-                root,
-                visible,
-                paths,
-                warnings,
-                is_cancelled,
-            );
-        }
-    }
-    if is_cancelled() {
-        return;
-    }
-    let dot_run = project.join(".run");
-    if dot_run.is_dir() {
-        inspect_config_dir(
-            &dot_run,
-            project,
-            root,
-            visible,
-            paths,
-            warnings,
-            is_cancelled,
-        );
+        read_config_file(&file, project, root, visible, paths, warnings);
     }
 }
 
@@ -418,43 +388,87 @@ pub(crate) fn home() -> Result<PathBuf> {
 pub fn root() -> Result<PathBuf> {
     Ok(canonicalize_clean(&home()?.join("epoint_project_jy"))?)
 }
-pub struct LaunchStep {
-    pub label: String,
-    pub command: Command,
-    selection: Option<(Command, Vec<reactor::PendingModule>)>,
+enum StepKind {
+    Ready(String, Command),
+    Deferred {
+        command: Command,
+        batch: Vec<reactor::PendingModule>,
+        parallel: bool,
+    },
+}
+
+pub struct LaunchStep(StepKind);
+
+fn jar_step(
+    mut command: Command,
+    batch: &[reactor::PendingModule],
+    parallel: bool,
+) -> (String, Command) {
+    let item = &batch[0];
+    let mut label = if item.can_batch {
+        command.arg("-pl").arg(module_selector(batch));
+        format!("构建安装 {} 个本地子模块", batch.len())
+    } else {
+        command.arg("-N");
+        format!("构建安装本地子模块 {}", item.artifact_id)
+    };
+    command
+        .args(item.clean.then_some("clean"))
+        .args(["install", "-Dmaven.test.skip=true"]);
+    if parallel && parallel_batch(batch) {
+        command.args(["-T", "2"]);
+        label.push_str("（2 线程）");
+    }
+    (label, command)
 }
 
 impl LaunchStep {
-    // 仅在 ABI 命中后调用。聚合 POM 保持不变，按剩余目标收窄 -pl。
-    pub fn retain_pending(&mut self, state: &BuildState) -> bool {
-        let Some((mut command, mut members)) = self.selection.take() else {
-            return true;
-        };
-        let count = members.len();
-        members.retain(|m| !state.skipped.contains(&m.dir));
-        if members.is_empty() {
-            return false;
+    fn ready(label: String, command: Command) -> Self {
+        Self(StepKind::Ready(label, command))
+    }
+
+    fn jar(command: Command, batch: &[reactor::PendingModule], parallel: bool) -> Self {
+        let (label, command) = jar_step(command, batch, parallel);
+        Self::ready(label, command)
+    }
+
+    // 可能被 ABI 复用的批次保留基础命令和成员，执行前按剩余模块生成目标参数。
+    pub(crate) fn deferred_jar(
+        command: Command,
+        batch: &[reactor::PendingModule],
+        parallel: bool,
+    ) -> Self {
+        Self(StepKind::Deferred {
+            command,
+            batch: batch.to_vec(),
+            parallel,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command(&self) -> &Command {
+        match &self.0 {
+            StepKind::Ready(_, command) | StepKind::Deferred { command, .. } => command,
         }
-        if members.len() != count {
-            // 只替换选择器，保留原命令的工具链、目录、目标与附加参数。
-            if let Some(dir) = self.command.get_current_dir() {
-                command.current_dir(dir);
+    }
+}
+
+impl BuildState {
+    pub fn next_install(
+        &self,
+        steps: &mut impl Iterator<Item = LaunchStep>,
+    ) -> Option<(String, Command)> {
+        steps.find_map(|step| match step.0 {
+            StepKind::Ready(label, command) => Some((label, command)),
+            StepKind::Deferred {
+                command,
+                mut batch,
+                parallel,
+            } => {
+                batch.retain(|m| !self.skipped.contains(&m.dir));
+                (!batch.is_empty()).then(|| jar_step(command, &batch, parallel))
             }
-            let mut args = self.command.get_args();
-            while let Some(arg) = args.next() {
-                command.arg(arg);
-                if arg == "-pl" {
-                    args.next();
-                    command.arg(module_selector(&members));
-                }
-            }
-            self.command = command;
-            self.label = format!("构建安装 {} 个本地子模块", members.len());
-            if self.command.get_args().any(|arg| arg == "-T") {
-                self.label.push_str("（2 线程）");
-            }
-        }
-        true
+        })
     }
 }
 
@@ -466,6 +480,8 @@ pub struct LaunchPlan {
     pub prep: Vec<LaunchStep>,
     pub serve: Command,
     pub summary: Vec<String>,
+    pub jdk: PathBuf,
+    pub maven: PathBuf,
     pub maven_settings: Option<PathBuf>,
 }
 
@@ -615,14 +631,12 @@ fn parallel_batch(batch: &[reactor::PendingModule]) -> bool {
             .any(|pair| pair[0].parallel_layer == pair[1].parallel_layer)
 }
 
-fn parallel_maven(tools: &toolchain::Toolchain) -> bool {
+fn parallel_maven(maven: &Path) -> bool {
     if !std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
         return false;
     }
-    tools.paths().is_ok_and(|(_, maven)| {
-        let version = toolchain::maven_version(&maven);
-        version.starts_with("3.8.") || version.starts_with("3.9.")
-    })
+    let version = toolchain::maven_version(maven);
+    version.starts_with("3.8.") || version.starts_with("3.9.")
 }
 
 pub fn module_plan_with_options(
@@ -656,7 +670,8 @@ pub fn module_plan_after_wait(
     let mut invalid = None;
     let effective = tools.resolve_idea_settings(path, scope_root, &mut invalid);
     let tools = &effective;
-    let mut serve = tools.command()?;
+    let (resolved, repo, mut settings) = tools.prepare_launch()?;
+    let mut serve = resolved.command();
     serve.current_dir(path);
     serve.arg("tomcat7:run");
 
@@ -677,11 +692,13 @@ pub fn module_plan_after_wait(
             prep: Vec::new(),
             serve,
             summary,
+            jdk: resolved.jdk().to_path_buf(),
+            maven: resolved.maven().to_path_buf(),
             maven_settings: tools.maven_settings.clone(),
         });
     }
 
-    let (repo, settings) = tools.build_settings()?;
+    settings.track_jdk(resolved.jdk().to_path_buf())?;
     let local_repo = local_repo_override.unwrap_or(&repo);
     let mut deps = reactor::plan_with_receipts(path, local_repo, scope_root, receipts, settings)?;
     if deps.cache_hit {
@@ -705,6 +722,8 @@ pub fn module_plan_after_wait(
             prep: Vec::new(),
             serve,
             summary,
+            jdk: resolved.jdk().to_path_buf(),
+            maven: resolved.maven().to_path_buf(),
             maven_settings: tools.maven_settings.clone(),
         });
     }
@@ -726,30 +745,28 @@ pub fn module_plan_after_wait(
                 let agg_id = format!("quicklauncher-poms-{layer_idx}");
                 let (agg, xml) = reactor::render_aggregator(path, &agg_name, &agg_id, &batchable)?;
                 aggregates.push((agg.clone(), xml));
-                let mut cmd = tools.command()?;
+                let mut cmd = resolved.command();
                 cmd.current_dir(path)
                     .arg("-f")
                     .arg(agg)
                     .arg("-pl")
                     .arg(module_selector(&batchable))
                     .arg("install");
-                prep.push(LaunchStep {
-                    selection: None,
-                    label: format!("批量安装 {} 个父 POM / BOM", batchable.len()),
-                    command: cmd,
-                });
+                prep.push(LaunchStep::ready(
+                    format!("批量安装 {} 个父 POM / BOM", batchable.len()),
+                    cmd,
+                ));
             }
             for item in single {
-                let mut cmd = tools.command()?;
+                let mut cmd = resolved.command();
                 cmd.current_dir(&item.dir)
                     .arg("-f")
                     .arg(item.dir.join("pom.xml"))
                     .args(["-N", "install"]);
-                prep.push(LaunchStep {
-                    selection: None,
-                    label: format!("安装父 POM {}", item.artifact_id),
-                    command: cmd,
-                });
+                prep.push(LaunchStep::ready(
+                    format!("安装父 POM {}", item.artifact_id),
+                    cmd,
+                ));
             }
         }
     }
@@ -760,8 +777,8 @@ pub fn module_plan_after_wait(
             deps.jars.len(),
             format_pending_list(&deps.jars)
         ));
-        let parallel =
-            deps.jars.iter().any(|item| item.parallel_layer.is_some()) && parallel_maven(tools);
+        let parallel = deps.jars.iter().any(|item| item.parallel_layer.is_some())
+            && parallel_maven(resolved.maven());
         // 拆步时仅合并拓扑序中相邻的可聚合模块，避免先安装下游。
         let batches = deps
             .jars
@@ -770,54 +787,29 @@ pub fn module_plan_after_wait(
             if index == 0 {
                 deps.state.confirm_first_batch(batch);
             }
-            let selection = if index > 0 && deps.state.can_check_reuse() {
-                Some((tools.base_command()?, batch.to_vec()))
-            } else {
-                None
-            };
+            let mut cmd = resolved.command();
             let item = &batch[0];
-            if !item.can_batch {
-                let mut cmd = tools.command()?;
+            if item.can_batch {
+                let name = if index == 0 {
+                    "quicklauncher-deps".to_string()
+                } else {
+                    format!("quicklauncher-deps-{index}")
+                };
+                let (agg, xml) =
+                    reactor::render_aggregator(path, &format!("{name}.xml"), &name, batch)?;
+                cmd.current_dir(path).arg("-f").arg(&agg);
+                aggregates.push((agg, xml));
+            } else {
                 cmd.current_dir(&item.dir)
                     .arg("-f")
-                    .arg(item.dir.join("pom.xml"))
-                    .arg("-N")
-                    .args(item.clean.then_some("clean"))
-                    .args(["install", "-Dmaven.test.skip=true"]);
-                prep.push(LaunchStep {
-                    selection,
-                    label: format!("构建安装本地子模块 {}", item.artifact_id),
-                    command: cmd,
-                });
-                continue;
+                    .arg(item.dir.join("pom.xml"));
             }
-            let name = if index == 0 {
-                "quicklauncher-deps".to_string()
+            let step = if index > 0 && deps.state.can_check_reuse() {
+                LaunchStep::deferred_jar(cmd, batch, parallel)
             } else {
-                format!("quicklauncher-deps-{index}")
+                LaunchStep::jar(cmd, batch, parallel)
             };
-            let (agg, xml) =
-                reactor::render_aggregator(path, &format!("{name}.xml"), &name, batch)?;
-            aggregates.push((agg.clone(), xml));
-            let mut cmd = tools.command()?;
-            cmd.current_dir(path)
-                .arg("-f")
-                .arg(agg)
-                .arg("-pl")
-                .arg(module_selector(batch))
-                .args(item.clean.then_some("clean"))
-                .args(["install", "-Dmaven.test.skip=true"]);
-            let parallel_batch = parallel && parallel_batch(batch);
-            let mut label = format!("构建安装 {} 个本地子模块", batch.len());
-            if parallel_batch {
-                cmd.args(["-T", "2"]);
-                label.push_str("（2 线程）");
-            }
-            prep.push(LaunchStep {
-                selection,
-                label,
-                command: cmd,
-            });
+            prep.push(step);
         }
     }
 
@@ -827,6 +819,8 @@ pub fn module_plan_after_wait(
         prep,
         serve,
         summary,
+        jdk: resolved.jdk().to_path_buf(),
+        maven: resolved.maven().to_path_buf(),
         maven_settings: tools.maven_settings.clone(),
     })
 }
@@ -839,10 +833,15 @@ fn only_maven_tomcat_goals() {
  <configuration type="MavenRunConfiguration"><option name="workingDirPath" value="other"/><option name="goals"><list><option value="install"/></list></option></configuration>
  </component>"#;
     assert_eq!(
-        configurations(xml.as_bytes()).unwrap(),
+        toolchain::parse_idea_xml(xml.as_bytes())
+            .unwrap()
+            .run_configs
+            .into_iter()
+            .map(|cfg| cfg.working_dir)
+            .collect::<Vec<_>>(),
         ["$PROJECT_DIR$/河北&测试/TPFrame"]
     );
-    assert!(configurations("<component><configuration>".as_bytes()).is_err());
+    assert!(toolchain::parse_idea_xml("<component><configuration>".as_bytes()).is_err());
     assert_eq!(
         toolchain::expand_idea_path(
             "$USER_HOME$/work/app",
@@ -1004,7 +1003,7 @@ fn module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga() -> R
     // 预期：bom-a + bom-b 合并 1 步批量 -pl；nested-bom + dup-v1 + dup-v2 各自独立 1 步 -N install，共 4 步。
     assert_eq!(plan.prep.len(), 4);
     let batch_args: Vec<String> = plan.prep[0]
-        .command
+        .command()
         .get_args()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
@@ -1012,7 +1011,7 @@ fn module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga() -> R
     assert!(batch_args.iter().any(|a| a == "g:bom-a,g:bom-b"));
     for step in &plan.prep[1..] {
         let args: Vec<String> = step
-            .command
+            .command()
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -1138,7 +1137,7 @@ fn module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregato
     assert_eq!(plan.prep.len(), 5);
     for step in &plan.prep[..2] {
         let args: Vec<String> = step
-            .command
+            .command()
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -1146,16 +1145,16 @@ fn module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregato
         assert!(!args.iter().any(|a| a == "-pl"));
     }
     assert_eq!(
-        plan.prep[3].command.get_current_dir(),
+        plan.prep[3].command().get_current_dir(),
         Some(dup_jar_v2.as_path())
     );
     assert_eq!(
-        plan.prep[4].command.get_current_dir(),
+        plan.prep[4].command().get_current_dir(),
         Some(dup_jar_v1.as_path())
     );
     for step in &plan.prep[3..] {
         let args: Vec<String> = step
-            .command
+            .command()
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
@@ -1164,7 +1163,7 @@ fn module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregato
         assert!(args.iter().any(|a| a == "-Dmaven.test.skip=true"));
     }
     let agg_args: Vec<String> = plan.prep[2]
-        .command
+        .command()
         .get_args()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
@@ -1273,7 +1272,7 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
     );
     assert_eq!(plan.prep.len(), 1);
     let prep_args: Vec<_> = plan.prep[0]
-        .command
+        .command()
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -1294,6 +1293,37 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
     first.state.finish()?;
     let replan = |t| module_plan_with_options(&web, t, true, None, Some(&proj));
     assert!(replan(&base_tools)?.prep.is_empty());
+    // 仓库及 Maven 配置不变时，切换 JDK 仍须清理旧字节码。
+    let jdk = root.join("other-jdk");
+    fs::create_dir_all(jdk.join("bin"))?;
+    for exe in [
+        toolchain::java_bin(&tools_dir),
+        toolchain::javac_bin(&tools_dir),
+    ] {
+        fs::copy(&exe, jdk.join("bin").join(exe.file_name().unwrap()))?;
+    }
+    let other = toolchain::Toolchain {
+        jdk: Some(jdk),
+        ..base_tools.clone()
+    };
+    let mut switched = replan(&other)?;
+    assert_eq!(switched.prep.len(), 1);
+    assert!(switched.prep[0].command().get_args().any(|a| a == "clean"));
+    let mut stale_jdk = replan(&base_tools)?;
+    fs::write(tools_dir.join("release"), "JAVA_VERSION=17")?;
+    assert!(stale_jdk.prepare().is_err());
+    assert_eq!(replan(&base_tools)?.prep.len(), 1);
+    fs::remove_file(tools_dir.join("release"))?;
+    assert!(replan(&base_tools)?.prep.is_empty());
+    switched.prepare()?;
+    fs::write(&installed, "rebuilt with other JDK")?;
+    switched.state.finish()?;
+    assert!(replan(&other)?.prep.is_empty());
+    let mut restored = replan(&base_tools)?;
+    assert_eq!(restored.prep.len(), 1);
+    restored.prepare()?;
+    fs::write(&installed, "first")?;
+    restored.state.finish()?;
     let alternate = root.join("alternate.xml");
     fs::copy(&settings_idea, &alternate)?;
     let alternate_tools = toolchain::Toolchain {
@@ -1388,47 +1418,34 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
         .collect();
     assert_eq!(skip_args, ["tomcat7:run"]);
 
-    // 4. retain_pending 裁剪混合批次时，-s 参数不重复且保持指向目标配置文件
-    let mut dummy_state = BuildState::default();
-    dummy_state.skipped.insert(proj.join("lib-a"));
-    let mut step_cmd = manual_tools.command()?;
-    step_cmd.current_dir(&web).args([
-        "-f",
-        "target/quicklauncher-deps.xml",
-        "-pl",
-        "g:lib-a,g:lib-b",
-        "install",
-    ]);
-    let mut step = LaunchStep {
-        label: "构建安装 2 个本地子模块".into(),
-        command: step_cmd,
-        selection: Some((
-            manual_tools.base_command()?,
-            vec![
-                reactor::PendingModule {
-                    group_id: "g".into(),
-                    artifact_id: "lib-a".into(),
-                    dir: proj.join("lib-a"),
-                    reason: reactor::BuildReason::Outdated,
-                    can_batch: true,
-                    clean: true,
-                    parallel_layer: None,
-                },
-                reactor::PendingModule {
-                    group_id: "g".into(),
-                    artifact_id: "lib-b".into(),
-                    dir: proj.join("lib-b"),
-                    reason: reactor::BuildReason::Outdated,
-                    can_batch: true,
-                    clean: true,
-                    parallel_layer: None,
-                },
-            ],
-        )),
+    // 4. 跳过整批后收窄混合批次，保留环境、目录、-s 和构建目标。
+    let mut state = BuildState::default();
+    state.skipped.insert(proj.join("lib-a"));
+    let members = ["lib-a", "lib-b", "lib-c"].map(|name| reactor::PendingModule {
+        group_id: "g".into(),
+        artifact_id: name.into(),
+        dir: proj.join(name),
+        reason: reactor::BuildReason::Outdated,
+        can_batch: true,
+        clean: true,
+        parallel_layer: Some(0),
+    });
+    let step = |batch: &[reactor::PendingModule]| -> Result<LaunchStep> {
+        let mut cmd = manual_tools.command()?;
+        cmd.current_dir(&web)
+            .args(["-f", "target/quicklauncher-deps.xml"]);
+        Ok(LaunchStep::deferred_jar(cmd, batch, true))
     };
-    assert!(step.retain_pending(&dummy_state));
-    let retained_args: Vec<_> = step
-        .command
+    let mut steps = [step(&members[..1])?, step(&members[..2])?, step(&members)?].into_iter();
+    let (label, command) = state.next_install(&mut steps).unwrap();
+    assert_eq!(label, "构建安装 1 个本地子模块");
+    assert_eq!(command.get_current_dir(), Some(web.as_path()));
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "JAVA_HOME" && v == Some(tools_dir.as_os_str()))
+    );
+    let retained_args: Vec<_> = command
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -1438,6 +1455,23 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
             .windows(2)
             .any(|w| w == ["-s", settings_manual.to_str().unwrap()])
     );
-    assert!(retained_args.windows(2).any(|w| w == ["-pl", "g:lib-b"]));
+    assert_eq!(
+        &retained_args[2..],
+        [
+            "-f",
+            "target/quicklauncher-deps.xml",
+            "-pl",
+            "g:lib-b",
+            "clean",
+            "install",
+            "-Dmaven.test.skip=true"
+        ]
+    );
+    let (label, parallel) = state.next_install(&mut steps).unwrap();
+    assert!(label.contains("2 线程"));
+    let args: Vec<_> = parallel.get_args().collect();
+    assert!(args.windows(2).any(|w| w == ["-pl", "g:lib-b,g:lib-c"]));
+    assert_eq!(&args[args.len() - 2..], ["-T", "2"]);
+    assert!(state.next_install(&mut steps).is_none());
     Ok(())
 }

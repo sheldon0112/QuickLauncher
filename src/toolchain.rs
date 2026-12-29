@@ -340,19 +340,40 @@ impl Toolchain {
     }
 
     pub fn local_repository(&self) -> Result<PathBuf> {
-        Ok(self.build_settings()?.0)
+        let (_, maven) = self.paths()?;
+        Ok(BuildSettings::read(&user_home()?, Some(&maven), self.maven_settings.as_deref())?.0)
     }
 
-    pub(crate) fn build_settings(&self) -> Result<(PathBuf, BuildSettings)> {
-        let user = user_home()?;
-        let maven = self.paths()?.1;
-        BuildSettings::read(&user, Some(&maven), self.maven_settings.as_deref())
+    /// 同一启动计划仅解析一次工具路径、校验一次配置文件与可执行文件，并供所有批次复用命令环境。
+    pub(crate) fn prepare_launch(&self) -> Result<(ResolvedToolchain, PathBuf, BuildSettings)> {
+        let (jdk, maven) = self.paths()?;
+        let (repo, settings) =
+            BuildSettings::read(&user_home()?, Some(&maven), self.maven_settings.as_deref())?;
+        let resolved = ResolvedToolchain::new(jdk, maven, self.maven_settings.clone())?;
+        Ok((resolved, repo, settings))
     }
 
-    pub(crate) fn base_command(&self) -> Result<Command> {
-        let (java, maven) = self.paths()?;
-        for bin in [java_bin(&java), javac_bin(&java)] {
-            if !java.is_absolute() || !executable(&bin) {
+    pub fn command(&self) -> Result<Command> {
+        if let Some(path) = &self.maven_settings {
+            BuildSettings::read(&user_home()?, None, Some(path))?;
+        }
+        let (jdk, maven) = self.paths()?;
+        Ok(ResolvedToolchain::new(jdk, maven, self.maven_settings.clone())?.command())
+    }
+}
+
+pub(crate) struct ResolvedToolchain {
+    jdk: PathBuf,
+    maven: PathBuf,
+    mvn_bin: PathBuf,
+    path_env: std::ffi::OsString,
+    maven_settings: Option<PathBuf>,
+}
+
+impl ResolvedToolchain {
+    fn new(jdk: PathBuf, maven: PathBuf, maven_settings: Option<PathBuf>) -> Result<Self> {
+        for bin in [java_bin(&jdk), javac_bin(&jdk)] {
+            if !jdk.is_absolute() || !executable(&bin) {
                 return Err(format!("未找到可执行文件 {}", bin.display()).into());
             }
         }
@@ -368,30 +389,39 @@ impl Toolchain {
             let expected = maven.join("bin/mvn");
             format!("未找到可执行文件 {}", expected.display())
         })?;
-
         let old = env::var_os("PATH").unwrap_or_default();
-        let path = env::join_paths(
-            [java.join("bin"), maven.join("bin")]
+        let path_env = env::join_paths(
+            [jdk.join("bin"), maven.join("bin")]
                 .into_iter()
                 .chain(env::split_paths(&old)),
         )?;
-        let mut cmd = Command::new(mvn_bin);
-        cmd.env("JAVA_HOME", java)
-            .env("MAVEN_HOME", &maven)
-            .env("M2_HOME", maven)
-            .env("PATH", path);
-        Ok(cmd)
+        Ok(Self {
+            jdk,
+            maven,
+            mvn_bin,
+            path_env,
+            maven_settings,
+        })
     }
 
-    pub fn command(&self) -> Result<Command> {
-        let mut cmd = self.base_command()?;
+    pub(crate) fn jdk(&self) -> &Path {
+        &self.jdk
+    }
+
+    pub(crate) fn maven(&self) -> &Path {
+        &self.maven
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.mvn_bin);
+        cmd.env("JAVA_HOME", &self.jdk)
+            .env("MAVEN_HOME", &self.maven)
+            .env("M2_HOME", &self.maven)
+            .env("PATH", &self.path_env);
         if let Some(settings) = &self.maven_settings {
-            if !has_maven_settings(settings) {
-                return Err(format!("未找到 Maven 配置文件 {}", settings.display()).into());
-            }
             cmd.arg("-s").arg(settings);
         }
-        Ok(cmd)
+        cmd
     }
 }
 
@@ -475,44 +505,380 @@ fn expand_settings_vars(raw: &str, user_home: &Path) -> String {
     out
 }
 
-fn parse_local_repository(xml: &str, user_home: &Path) -> Option<PathBuf> {
+fn is_xml_name_start(ch: char) -> bool {
+    matches!(
+        ch,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+fn is_xml_name_char(ch: char) -> bool {
+    is_xml_name_start(ch)
+        || matches!(
+            ch,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_xml_name_start) && chars.all(is_xml_name_char)
+}
+
+fn is_xml_whitespace(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+fn has_invalid_xml_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}'
+        )
+    })
+}
+
+fn take_xml_ws(text: &str) -> (&str, bool) {
+    let rest = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    (rest, rest.len() != text.len())
+}
+
+fn take_decl_attr<'a>(text: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+    let rest = text.strip_prefix(key)?;
+    let (rest, _) = take_xml_ws(rest);
+    let rest = rest.strip_prefix('=')?;
+    let (rest, _) = take_xml_ws(rest);
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let after_open = &rest[1..];
+    let end = after_open.find(quote as char)?;
+    Some((&after_open[..end], &after_open[end + 1..]))
+}
+
+fn validate_xml_decl(raw: &str) -> Result<()> {
+    let rest = raw.strip_prefix("xml").ok_or("无效的 XML 声明")?;
+    let (rest, had_ws) = take_xml_ws(rest);
+    if !had_ws {
+        return Err("XML 声明缺少空白分隔".into());
+    }
+    let (version, mut rest) = take_decl_attr(rest, "version").ok_or("XML 声明缺少 version 属性")?;
+    if !version
+        .strip_prefix("1.")
+        .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("不支持的 XML 版本：{version}").into());
+    }
+    let (next, had_ws) = take_xml_ws(rest);
+    if !next.is_empty() {
+        if !had_ws {
+            return Err("XML 声明属性之间缺少空白分隔".into());
+        }
+        rest = next;
+        if let Some((enc, after)) = take_decl_attr(rest, "encoding") {
+            let mut bytes = enc.bytes();
+            let valid = bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !valid {
+                return Err(format!("无效的 XML 编码声明：{enc}").into());
+            }
+            rest = after;
+            let (after_enc, enc_ws) = take_xml_ws(rest);
+            if !after_enc.is_empty() {
+                if !enc_ws {
+                    return Err("XML 声明属性之间缺少空白分隔".into());
+                }
+                rest = after_enc;
+            } else {
+                rest = "";
+            }
+        }
+        if !rest.is_empty() {
+            let (standalone, after) =
+                take_decl_attr(rest, "standalone").ok_or("XML 声明包含多余或乱序的属性")?;
+            if !matches!(standalone, "yes" | "no") {
+                return Err(format!("无效的 XML standalone 声明：{standalone}").into());
+            }
+            rest = after;
+        }
+    }
+    let (tail, _) = take_xml_ws(rest);
+    if !tail.is_empty() {
+        return Err("XML 声明包含多余或乱序的属性".into());
+    }
+    Ok(())
+}
+
+fn validate_attr_spacing(raw_attrs: &str) -> Result<()> {
+    let bytes = raw_attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i) else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
+        if let Some(&next) = bytes.get(i)
+            && !matches!(next, b' ' | b'\t' | b'\r' | b'\n')
+        {
+            return Err("XML 属性之间缺少空白分隔".into());
+        }
+    }
+    Ok(())
+}
+
+fn take_quoted(text: &str) -> Option<&str> {
+    let quote = text.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let after = &text[1..];
+    let end = after.find(quote as char)?;
+    Some(&after[end + 1..])
+}
+
+fn validate_doctype(raw: &str) -> Result<()> {
+    let (rest, _) = take_xml_ws(raw);
+    let end = rest
+        .find([' ', '\t', '\r', '\n', '['])
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !is_xml_name(name) {
+        return Err(format!("非法 DOCTYPE 名称：{name}").into());
+    }
+    let (mut rest, had_ws) = take_xml_ws(&rest[end..]);
+    if rest.is_empty() {
+        return Ok(());
+    }
+    if !rest.starts_with('[') {
+        if !had_ws {
+            return Err("DOCTYPE 缺少空白分隔".into());
+        }
+        if let Some(after_sys) = rest.strip_prefix("SYSTEM") {
+            let (after_ws, ws) = take_xml_ws(after_sys);
+            if !ws {
+                return Err("DOCTYPE SYSTEM 缺少空白分隔".into());
+            }
+            rest = take_quoted(after_ws).ok_or("DOCTYPE SYSTEM 缺少合法字面量")?;
+        } else if let Some(after_pub) = rest.strip_prefix("PUBLIC") {
+            let (after_ws, ws) = take_xml_ws(after_pub);
+            if !ws {
+                return Err("DOCTYPE PUBLIC 缺少空白分隔".into());
+            }
+            let after_pubid = take_quoted(after_ws).ok_or("DOCTYPE PUBLIC 缺少合法公共标识符")?;
+            let (after_ws2, ws2) = take_xml_ws(after_pubid);
+            if !ws2 {
+                return Err("DOCTYPE PUBLIC 缺少空白分隔".into());
+            }
+            rest = take_quoted(after_ws2).ok_or("DOCTYPE PUBLIC 缺少合法系统标识符")?;
+        } else {
+            return Err("DOCTYPE 包含无效声明".into());
+        }
+        let (tail, _) = take_xml_ws(rest);
+        rest = tail;
+    }
+    if rest.is_empty()
+        || (rest.starts_with('[')
+            && rest
+                .trim_end_matches([' ', '\t', '\r', '\n'])
+                .ends_with(']'))
+    {
+        return Ok(());
+    }
+    Err("DOCTYPE 包含无效或未闭合声明".into())
+}
+
+/// 按 XML 1.0 格式规则校验文档完整性及唯一根节点名称，不负责业务字段提取。
+pub(crate) fn validate_xml(xml: &str, expected_root: &str) -> Result<()> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    if has_invalid_xml_char(xml) {
+        return Err("XML 包含非法控制字符".into());
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
+    let mut at_start = true;
+    let mut seen_root = false;
+    let mut seen_doctype = false;
+    let mut depth = 0usize;
+    loop {
+        let event = reader.read_event()?;
+        let is_first = at_start;
+        at_start = false;
+        match event {
+            Event::Decl(e) => {
+                if !is_first {
+                    return Err("XML 声明必须位于文档开头且只能出现一次".into());
+                }
+                validate_xml_decl(e.as_ref())?;
+            }
+            Event::DocType(e) => {
+                if seen_root || depth != 0 || seen_doctype {
+                    return Err("DOCTYPE 只能出现在根节点之前且最多一次".into());
+                }
+                validate_doctype(e.as_ref())?;
+                seen_doctype = true;
+            }
+            Event::PI(e) => {
+                let target = e
+                    .as_ref()
+                    .split([' ', '\t', '\r', '\n'])
+                    .next()
+                    .unwrap_or("");
+                if !is_xml_name(target) || target.eq_ignore_ascii_case("xml") {
+                    return Err(format!("无效的 XML 处理指令：{target}").into());
+                }
+            }
+            Event::Start(e) => {
+                let name = e.name();
+                if !is_xml_name(name.as_ref()) {
+                    return Err(format!("非法 XML 元素名：{}", name.as_ref()).into());
+                }
+                if depth == 0 {
+                    if seen_root || e.local_name().as_ref() != expected_root {
+                        return Err(format!("配置必须只有一个 {expected_root} 根节点").into());
+                    }
+                    seen_root = true;
+                }
+                validate_attr_spacing(&e.as_ref()[name.as_ref().len()..])?;
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    if !is_xml_name(attr.key.as_ref()) {
+                        return Err(format!("非法 XML 属性名：{}", attr.key.as_ref()).into());
+                    }
+                    if attr.value.contains('<') {
+                        return Err("XML 属性值不能包含未转义的 <".into());
+                    }
+                    let normalized = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+                    if has_invalid_xml_char(&normalized) {
+                        return Err("XML 属性值包含非法控制字符".into());
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Event::CData(_) if depth == 0 => {
+                return Err("根节点外存在 CDATA".into());
+            }
+            Event::GeneralRef(e) => {
+                if depth == 0 {
+                    return Err("根节点外存在实体引用".into());
+                }
+                let entity = format!("&{};", e.as_ref());
+                let decoded = quick_xml::escape::unescape(&entity)?;
+                if has_invalid_xml_char(&decoded) {
+                    return Err("XML 实体引用包含非法控制字符".into());
+                }
+            }
+            Event::Text(e) => {
+                let raw = e.as_ref();
+                if depth == 0 && !is_xml_whitespace(raw) {
+                    return Err("根节点外存在文本".into());
+                }
+                if raw.contains("]]>") {
+                    return Err("XML 文本中不能包含 ]]>".into());
+                }
+                if raw.contains('&') || raw.contains('<') {
+                    return Err("XML 文本中包含未转义的特殊字符".into());
+                }
+            }
+            Event::Eof if !seen_root || depth != 0 => {
+                return Err(format!("缺少 {expected_root} 根节点或 XML 未闭合").into());
+            }
+            Event::Eof => return Ok(()),
+            _ => (),
+        }
+    }
+}
+
+fn parse_local_repository(xml: &str, user_home: &Path) -> Result<Option<PathBuf>> {
+    validate_xml(xml, "settings")?;
     let mut reader = Reader::from_str(xml.trim_start_matches('\u{feff}'));
-    let mut buf = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
+    let mut repository = None;
     let mut depth = 0usize;
     let mut in_local_repo = false;
     let mut text = String::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+        match reader.read_event()? {
+            Event::Start(e) => {
                 depth += 1;
                 if depth == 2 && e.local_name().as_ref() == "localRepository" {
                     in_local_repo = true;
                     text.clear();
                 }
             }
-            Ok(Event::Text(e)) if in_local_repo => text.push_str(e.as_ref()),
-            Ok(Event::CData(e)) if in_local_repo => text.push_str(e.as_ref()),
-            Ok(Event::GeneralRef(e)) if in_local_repo => {
+            Event::Text(e) if in_local_repo => text.push_str(e.as_ref()),
+            Event::CData(e) if in_local_repo => text.push_str(e.as_ref()),
+            Event::GeneralRef(e) if in_local_repo => {
                 let entity = format!("&{};", e.as_ref());
-                text.push_str(&quick_xml::escape::unescape(&entity).ok()?);
+                text.push_str(&quick_xml::escape::unescape(&entity)?);
             }
-            Ok(Event::End(e)) => {
+            Event::End(e) => {
                 if in_local_repo && depth == 2 && e.local_name().as_ref() == "localRepository" {
                     let expanded = expand_settings_vars(text.trim(), user_home);
                     let expanded = expanded.trim();
                     if !expanded.is_empty() && !expanded.contains("${") {
-                        return Some(PathBuf::from(expanded));
+                        repository.get_or_insert_with(|| PathBuf::from(expanded));
                     }
                     in_local_repo = false;
                 }
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::Eof => return Ok(repository),
             _ => (),
         }
-        buf.clear();
     }
-    None
+}
+
+fn jdk_key(jdk: &Path) -> Result<u64> {
+    let home = canonicalize_clean(jdk)?;
+    let release = home.join("release");
+    let bytes = match fs::read(&release) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("无法读取 JDK 信息 {}：{e}", release.display()).into()),
+    };
+    Ok(crate::reactor::fingerprint((home, bytes)))
 }
 
 // 使用同一份文件内容解析仓库与计算指纹。状态里只保留路径和指纹。
@@ -520,6 +886,7 @@ fn parse_local_repository(xml: &str, user_home: &Path) -> Option<PathBuf> {
 pub(crate) struct BuildSettings {
     pub(crate) explicit: bool,
     files: Vec<(PathBuf, Option<u64>)>,
+    jdk: Option<(PathBuf, u64)>,
 }
 
 impl BuildSettings {
@@ -533,15 +900,21 @@ impl BuildSettings {
             .unwrap_or_else(|| user.join(".m2/settings.xml"));
         let mut repo = None;
         let mut files = Vec::new();
-        for path in std::iter::once(user_file).chain(maven.map(|m| m.join("conf/settings.xml"))) {
+        if selected.is_some() && !has_maven_settings(&user_file) {
+            return Err(format!("未找到 Maven 配置文件 {}", user_file.display()).into());
+        }
+        let global = maven
+            .map(|m| m.join("conf/settings.xml"))
+            .filter(|p| p != &user_file);
+        for path in std::iter::once(user_file).chain(global) {
             let bytes = read_settings(&path)?;
             if bytes.is_none() && selected == Some(&path) {
                 return Err(format!("未找到 Maven 配置文件 {}", path.display()).into());
             }
-            if repo.is_none()
-                && let Some(data) = &bytes
-            {
-                repo = parse_local_repository(&String::from_utf8_lossy(data), user);
+            if let Some(data) = &bytes {
+                let parsed = parse_local_repository(&String::from_utf8_lossy(data), user)
+                    .map_err(|e| format!("Maven 配置文件无效 {}：{e}", path.display()))?;
+                repo = repo.or(parsed);
             }
             files.push((path, bytes.map(crate::reactor::fingerprint)));
         }
@@ -550,16 +923,31 @@ impl BuildSettings {
             Self {
                 files,
                 explicit: selected.is_some(),
+                jdk: None,
             },
         ))
     }
 
+    pub(crate) fn track_jdk(&mut self, path: PathBuf) -> Result<()> {
+        let key = jdk_key(&path)?;
+        self.jdk = Some((path, key));
+        Ok(())
+    }
+
     pub(crate) fn key(&self) -> Option<u64> {
         let present: Vec<_> = self.files.iter().filter(|(_, key)| key.is_some()).collect();
-        (!present.is_empty()).then(|| crate::reactor::fingerprint(present))
+        let settings = (!present.is_empty()).then(|| crate::reactor::fingerprint(present));
+        self.jdk.as_ref().map_or(settings, |(_, key)| {
+            Some(crate::reactor::fingerprint((settings, key)))
+        })
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        if let Some((path, key)) = &self.jdk
+            && jdk_key(path)? != *key
+        {
+            return Err("JDK 已变化，请重新启动应用".into());
+        }
         for (path, key) in &self.files {
             if read_settings(path)?.map(crate::reactor::fingerprint) != *key {
                 return Err(format!("Maven 配置已变化，请重新启动应用：{}", path.display()).into());
@@ -761,6 +1149,75 @@ pub(crate) fn parse_idea_xml(input: impl BufRead) -> Result<ParsedIdeaXml> {
     })
 }
 
+pub(crate) fn idea_config_files(
+    project: &Path,
+    follow_links: bool,
+    cancelled: impl Fn() -> bool,
+    mut warn: impl FnMut(&Path, std::io::Error),
+) -> Vec<PathBuf> {
+    let idea = project.join(".idea");
+    let workspace = idea.join("workspace.xml");
+    let mut paths = Vec::new();
+    if workspace.is_file() {
+        paths.push(workspace);
+    }
+    for dir in [idea.join("runConfigurations"), project.join(".run")] {
+        if cancelled() || !dir.is_dir() {
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn(&dir, e);
+                continue;
+            }
+        };
+        let start = paths.len();
+        for entry in entries {
+            if cancelled() {
+                return paths;
+            }
+            match entry {
+                Ok(e)
+                    if e.path().extension().is_some_and(|ext| ext == "xml")
+                        && (follow_links || e.file_type().is_ok_and(|ft| ft.is_file())) =>
+                {
+                    paths.push(e.path())
+                }
+                Ok(_) => (),
+                Err(e) => warn(&dir, e),
+            }
+        }
+        // 保留两个目录的优先级，各自按原文件名排序。
+        paths[start..].sort();
+    }
+    paths
+}
+
+pub(crate) fn read_idea_file(path: &Path) -> Result<Arc<ParsedIdeaXml>> {
+    // 仅复用未展开的配置。每次重新读内容，大文件或短读仍走流式解析。
+    static RECENT: crate::BoundedCache<(u64, Arc<ParsedIdeaXml>)> =
+        crate::BoundedCache::new(128, 128 * 64 * 1024);
+    let mut input = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let len = input.get_ref().metadata()?.len();
+    if len > input.capacity() as u64 || input.fill_buf()?.len() as u64 != len {
+        return parse_idea_xml(input).map(Arc::new);
+    }
+    let key = crate::reactor::fingerprint(input.buffer());
+    if let Some(parsed) = RECENT.get(path, |(hash, parsed)| {
+        (*hash == key).then(|| Arc::clone(parsed))
+    }) {
+        return Ok(parsed);
+    }
+    let parsed = Arc::new(parse_idea_xml(input.buffer())?);
+    RECENT.insert(
+        path.to_owned(),
+        input.buffer().len(),
+        (key, Arc::clone(&parsed)),
+    );
+    Ok(parsed)
+}
+
 /// XML 按规范路径复用，展开 $PROJECT_DIR$ 后的工作目录索引按项目隔离。
 #[derive(Default)]
 pub struct IdeaSettingsLookup {
@@ -777,22 +1234,7 @@ struct ProjectRuns {
 
 impl ProjectRuns {
     fn new(project: &Path) -> Self {
-        let idea = project.join(".idea");
-        let mut paths = vec![idea.join("workspace.xml")];
-        for dir in [idea.join("runConfigurations"), project.join(".run")] {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            let start = paths.len();
-            paths.extend(
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|ext| ext == "xml")),
-            );
-            // 保留两个目录的优先级，各自按原文件名排序。
-            paths[start..].sort();
-        }
+        let paths = idea_config_files(project, true, || false, |_, _| {});
         Self {
             pending: paths.into_iter(),
             current: None,
@@ -851,12 +1293,9 @@ impl ProjectRuns {
             let Ok(canon) = canonicalize_clean(&path) else {
                 continue;
             };
-            let parsed = files.entry(canon).or_insert_with_key(|file| {
-                let file = File::open(file).ok()?;
-                parse_idea_xml(BufReader::with_capacity(64 * 1024, file))
-                    .ok()
-                    .map(Arc::new)
-            });
+            let parsed = files
+                .entry(canon)
+                .or_insert_with_key(|file| read_idea_file(file).ok());
             let Some(parsed) = parsed.as_ref() else {
                 continue;
             };
@@ -879,6 +1318,18 @@ pub fn discover_idea_maven_settings(
     IdeaSettingsLookup::default().discover(module_dir, scope_root)
 }
 
+// 已知项目根时检查到根目录；未限定范围的外部模块仍只查六层祖先。
+pub(crate) fn idea_ancestors<'a>(
+    module: &'a Path,
+    scope: Option<&'a Path>,
+    home: Option<&'a Path>,
+) -> impl Iterator<Item = &'a Path> {
+    module
+        .ancestors()
+        .take(if scope.is_some() { usize::MAX } else { 7 })
+        .take_while(move |dir| Some(*dir) != home && scope.is_none_or(|root| dir.starts_with(root)))
+}
+
 impl IdeaSettingsLookup {
     pub fn discover(&mut self, module_dir: &Path, scope_root: Option<&Path>) -> Option<PathBuf> {
         self.lookup(module_dir, scope_root, &mut None)
@@ -897,13 +1348,7 @@ impl IdeaSettingsLookup {
         let home = user_home()
             .ok()
             .map(|h| canonicalize_clean(&h).unwrap_or(h));
-        // 包含自身目录及最多 6 层祖先，与 reactor 发现 .idea/misc.xml 的深度保持一致。
-        for anc in module_canon.ancestors().take(7) {
-            if home.as_deref() == Some(anc)
-                || scope_canon.as_deref().is_some_and(|r| !anc.starts_with(r))
-            {
-                break;
-            }
+        for anc in idea_ancestors(&module_canon, scope_canon.as_deref(), home.as_deref()) {
             let runs = self
                 .projects
                 .entry(anc.to_owned())
@@ -964,7 +1409,8 @@ fn resolves_local_repository_priority_and_ignores_comments() {
         parse_local_repository(
             "<settings><localRepository>${user.home}</localRepository></settings>",
             Path::new("")
-        ),
+        )
+        .unwrap(),
         None
     );
 
@@ -972,7 +1418,8 @@ fn resolves_local_repository_priority_and_ignores_comments() {
         parse_local_repository(
             "<settings><localRepository>${env.CARGO_MANIFEST_DIR}</localRepository></settings>",
             &user
-        ),
+        )
+        .unwrap(),
         Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
     );
 
@@ -1006,6 +1453,71 @@ fn resolves_local_repository_priority_and_ignores_comments() {
 }
 
 #[test]
+fn rejects_invalid_settings_even_after_repository() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("custom.xml");
+    for xml in [
+        "",
+        "<project/>",
+        "<settings>",
+        "<settings/><settings/>",
+        "<settings><localRepository>/repo</localRepository><broken></settings>",
+        "<settings/><?xml version=\"1.0\"?>",
+        " <?xml version=\"1.0\"?><settings/>",
+        "<!-- comment --><?xml version=\"1.0\"?><settings/>",
+        "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><settings/>",
+        "<?XML version=\"1.0\"?><settings/>",
+        "<settings><1bad/></settings>",
+        "<settings><server 1id=\"a\"/></settings>",
+        "<settings><server id=\"a<b\"/></settings>",
+        "<settings><password>ab]]>cd</password></settings>",
+        "<settings/><!DOCTYPE settings>",
+        "<!DOCTYPE settings><!DOCTYPE settings><settings/>",
+        "<!DOCTYPE 123><settings/>",
+        "<!DOCTYPE settings foo bar><settings/>",
+        "<!DOCTYPE settings SYSTEM><settings/>",
+        "<settings><!DOCTYPE settings></settings>",
+        "<settings><password>a&b</password></settings>",
+        "<settings><server id=\"a&b\"/></settings>",
+        "<settings><server id=\"a\" id=\"b\"/></settings>",
+        "<?xml version=\"1.0\" standalone=\"maybe\"?><settings/>",
+        "<?xml version=\"1.0\" bogus=\"1\"?><settings/>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" extra=\"x\"?><settings/>",
+        "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><settings/>",
+        "<?xml version=\"1.0\" encoding=\"123bad\"?><settings/>",
+        "<settings><a b=\"1\"c=\"2\"/></settings>",
+        "<settings><password>bad\u{0}char</password></settings>",
+        "<settings><password>&#1;</password></settings>",
+        "<settings><server id=\"&#1;\"/></settings>",
+    ] {
+        fs::write(&path, xml)?;
+        let err = BuildSettings::read(tmp.path(), None, Some(&path)).unwrap_err();
+        assert!(err.to_string().contains("custom.xml"), "xml={xml}: {err}");
+    }
+    for valid in [
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- ok -->\n<!DOCTYPE settings>\n<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><localRepository>/repo</localRepository><servers><server id=\"a&lt;b\"/></servers></settings>\n<!-- tail -->",
+        "<?xml version='1.0' encoding='UTF-8' standalone='no'?><settings><servers><server id=\"a]]>b\"/></servers></settings>",
+        "<!DOCTYPE settings SYSTEM \"settings.dtd\"><settings/>",
+        "<settings><profiles><profile><id>p1</id></profile></profiles></settings>",
+    ] {
+        fs::write(&path, valid)?;
+        BuildSettings::read(tmp.path(), None, Some(&path))?;
+    }
+    validate_xml(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><project><build><?m2e ignore?></build></project>",
+        "project",
+    )?;
+    fs::write(
+        &path,
+        "<settings><localRepository>/repo</localRepository></settings>",
+    )?;
+    fs::create_dir(tmp.path().join("conf"))?;
+    fs::write(tmp.path().join("conf/settings.xml"), "<settings>")?;
+    assert!(BuildSettings::read(tmp.path(), Some(tmp.path()), Some(&path)).is_err());
+    Ok(())
+}
+
+#[test]
 fn settings_snapshot_tracks_effective_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let user = tmp.path();
@@ -1024,6 +1536,9 @@ fn settings_snapshot_tracks_effective_files() -> Result<()> {
     custom.verify()?;
     fs::write(&global, "<settings/>")?;
     assert!(custom.verify().is_err());
+    assert!(read(Some(Path::new("custom.xml"))).is_err());
+    assert!(read(Some(user)).is_err());
+    assert_eq!(read(Some(&global))?.1.files.len(), 1);
     let (_, both) = read(Some(&selected))?;
     assert_ne!(both.key(), custom.key());
     fs::write(&global, "<settings> </settings>")?;
@@ -1057,7 +1572,7 @@ fn resolves_gbk_commented_windows_settings_xml() {
 fn repository_preserves_xml_entities() {
     let xml = "<settings><localRepository>/tmp/A&amp;B&#47;C&#x26;D<![CDATA[&E]]></localRepository></settings>";
     assert_eq!(
-        parse_local_repository(xml, Path::new("/home")),
+        parse_local_repository(xml, Path::new("/home")).unwrap(),
         Some(PathBuf::from("/tmp/A&B/C&D&E"))
     );
 }
@@ -1268,6 +1783,58 @@ fn run_xml(module: &str, settings: &str) -> String {
         <option name="userSettingsFile" value="$PROJECT_DIR$/{settings}.xml"/>
     </configuration>"#
     )
+}
+
+#[test]
+fn scan_reuses_idea_xml_and_rechecks_inputs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let web = root.join("web");
+    fs::create_dir(&web)?;
+    fs::create_dir(root.join(".run"))?;
+    fs::write(web.join("pom.xml"), "<project/>")?;
+    let file = root.join(".run/web.xml");
+    fs::write(&file, run_xml("web", "a"))?;
+    for name in ["a", "b"] {
+        fs::write(root.join(format!("{name}.xml")), "<settings/>")?;
+    }
+    IDEA_PARSES.set(0);
+    assert!(crate::scan(&root)?.contains(&web));
+    let lookup = || discover_idea_maven_settings(&web, Some(&root));
+    assert_eq!(lookup(), Some(root.join("a.xml")));
+    assert_eq!(IDEA_PARSES.get(), 1);
+    fs::write(&file, run_xml("web", "b"))?;
+    assert_eq!(lookup(), Some(root.join("b.xml")));
+    fs::remove_file(root.join("b.xml"))?;
+    assert_eq!(lookup(), None);
+    assert_eq!(IDEA_PARSES.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn deep_idea_settings_respect_project_scope() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let project = root.join("project");
+    let relative = "a/b/c/d/e/f/web";
+    let web = project.join(relative);
+    fs::create_dir_all(&web)?;
+    fs::create_dir(project.join(".run"))?;
+    fs::write(web.join("pom.xml"), "<project/>")?;
+    fs::write(project.join("custom.xml"), "<settings/>")?;
+    fs::write(project.join(".run/web.xml"), run_xml(relative, "custom"))?;
+    assert!(crate::scan(&root)?.contains(&web));
+    let scope = crate::project_scope_under(&root, &web);
+    assert_eq!(
+        discover_idea_maven_settings(&web, scope.as_deref()),
+        Some(project.join("custom.xml"))
+    );
+    assert_eq!(
+        discover_idea_maven_settings(&web, Some(&project.join("a"))),
+        None
+    );
+    assert_eq!(discover_idea_maven_settings(&web, None), None);
+    Ok(())
 }
 
 #[test]

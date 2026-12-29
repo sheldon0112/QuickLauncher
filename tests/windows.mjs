@@ -175,6 +175,7 @@ async function windowFor(t, scenario) {
               suggestions: [], causes: [], rebuild: true, epoch: 7, line: null } };
           }
           if (s === "diagnosis" || s === "quick-diagnosis" || s === "paused-diagnosis") {
+            if (cleared.has(a.id) && window.failAfterClear) throw "清屏后快照失败";
             if (window.externalStart) {
               return { states: { "Demo/Frame": "运行中" }, instances: { "Demo/Frame": 19 },
                 ports: {}, log_epoch: 9, log_reset: a.epoch !== 9, log_end: 1,
@@ -235,6 +236,8 @@ async function windowFor(t, scenario) {
           }
           if (s === "epoch-menu") {
             const epoch = window.nextEpoch ? 2 : 1;
+            if (!a.includeLogs) return { ports: {}, states: { "Demo/Frame": "运行中" },
+              instances: { "Demo/Frame": epoch }, log_epoch: epoch, lines: [] };
             const reset = a.epoch !== epoch;
             const append = !reset && window.append && a.since === 1;
             return {
@@ -329,6 +332,7 @@ async function windowFor(t, scenario) {
           }
           if (s === "static-logs" || s === "copy-error") {
             const isCleared = cleared.has(a.id);
+            if (isCleared && window.failAfterClear) throw "清屏后快照失败";
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
               states: { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" },
@@ -890,6 +894,19 @@ test("日志支持工具栏和右键复制全部或选中内容，暂停图标�
   await p.getByTitle("清空日志").click();
   await output.getByText("等待应用输出").waitFor();
   assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+});
+
+test("清屏成功后即使快照失败也不能搜索或复制旧日志", async t => {
+  const p = await windowFor(t, "static-logs");
+  await p.locator(".output").getByText("历史日志行 80").waitFor();
+  await p.locator('[title^="搜索日志"]').click();
+  await p.getByPlaceholder("搜索日志").fill("历史日志行");
+  await p.evaluate(() => window.failAfterClear = true);
+  await p.getByTitle("清空日志").click();
+  await p.getByText(/清屏后快照失败/).waitFor();
+  assert.equal(await p.getByPlaceholder("搜索日志").count(), 0);
+  assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+  assert.equal(await p.locator(".output").getByText("历史日志行 80").count(), 0);
 });
 
 test("复制日志失败时显示错误且不标记已复制", async (t) => {
@@ -1488,6 +1505,26 @@ test("切换模块和清屏移除旧诊断", async (t) => {
   await card.waitFor({state: "detached"});
 });
 
+test("清屏成功后快照失败会清除旧诊断、定位和复制入口", async (t) => {
+  const p = await windowFor(t, "diagnosis");
+  const card = p.locator(".diagnosis");
+  await card.waitFor();
+  await card.getByText("定位日志").click();
+  await p.locator(".diagnostic-line").waitFor();
+  await p.locator('[title^="搜索日志"]').click();
+  await p.getByPlaceholder("搜索日志").fill("目标属性");
+  await p.evaluate(() => window.failAfterClear = true);
+  await p.locator('button[title="清空日志"]').click();
+  await p.getByText(/清屏后快照失败/).waitFor();
+  assert.equal(await card.count(), 0);
+  assert.equal(await p.locator(".diagnostic-line").count(), 0);
+  assert.equal(await p.getByPlaceholder("搜索日志").count(), 0);
+  assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+  await p.getByTitle("暂停跟随").waitFor();
+  await p.locator(".tools").getByRole("button", { name: "诊断", exact: true }).click();
+  await p.getByText(/暂无失败诊断/).waitFor();
+});
+
 test("快捷窗只显示摘要并定位主窗口诊断", async (t) => {
   const p = await windowFor(t, "quick-diagnosis");
   await p.getByText("缺少配置属性").waitFor();
@@ -1521,6 +1558,32 @@ test("诊断定位后外部换代恢复跟随，主动暂停不受影响", async
     else assert.equal(await p.getByText("ERROR 新实例日志").count(), 0);
   }
 });
+
+for (const mode of ["暂停", "搜索"]) {
+  test(mode + "期间外部重启清除旧日志，恢复时只读取新实例", async t => {
+    const p = await windowFor(t, "epoch-menu");
+    const output = p.locator(".output");
+    await output.getByText("上一实例日志").waitFor();
+    if (mode === "暂停") {
+      await p.getByTitle("暂停跟随").click();
+      await openSelectionMenu(output);
+    } else {
+      await p.locator('[title^="搜索日志"]').click();
+      await p.getByPlaceholder("搜索日志").fill("上一实例");
+      await output.locator("mark.current").waitFor();
+    }
+    await p.evaluate(() => window.nextEpoch = true);
+    if (mode === "暂停") {
+      await output.getByText("等待应用输出").waitFor();
+      assert.equal(await p.getByText("复制选中内容").count(), 0);
+      await p.getByTitle("跟随最新日志").click();
+    }
+    await output.getByText("新实例首页").waitFor();
+    assert.equal(await p.getByPlaceholder("搜索日志").count(), 0);
+    await p.getByTitle("复制全部日志").click();
+    assert.deepEqual(await p.evaluate(() => window.calls.at(-1)), ["copy_text", {text:"新实例首页"}]);
+  });
+}
 
 test("快捷窗口同名失败应用仍可按路径和端口区分", async t => {
   const p = await windowFor(t, "quick-twins");

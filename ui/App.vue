@@ -194,6 +194,8 @@ function rename() {
   editing.value = false;
 }
 function resetLogHistory() {
+  closeFind();
+  logWarning.value = "";
   if (menu.value?.kind === "log") menu.value = undefined;
   resetCopied();
   centerPending = false;
@@ -202,16 +204,22 @@ function resetLogHistory() {
   logEpoch = undefined;
   logEnd = undefined;
 }
+function resetLogView() {
+  diagnosis.value = locating = undefined;
+  follow.value = true;
+  resetLogHistory();
+}
+function resetLogForEpoch() {
+  // 定位造成的暂停随旧实例结束，用户主动暂停则保留。
+  if (highlighted.value !== undefined) follow.value = true;
+  resetLogHistory();
+}
 function select(id: string) {
   if (current.value !== id) {
-    closeFind();
-    resetLogHistory();
-    diagnosis.value = locating = undefined;
+    resetLogView();
     ++selection;
     ++request;
     current.value = id;
-    follow.value = true;
-    logWarning.value = "";
     void poll();
   }
 }
@@ -573,11 +581,11 @@ async function poll() {
       now.value = Date.now();
     diagnosis.value = s.diagnosis;
     if (locating && locating.epoch !== s.diagnosis?.epoch) locating = undefined;
-    if (highlighted.value !== undefined && logEpoch !== s.log_epoch) {
-      restoreFilter();
-      follow.value = true;
+    const changed = logEpoch !== undefined && s.log_epoch !== logEpoch;
+    if (changed || (requestedLogs && includeLogs.value && s.log_reset && logEpoch !== undefined)) {
+      resetLogForEpoch();
       if (!requestedLogs) {
-        void poll();
+        if (follow.value) void poll();
         return;
       }
     } else if (highlighted.value !== undefined && !s.diagnosis && s.states[id] !== "处理中") {
@@ -585,7 +593,6 @@ async function poll() {
     }
     if (!requestedLogs || !includeLogs.value) return;
     logWarning.value = s.log_error ?? "";
-    if (s.log_reset || s.log_epoch !== logEpoch) resetLogHistory();
     if (s.log_error) { locating = undefined; return; }
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
@@ -636,10 +643,7 @@ async function run(op: string, id = current.value, buildDeps?: boolean) {
         : { op, id, instance: instances.value[id], buildDeps },
     );
     if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
-      closeFind();
-      restoreFilter();
-      resetCopied();
-      follow.value = true;
+      resetLogView();
     }
   } catch (e) {
     if (ticket === selection) warning.value = String(e);

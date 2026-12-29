@@ -300,12 +300,12 @@ fn standard_plugins(build: &Build) -> (bool, bool) {
 }
 
 // flatten-maven-plugin / maven-shade-plugin 会在 install 时改写写入仓库的 POM，不能要求与源码 pom.xml 逐字节一致。
+// 仅检查实际生效的 <build><plugins>；单独出现在 <pluginManagement> 中不会执行改写。
 fn rewrites_installed_pom(node: &PomNode) -> bool {
-    let build = &node.pom.build;
-    build
+    node.pom
+        .build
         .plugins
         .iter()
-        .chain(build.plugin_management.iter().map(|m| &m.plugins))
         .flat_map(|ps| &ps.plugin)
         .any(|p| {
             matches!(
@@ -467,6 +467,36 @@ impl DependencyPlan {
     }
 }
 
+impl Pom {
+    fn effective_group(&self) -> Option<&str> {
+        self.group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.parent
+                    .as_ref()
+                    .and_then(|p| p.group_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    fn effective_version(&self) -> Option<&str> {
+        self.version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.parent
+                    .as_ref()
+                    .and_then(|p| p.version.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
 fn parse_pom(raw_bytes: &[u8]) -> Result<Pom> {
     let xml = String::from_utf8_lossy(raw_bytes);
     let pom: Pom = quick_xml::de::from_str(xml.trim_start_matches('\u{feff}'))?;
@@ -478,49 +508,20 @@ fn read_node(pom_file: &Path) -> Result<Arc<PomNode>> {
 }
 
 fn parse_node(pom_file: &Path, raw_bytes: Vec<u8>) -> Result<Arc<PomNode>> {
-    // 缓存原始解析结果。每次仍读文件并逐字节比较，版本展开只修改请求自己的副本。
-    static PARSED: Mutex<VecDeque<(PathBuf, Arc<PomNode>)>> = Mutex::new(VecDeque::new());
+    // 缓存原始解析结果。每次仍读文件并在锁外逐字节比较，版本展开只修改请求自己的副本。
+    static PARSED: crate::BoundedCache<Arc<PomNode>> =
+        crate::BoundedCache::new(512, 16 * 1024 * 1024);
     let cacheable = raw_bytes.len() <= 256 * 1024;
-    if cacheable {
-        let cached = PARSED
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(p, _)| p.as_os_str() == pom_file.as_os_str())
-            .map(|(_, n)| n.clone());
-        if let Some(node) = cached
-            && node.raw_bytes == raw_bytes
-        {
-            return Ok(node);
-        }
+    if cacheable
+        && let Some(node) = PARSED
+            .get(pom_file, |n| Some(Arc::clone(n)))
+            .filter(|n| n.raw_bytes == raw_bytes)
+    {
+        return Ok(node);
     }
     let pom = parse_pom(&raw_bytes)?;
-    let eff_group = pom
-        .group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            pom.parent
-                .as_ref()
-                .and_then(|p| p.group_id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_string);
-    let eff_version = pom
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            pom.parent
-                .as_ref()
-                .and_then(|p| p.version.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_string);
+    let eff_group = pom.effective_group().map(str::to_string);
+    let eff_version = pom.effective_version().map(str::to_string);
     let dir = pom_file.parent().ok_or("缺少 POM 所在目录")?.to_path_buf();
     let node = Arc::new(PomNode {
         dir,
@@ -530,22 +531,7 @@ fn parse_node(pom_file: &Path, raw_bytes: Vec<u8>) -> Result<Arc<PomNode>> {
         eff_version,
     });
     if cacheable {
-        let mut entries = PARSED.lock().unwrap();
-        entries.retain(|(p, _)| p.as_os_str() != pom_file.as_os_str());
-        entries.push_front((pom_file.to_owned(), node.clone()));
-        let mut budget: usize = 16 * 1024 * 1024;
-        let keep = entries
-            .iter()
-            .take(512)
-            .take_while(|(_, n)| {
-                let Some(left) = budget.checked_sub(n.raw_bytes.len()) else {
-                    return false;
-                };
-                budget = left;
-                true
-            })
-            .count();
-        entries.truncate(keep);
+        PARSED.insert(pom_file.to_owned(), node.raw_bytes.len(), Arc::clone(&node));
     }
     Ok(node)
 }
@@ -728,10 +714,7 @@ fn discover_project_poms(
 
     // 1. 优先读取所属 IDEA 项目的 .idea/misc.xml；遇到多级 .idea 时不提前中断，
     //    合并所有包含当前 web 模块的清单（内层优先保留，外层补充跨目录组件）。
-    for anc in web.ancestors().skip(1).take(6) {
-        if home.as_deref() == Some(anc) || scope_root.is_some_and(|r| !anc.starts_with(r)) {
-            break;
-        }
+    for anc in crate::toolchain::idea_ancestors(web, scope_root, home.as_deref()).skip(1) {
         let misc = anc.join(".idea").join("misc.xml");
         if misc.is_file() {
             let found = parse_idea_maven_files(&misc, anc, scope_root);
@@ -1314,12 +1297,13 @@ pub(crate) fn fingerprint(value: impl Hash) -> u64 {
 #[derive(Debug)]
 struct Artifact {
     path: PathBuf,
+    coord: (String, String, String),
     stamp: Option<String>,
     record: PathBuf,
     previous: String,
     source: Option<String>,
     install: bool,
-    rewrites_pom: bool,
+    rewrite_source: Option<u64>,
     pom_was_outdated: bool,
     target_name: Option<String>,
     input: u64,
@@ -1337,29 +1321,23 @@ fn same_file_contents(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
         return false;
     };
-    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+    if !ma.is_file() || !mb.is_file() || ma.len() > crate::abi::MAX_JAR || ma.len() != mb.len() {
         return false;
     }
     let mut ba = [0_u8; 64 * 1024];
     let mut bb = [0_u8; 64 * 1024];
-    loop {
-        let Ok(na) = fa.read(&mut ba) else {
-            return false;
-        };
-        if na == 0 {
-            return fb.read(&mut bb[..1]).ok() == Some(0);
-        }
-        let mut read_b = 0;
-        while read_b < na {
-            match fb.read(&mut bb[read_b..na]) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => read_b += n,
-            }
-        }
-        if ba[..na] != bb[..na] {
+    let mut remaining = ma.len();
+    while remaining > 0 {
+        let n = remaining.min(ba.len() as u64) as usize;
+        if fa.read_exact(&mut ba[..n]).is_err()
+            || fb.read_exact(&mut bb[..n]).is_err()
+            || ba[..n] != bb[..n]
+        {
             return false;
         }
+        remaining -= n as u64;
     }
+    fa.read(&mut ba[..1]).ok() == Some(0) && fb.read(&mut bb[..1]).ok() == Some(0)
 }
 
 impl Artifact {
@@ -1378,11 +1356,14 @@ impl Artifact {
         source: Option<String>,
         node: &PomNode,
         context: Option<u64>,
+        rewrite_source: Option<u64>,
     ) -> Result<Self> {
+        let coord = node.coord().ok_or("缺少有效 POM 坐标")?;
         // 按仓库相对路径共享记录，避免将用户坐标直接拼到元数据目录下。
         let key = fingerprint(path.strip_prefix(repo).unwrap_or(&path));
         let record = repo.join(".quicklauncher").join(format!("{key:016x}"));
         Ok(Self {
+            coord,
             stamp: artifact_stamp(&path),
             previous: read_record(&record)?,
             module_dir: node.dir.clone(),
@@ -1397,10 +1378,63 @@ impl Artifact {
             record,
             source,
             install: false,
-            rewrites_pom: false,
+            rewrite_source,
             pom_was_outdated: false,
             target_name: None,
         })
+    }
+
+    // 来源首行沿用原格式。仅改写型插件在第二行记录源码、构建上下文与实际安装的 POM。
+    fn owner(&self) -> &str {
+        self.previous.lines().next().unwrap_or_default()
+    }
+
+    fn pom_record(&self, source: u64) -> Result<String> {
+        let pom_path = self.path.with_extension("pom");
+        let installed = fs::read(&pom_path)?;
+        let xml = String::from_utf8_lossy(&installed);
+        crate::toolchain::validate_xml(&xml, "project").map_err(|e| {
+            format!(
+                "仓库 POM 无法解析，不能确认改写结果 {}：{e}",
+                pom_path.display()
+            )
+        })?;
+        let pom = parse_pom(&installed).map_err(|e| {
+            format!(
+                "仓库 POM 无法解析，不能确认改写结果 {}：{e}",
+                pom_path.display()
+            )
+        })?;
+        let (expected_g, expected_a, expected_v) = &self.coord;
+        let a = pom.artifact_id.trim();
+        let a_ok = !a.is_empty() && (a.contains('$') || a == expected_a);
+        let g_ok = pom
+            .effective_group()
+            .is_some_and(|g| g.contains('$') || g == expected_g);
+        let v_ok = pom
+            .effective_version()
+            .is_some_and(|v| v.contains('$') || v == expected_v);
+        if !a_ok || !g_ok || !v_ok {
+            return Err(format!(
+                "仓库 POM 坐标与模块不匹配，不能确认改写结果：{}",
+                pom_path.display()
+            )
+            .into());
+        }
+        Ok(format!(
+            "!pom {source:016x} {:016x}",
+            fingerprint(installed)
+        ))
+    }
+
+    fn pom_changed(&self, node: &PomNode) -> bool {
+        if let Some(record) = self.previous.lines().nth(1) {
+            return !self.rewrite_source.is_some_and(|source| {
+                self.pom_record(source)
+                    .is_ok_and(|current| current == record)
+            });
+        }
+        pom_bytes_differ(&node.raw_bytes, &self.path.with_extension("pom"))
     }
 
     fn target_jar(&self) -> PathBuf {
@@ -1438,25 +1472,41 @@ impl Artifact {
         Ok(stamp)
     }
 
-    fn verify_inputs(&self, context: Option<u64>, check_repo_pom: bool) -> Result<()> {
+    fn verify_inputs(&self, context: Option<u64>, check_repo_pom: bool) -> Result<Option<String>> {
         let node = read_node(&self.module_dir.join("pom.xml"))?;
         let source = if self.source.is_some() {
             Some(collect_sources(&node)?.identity(&self.module_dir, context, self.external))
         } else {
             None
         };
-        if Self::input_key(&node, &self.path, &source, context) != self.input
-            || (check_repo_pom
-                && !self.rewrites_pom
-                && pom_bytes_differ(&node.raw_bytes, &self.path.with_extension("pom")))
-        {
+        if Self::input_key(&node, &self.path, &source, context) != self.input {
             return Err(format!(
                 "构建输入或仓库 POM 已变化，请重新启动应用：{}",
                 self.module_dir.display()
             )
             .into());
         }
-        Ok(())
+        if check_repo_pom {
+            if self.install {
+                if let Some(rewrite) = self.rewrite_source {
+                    return Ok(Some(self.pom_record(rewrite)?));
+                }
+                if pom_bytes_differ(&node.raw_bytes, &self.path.with_extension("pom")) {
+                    return Err(format!(
+                        "构建输入或仓库 POM 已变化，请重新启动应用：{}",
+                        self.module_dir.display()
+                    )
+                    .into());
+                }
+            } else if self.pom_changed(&node) {
+                return Err(format!(
+                    "构建输入或仓库 POM 已变化，请重新启动应用：{}",
+                    self.module_dir.display()
+                )
+                .into());
+            }
+        }
+        Ok(None)
     }
 
     fn verify(&self) -> Result<()> {
@@ -1593,8 +1643,18 @@ impl BuildState {
     }
 
     fn verify_context(&self) -> Result<()> {
-        if self.model.as_ref().is_some_and(|m| !m.current()) {
-            return Err("仓库父 POM 或 BOM 已变化，请重新启动应用".into());
+        if let Some(model) = &self.model {
+            let (path, expected) = &model.web_pom;
+            if !fs::read(path).is_ok_and(|bytes| fingerprint(bytes) == *expected) {
+                return Err(format!(
+                    "Web 模块 POM 已变化或无法读取，请重新启动应用：{}",
+                    path.display()
+                )
+                .into());
+            }
+            if !model.current() {
+                return Err("仓库父 POM 或 BOM 已变化，请重新启动应用".into());
+            }
         }
         self.settings.verify()?;
         if build_context(&self.work_dirs, &self.file, self.settings.key())?.0 != self.context {
@@ -1738,27 +1798,39 @@ impl BuildState {
         }
         // 先检查实际产物，避免配套 POM 缺失掩盖 JAR 未安装。
         let built = self.artifacts.iter().any(|a| a.install);
-        self.verify_context()?;
+        let mut rewritten_poms = Vec::with_capacity(self.artifacts.len());
         for artifact in &mut self.artifacts {
             if artifact.install && artifact.compared.is_none() {
                 artifact.stamp = Some(artifact.installed()?);
             }
-            if built {
-                artifact.verify_inputs(self.context, true)?;
-            }
+            let pom_line = if built {
+                artifact.verify_inputs(self.context, true)?
+            } else {
+                None
+            };
+            rewritten_poms.push(pom_line);
         }
         // 扫描结束后再复核快照，避免长扫描期间产物被其他构建替换。
+        self.verify_context()?;
         for artifact in &self.artifacts {
             artifact.verify()?;
         }
-        for artifact in &self.artifacts {
+        for (artifact, pom_line) in self.artifacts.iter().zip(rewritten_poms) {
             let path = &artifact.path;
             let stamp = &artifact.stamp;
             if let Some(stamp) = stamp {
-                if artifact.install
-                    && let Some(source) = &artifact.source
-                {
-                    crate::atomic_write(&artifact.record, format!("{source}\t{stamp}").as_bytes())?;
+                if artifact.install {
+                    let mut record = artifact
+                        .source
+                        .as_ref()
+                        .map_or_else(String::new, |source| format!("{source}\t{stamp}"));
+                    if let Some(pom_line) = pom_line {
+                        record.push('\n');
+                        record.push_str(&pom_line);
+                    }
+                    if record != artifact.previous {
+                        crate::atomic_write(&artifact.record, record.as_bytes())?;
+                    }
                 }
                 self.sources.push_str(&format!("@{path:?}\t{stamp}\n"));
             }
@@ -1987,6 +2059,7 @@ struct ModuleModel {
 
 #[derive(Debug)]
 struct Model {
+    web_pom: (PathBuf, u64),
     poms: BTreeSet<PathBuf>,
     jars: BTreeSet<PathBuf>,
     jar_deps: Edges,
@@ -2102,6 +2175,7 @@ pub(crate) fn plan_with_receipts(
         let mut jar_deps = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
         let mut pom_deps = BTreeMap::new();
         let mut visited = BTreeSet::from([web.clone()]);
+        let web_pom = (web.join("pom.xml"), fingerprint(&web_node.raw_bytes));
         let mut queue = VecDeque::from([web_node]);
 
         while let Some(cur) = queue.pop_front() {
@@ -2161,10 +2235,13 @@ pub(crate) fn plan_with_receipts(
 
         let pom_layers = topo_layers_poms(&used_poms, &mut resolver);
         for dir in &used_poms {
-            if let Some(module) = resolver.resolved.get(dir)
-                && module.rewrites_pom
-            {
-                rewrites_pom.insert(dir.clone());
+            if let Some(module) = resolver.resolved.get(dir) {
+                if module.rewrites_pom {
+                    rewrites_pom.insert(dir.clone());
+                }
+                if !module.local_poms.is_empty() {
+                    pom_deps.insert(dir.clone(), module.local_poms.clone());
+                }
             }
         }
         let mut inputs = HashMap::new();
@@ -2176,6 +2253,7 @@ pub(crate) fn plan_with_receipts(
             }
         }
         let model = Arc::new(Model {
+            web_pom,
             poms: used_poms,
             jars: used_jars,
             jar_deps,
@@ -2333,6 +2411,23 @@ pub(crate) fn plan_with_receipts(
             .get(format!("{path:?}").as_str())
             .is_some_and(|stamp| artifact.stamp.as_deref() != Some(*stamp))
     };
+    let rewrite_source = |dir: &Path, node: &PomNode| -> Option<u64> {
+        rewrites_pom.contains(dir).then(|| {
+            let upstream: Vec<_> = pom_deps
+                .get(dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|dep| nodes.get(dep).map(|n| (&n.dir, &n.raw_bytes)))
+                .collect();
+            fingerprint((
+                &node.dir,
+                &node.raw_bytes,
+                context,
+                model.stamps.get(dir).copied().flatten(),
+                upstream,
+            ))
+        })
+    };
 
     for layer in model.pom_layers.clone() {
         let mut pending_layer = Vec::new();
@@ -2344,12 +2439,17 @@ pub(crate) fn plan_with_receipts(
                 continue;
             };
             let repo_pom = repo_artifact_dir(local_repo, &g, &a, &v).join(format!("{a}-{v}.pom"));
-            let mut artifact =
-                Artifact::inspect(local_repo, repo_pom.clone(), None, node, context)?;
-            artifact.rewrites_pom = rewrites_pom.contains(&dir);
+            let mut artifact = Artifact::inspect(
+                local_repo,
+                repo_pom.clone(),
+                None,
+                node,
+                context,
+                rewrite_source(&dir, node),
+            )?;
             let reason = if !repo_pom.is_file() {
                 Some(BuildReason::Missing)
-            } else if pom_bytes_differ(&node.raw_bytes, &repo_pom) {
+            } else if artifact.pom_changed(node) {
                 Some(BuildReason::Outdated)
             } else {
                 None
@@ -2426,9 +2526,9 @@ pub(crate) fn plan_with_receipts(
                 Some(source.clone()),
                 node,
                 context,
+                rewrite_source(&dir, node),
             )?;
             artifact.external = external;
-            artifact.rewrites_pom = rewrites_pom.contains(&dir);
             artifact.target_name = final_names.get(&dir).cloned();
             for path in sources.files.into_keys() {
                 let name = format!("{:?}", path.strip_prefix(&dir).unwrap_or(&path));
@@ -2453,10 +2553,10 @@ pub(crate) fn plan_with_receipts(
                                 .is_some_and(|time| *time > installed)
                 });
             let has_pom = repo_pom.is_file();
-            let pom_changed = has_pom && pom_bytes_differ(&node.raw_bytes, &repo_pom);
+            let pom_changed = has_pom && artifact.pom_changed(node);
             let replaced = artifact_changed(&artifact);
             // 其他工作副本的同坐标 JAR 不能当作本项目产物。普通源码编辑仍保留增量编译。
-            let owner = artifact.previous.rsplit_once('\t');
+            let owner = artifact.owner().rsplit_once('\t');
             let previous_source = source
                 .rsplit_once('+')
                 .filter(|_| external.is_some())
@@ -2565,7 +2665,7 @@ pub(crate) fn plan_with_receipts(
                     || retry.contains(key.as_str())
                     || (reason.is_some()
                         && (!built
-                            || artifact.previous
+                            || artifact.owner()
                                 != format!("{source}\t{}", artifact.stamp.as_ref().unwrap())))
                     || !jar_deps
                         .get(&dir)
@@ -2828,7 +2928,7 @@ mod tests {
 
     #[test]
     fn changed_inputs_cannot_publish_a_receipt() -> Result<()> {
-        for change in ["source", "pom", "context", "module"] {
+        for change in ["web", "source", "pom", "context", "module"] {
             let tmp = tempfile::tempdir()?;
             let root = canonicalize_clean(tmp.path())?;
             let repo = root.join("repo");
@@ -2841,6 +2941,7 @@ mod tests {
             state.begin()?;
             fs::write(&jar, "rebuilt")?;
             match change {
+                "web" => fixture_module(&root, "web", &depends_on("other"))?,
                 "source" => {
                     fs::create_dir_all(root.join("lib/src"))?;
                     fs::write(root.join("lib/src/C.java"), "class C {}")?;
@@ -2896,6 +2997,32 @@ mod tests {
             assert_eq!(next.state.finish().is_ok(), content == Some("fake-jar"));
         }
         assert!(plan()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_target_respects_jar_budget() -> Result<()> {
+        for size in [crate::abi::MAX_JAR, crate::abi::MAX_JAR + 1] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            fixture_module(&root, "lib", "")?;
+            fs::File::create(repo.join("g/lib/1/lib-1.jar"))?.set_len(size)?;
+            fs::remove_file(repo.join("g/lib/1/lib-1.pom"))?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::copy(root.join("lib/pom.xml"), repo.join("g/lib/1/lib-1.pom"))?;
+            fs::create_dir_all(root.join("lib/target"))?;
+            fs::File::create(root.join("lib/target/lib-1.jar"))?.set_len(size)?;
+            let accepted = size == crate::abi::MAX_JAR;
+            assert_eq!(state.finish().is_ok(), accepted, "{size}");
+            assert_eq!(
+                web.join("target/quicklauncher-sources.pending").exists(),
+                !accepted
+            );
+        }
         Ok(())
     }
 
@@ -3048,6 +3175,44 @@ mod tests {
         fs::write(&record, owner)?;
         fs::write(&jar, "replaced jar")?;
         assert!(plan(None)?.jars[0].clean);
+
+        // 经生产入口 module_plan_with_options（含 JDK 指纹追踪）同样应平滑迁移 0.2.4 记录。
+        let tools_dir = root.join("tools");
+        let bin = tools_dir.join("bin");
+        fs::create_dir_all(&bin)?;
+        #[cfg(unix)]
+        for exe in ["java", "javac", "mvn"] {
+            std::os::unix::fs::symlink("/usr/bin/true", bin.join(exe))?;
+        }
+        #[cfg(windows)]
+        for exe in ["java.exe", "javac.exe", "mvn.cmd"] {
+            fs::write(bin.join(exe), b"")?;
+        }
+        let stamp_after = artifact_stamp(&jar).unwrap();
+        let owner_after = format!(
+            "{lib:?}\t{:016x}\t{stamp_after}",
+            fingerprint(&Sources::default().files)
+        );
+        fs::write(&record, &owner_after)?;
+        fs::write(
+            &manifest,
+            format!("{lib:?} {jar:?}\n@{jar:?}\t{stamp_after}\n"),
+        )?;
+        let tools = crate::toolchain::Toolchain {
+            jdk: Some(tools_dir.clone()),
+            maven: Some(tools_dir),
+            maven_settings: None,
+        };
+        let mut migrated =
+            crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?;
+        assert!(migrated.prep.is_empty());
+        migrated.prepare()?;
+        assert_eq!(fs::read_to_string(&record)?, owner_after);
+        assert!(
+            crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?
+                .prep
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -3091,7 +3256,7 @@ mod tests {
         let launch = crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?;
         assert_eq!(launch.prep.len(), 2);
         for (i, step) in launch.prep.iter().enumerate() {
-            let args: Vec<_> = step.command.get_args().collect();
+            let args: Vec<_> = step.command().get_args().collect();
             assert_eq!(args.iter().any(|a| *a == "clean"), i == 1);
             let selector = args.windows(2).find(|pair| pair[0] == "-pl").unwrap()[1];
             assert_eq!(selector.to_string_lossy().split(',').count(), 100);
@@ -3100,7 +3265,7 @@ mod tests {
             launch
                 .prep
                 .iter()
-                .all(|s| !s.command.get_args().any(|a| a == "-T"))
+                .all(|s| !s.command().get_args().any(|a| a == "-T"))
         );
         fs::create_dir(root.join("lib"))?;
         fs::write(root.join("lib/maven-core-3.9.6.jar"), "fixture")?;
@@ -3110,7 +3275,7 @@ mod tests {
             && std::env::var_os("MAVEN_ARGS").is_none()
         {
             for step in parallel.prep {
-                let args = step.command.get_args().collect::<Vec<_>>();
+                let args = step.command().get_args().collect::<Vec<_>>();
                 assert!(args.windows(2).any(|a| a == ["-T", "2"]));
             }
         }
@@ -3122,7 +3287,7 @@ mod tests {
             configured
                 .prep
                 .iter()
-                .all(|s| !s.command.get_args().any(|a| a == "-T"))
+                .all(|s| !s.command().get_args().any(|a| a == "-T"))
         );
         Ok(())
     }
@@ -3520,7 +3685,517 @@ mod tests {
             )?;
             state.finish_with_receipt()?;
             assert!(!web.join("target/quicklauncher-sources.pending").exists());
+            let plan = || plan_dependencies(&web, &repo, Some(&root));
+            for _ in 0..2 {
+                let mut hot = plan()?;
+                assert!(hot.is_empty(), "{plugin}");
+                hot.state.begin()?;
+                hot.state.finish()?;
+            }
+            let pom = jar.with_extension("pom");
+            let installed = fs::read(&pom)?;
+            fs::write(&pom, "<project/>")?;
+            assert!(plan()?.jars[0].clean);
+            fs::write(&pom, installed)?;
+            let local = root.join("lib/pom.xml");
+            fs::write(
+                &local,
+                fs::read_to_string(&local)?.replace("1.0.0", "1.0.1"),
+            )?;
+            assert!(plan()?.jars[0].clean);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_parent_pom_invalidates_children_only_on_change() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        fixture_module(
+            &root,
+            "parent",
+            "<packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+        )?;
+        fixture_module(
+            &root,
+            "lib",
+            "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+        )?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        let pom = repo.join("g/parent/1/parent-1.pom");
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        fs::remove_file(&pom)?;
+        let mut state = plan()?.state;
+        state.begin()?;
+        fs::write(
+            &pom,
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><!-- flattened --></project>",
+        )?;
+        install_pending(&state)?;
+        state.finish()?;
+        assert!(plan()?.is_empty());
+        fs::write(
+            &pom,
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><!-- replaced --></project>",
+        )?;
+        let changed = plan()?;
+        assert_eq!(changed.pom_count(), 1);
+        assert!(changed.jars[0].clean);
+        // 移除插件后，普通父 POM 不应继续使用旧的改写记录。
+        let local = root.join("parent/pom.xml");
+        fs::write(
+            &local,
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>",
+        )?;
+        let mut state = plan()?.state;
+        state.begin()?;
+        fs::copy(&local, &pom)?;
+        install_pending(&state)?;
+        state.finish()?;
+        assert!(plan()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_parent_pom_tracks_build_context() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let jdk_a = root.join("jdk-a");
+        let jdk_b = root.join("jdk-b");
+        fs::create_dir_all(&jdk_a)?;
+        fs::create_dir_all(&jdk_b)?;
+        fs::write(jdk_a.join("release"), "JAVA_VERSION=\"1.8.0_201\"")?;
+        fs::write(jdk_b.join("release"), "JAVA_VERSION=\"17.0.10\"")?;
+        let settings_file = root.join("settings.xml");
+        let write_settings = |profile: &str| {
+            fs::write(
+                &settings_file,
+                format!(
+                    "<settings><localRepository>{}</localRepository><activeProfiles><activeProfile>{profile}</activeProfile></activeProfiles></settings>",
+                    repo.display()
+                ),
+            )
+        };
+        write_settings("profile-a")?;
+
+        fixture_module(
+            &root,
+            "parent",
+            "<packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+        )?;
+        fixture_module(
+            &root,
+            "lib",
+            "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+        )?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        let repo_pom = repo.join("g/parent/1/parent-1.pom");
+        let flattened = "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><!-- flattened --></project>";
+        let plan_with = |jdk: &Path| -> Result<DependencyPlan> {
+            let (resolved_repo, mut settings) =
+                crate::toolchain::BuildSettings::read(&root, None, Some(&settings_file))?;
+            settings.track_jdk(jdk.to_path_buf())?;
+            plan_with_receipts(&web, &resolved_repo, Some(&root), &[], settings)
+        };
+
+        // 1. 首次使用 profile-a + jdk-a 安装改写后的父 POM，热启动应为零构建。
+        fs::remove_file(&repo_pom)?;
+        let mut first = plan_with(&jdk_a)?;
+        assert_eq!(first.pom_count(), 1);
+        first.state.begin()?;
+        fs::write(&repo_pom, flattened)?;
+        install_pending(&first.state)?;
+        first.state.finish()?;
+        assert!(plan_with(&jdk_a)?.is_empty());
+
+        // 2. 切换 settings.xml 激活 Profile（仓库与父 POM 源码不变）必须重建父 POM 并清理下游。
+        write_settings("profile-b")?;
+        let profile_changed = plan_with(&jdk_a)?;
+        assert_eq!(profile_changed.pom_count(), 1);
+        assert!(profile_changed.jars[0].clean);
+
+        // 恢复 profile-a 后热启动仍可复用。
+        write_settings("profile-a")?;
+        assert!(plan_with(&jdk_a)?.is_empty());
+
+        // 3. 切换 JDK 必须重建改写型父 POM 并清理下游。
+        let jdk_changed = plan_with(&jdk_b)?;
+        assert_eq!(jdk_changed.pom_count(), 1);
+        assert!(jdk_changed.jars[0].clean);
+
+        // 4. 修改父 POM 所在目录的 .mvn/maven.config 必须重建改写型父 POM 并清理下游。
+        fs::create_dir_all(root.join("parent/.mvn"))?;
+        fs::write(root.join("parent/.mvn/maven.config"), "-Palt")?;
+        let mvn_changed = plan_with(&jdk_a)?;
+        assert_eq!(mvn_changed.pom_count(), 1);
+        assert!(mvn_changed.jars[0].clean);
+        fs::remove_dir_all(root.join("parent/.mvn"))?;
+        assert!(plan_with(&jdk_a)?.is_empty());
+
+        // 5. 旧版缺少构建上下文的 !pom 记录应执行一次保守重建，提交后恢复热启动。
+        let key = fingerprint(repo_pom.strip_prefix(&repo).unwrap());
+        let record = repo.join(".quicklauncher").join(format!("{key:016x}"));
+        let legacy_source =
+            fingerprint((root.join("parent"), fs::read(root.join("parent/pom.xml"))?));
+        fs::write(
+            &record,
+            format!(
+                "\n!pom {legacy_source:016x} {:016x}",
+                fingerprint(flattened.as_bytes())
+            ),
+        )?;
+        let mut migrated = plan_with(&jdk_a)?;
+        assert_eq!(migrated.pom_count(), 1);
+        migrated.state.begin()?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&repo_pom, flattened)?;
+        install_pending(&migrated.state)?;
+        migrated.state.finish()?;
+        assert!(plan_with(&jdk_a)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_rewrite_plugin_and_invalid_repo_pom_cannot_commit_or_reuse() -> Result<()> {
+        // 1. 仅在 pluginManagement 中声明 maven-shade-plugin，未实际激活时不得放行损坏或改写后的仓库 POM。
+        {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(
+                &root,
+                "lib",
+                "<build><pluginManagement><plugins><plugin><artifactId>maven-shade-plugin</artifactId><version>3.5.0</version></plugin></plugins></pluginManagement></build>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let jar = repo.join("g/lib/1/lib-1.jar");
+            fs::remove_file(&jar)?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::write(&jar, "rebuilt-jar")?;
+            fs::write(jar.with_extension("pom"), "not valid xml")?;
+            assert!(state.finish_with_receipt().is_err());
+            assert!(web.join("target/quicklauncher-sources.pending").exists());
+            assert!(!plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+        }
+
+        // 2. 实际启用了 flatten-maven-plugin，但仓库 POM 损坏、缺坐标或坐标错配时必须拒绝提交且保留 pending。
+        for bad_pom in [
+            "not valid xml",
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><broken></project>",
+            "<settings><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></settings>",
+            "<project/>",
+            "<project><groupId>g</groupId><artifactId>wrong</artifactId><version>1</version></project>",
+            "<project><groupId>other</groupId><artifactId>lib</artifactId><version>1</version></project>",
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>2</version></project>",
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(
+                &root,
+                "lib",
+                "<build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId><version>1.5.0</version></plugin></plugins></build>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let jar = repo.join("g/lib/1/lib-1.jar");
+            fs::remove_file(&jar)?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::write(&jar, "rebuilt-jar")?;
+            fs::write(jar.with_extension("pom"), bad_pom)?;
+            assert!(
+                state.finish_with_receipt().is_err(),
+                "无效改写仓库 POM 应拒绝提交：{bad_pom}"
+            );
+            assert!(web.join("target/quicklauncher-sources.pending").exists());
+            let key = fingerprint(jar.strip_prefix(&repo).unwrap());
+            assert!(
+                !repo
+                    .join(".quicklauncher")
+                    .join(format!("{key:016x}"))
+                    .exists(),
+                "失败提交不得写入来源记录：{bad_pom}"
+            );
+            assert!(!plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+        }
+
+        // 3. 父 POM 在 pluginManagement 中管理插件、子模块在 plugins 中实际激活时，合法改写 POM（含继承 GAV、占位符、复杂插件配置、命名空间前缀及 GBK 注释）可提交并热复用。
+        let mut gbk_pom = b"<?xml version=\"1.0\" encoding=\"GBK\"?>\r\n<project><!-- ".to_vec();
+        gbk_pom.extend_from_slice(&[0xB1, 0xBE, 0xB5, 0xD8]);
+        gbk_pom.extend_from_slice(
+            b" --><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></project>",
+        );
+        for valid_pom in [
+            b"<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>lib</artifactId><!-- shade --></project>".as_slice(),
+            b"<project><groupId>g</groupId><artifactId>lib</artifactId><version>${revision}</version><!-- shade --></project>".as_slice(),
+            br#"<m:project xmlns:m="http://maven.apache.org/POM/4.0.0"><m:groupId>g</m:groupId><m:artifactId>lib</m:artifactId><m:version>1</m:version></m:project>"#.as_slice(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><project xmlns="http://maven.apache.org/POM/4.0.0"><groupId>g</groupId><artifactId>lib</artifactId><version>1</version><properties><empty.prop/><a.b>1</a.b></properties><dependencies><dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>1.7.36</version><exclusions><exclusion><groupId>c</groupId><artifactId>d</artifactId></exclusion></exclusions></dependency></dependencies><build><plugins><plugin><artifactId>maven-shade-plugin</artifactId><configuration combine.children="append"><transformers><transformer implementation="a"/><transformer implementation="b"/></transformers></configuration></plugin></plugins></build></project>"#.as_slice(),
+            gbk_pom.as_slice(),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(
+                &root,
+                "parent",
+                "<packaging>pom</packaging><build><pluginManagement><plugins><plugin><artifactId>maven-shade-plugin</artifactId><version>3.5.0</version></plugin></plugins></pluginManagement></build>",
+            )?;
+            fixture_module(
+                &root,
+                "lib",
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent><build><plugins><plugin><artifactId>maven-shade-plugin</artifactId></plugin></plugins></build>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let jar = repo.join("g/lib/1/lib-1.jar");
+            fs::remove_file(&jar)?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::write(&jar, "rebuilt-jar")?;
+            fs::write(jar.with_extension("pom"), valid_pom)?;
+            state.finish_with_receipt()?;
+            assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_parent_pom_tracks_upstream_parents_and_boms() -> Result<()> {
+        // 1. 本地祖父 POM 修改（以及另一 Web 先安装新版祖父 POM 后），启用 flatten 的中间父 POM 必须重装。
+        {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(
+                &root,
+                "grand",
+                "<packaging>pom</packaging><properties><ver>1</ver></properties>",
+            )?;
+            fixture_module(
+                &root,
+                "parent",
+                "<parent><groupId>g</groupId><artifactId>grand</artifactId><version>1</version><relativePath>../grand/pom.xml</relativePath></parent><packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+            )?;
+            fixture_module(
+                &root,
+                "lib",
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let grand_pom = repo.join("g/grand/1/grand-1.pom");
+            let parent_pom = repo.join("g/parent/1/parent-1.pom");
+            fs::remove_file(&parent_pom)?;
+            let mut first = plan_dependencies(&web, &repo, Some(&root))?.state;
+            first.begin()?;
+            fs::write(
+                &parent_pom,
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><properties><ver>1</ver></properties></project>",
+            )?;
+            install_pending(&first)?;
+            first.finish()?;
+            assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+
+            fs::write(
+                root.join("grand/pom.xml"),
+                "<project><groupId>g</groupId><artifactId>grand</artifactId><version>1</version><packaging>pom</packaging><properties><ver>2</ver></properties></project>",
+            )?;
+            let next = plan_dependencies(&web, &repo, Some(&root))?;
+            let poms: Vec<_> = next.all_poms().into_iter().map(|m| m.artifact_id).collect();
+            assert_eq!(poms, ["grand", "parent"]);
+            assert!(next.jars[0].clean);
+
+            // 即使其他 Web 已提前将新版 grand 安装入库，仍必须重装展平的 parent。
+            fs::copy(root.join("grand/pom.xml"), &grand_pom)?;
+            let next_after_grand = plan_dependencies(&web, &repo, Some(&root))?;
+            let poms: Vec<_> = next_after_grand
+                .all_poms()
+                .into_iter()
+                .map(|m| m.artifact_id)
+                .collect();
+            assert_eq!(poms, ["parent"]);
+            assert!(next_after_grand.jars[0].clean);
+        }
+
+        // 2. 仓库外部父 POM 修改后，继承它的改写型本地父 POM 必须重装。
+        {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            let ext_dir = repo.join("ext/ext-parent/1");
+            fs::create_dir_all(&ext_dir)?;
+            let ext_pom = ext_dir.join("ext-parent-1.pom");
+            fs::write(
+                &ext_pom,
+                "<project><groupId>ext</groupId><artifactId>ext-parent</artifactId><version>1</version><packaging>pom</packaging><properties><k>v1</k></properties></project>",
+            )?;
+            fixture_module(
+                &root,
+                "parent",
+                "<parent><groupId>ext</groupId><artifactId>ext-parent</artifactId><version>1</version><relativePath/></parent><packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+            )?;
+            fixture_module(
+                &root,
+                "lib",
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let parent_pom = repo.join("g/parent/1/parent-1.pom");
+            fs::remove_file(&parent_pom)?;
+            let mut first = plan_dependencies(&web, &repo, Some(&root))?.state;
+            first.begin()?;
+            fs::write(
+                &parent_pom,
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><properties><k>v1</k></properties></project>",
+            )?;
+            install_pending(&first)?;
+            first.finish()?;
+            assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+
+            fs::write(
+                &ext_pom,
+                "<project><groupId>ext</groupId><artifactId>ext-parent</artifactId><version>1</version><packaging>pom</packaging><properties><k>v2</k></properties></project>",
+            )?;
+            let next = plan_dependencies(&web, &repo, Some(&root))?;
+            let poms: Vec<_> = next.all_poms().into_iter().map(|m| m.artifact_id).collect();
+            assert_eq!(poms, ["parent"]);
+            assert!(next.jars[0].clean);
+        }
+
+        // 3. 本地导入 BOM 修改后，导入它的改写型本地父 POM 必须重装。
+        {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(
+                &root,
+                "bom",
+                "<packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>ext</groupId><artifactId>dep</artifactId><version>1</version></dependency></dependencies></dependencyManagement>",
+            )?;
+            fixture_module(
+                &root,
+                "parent",
+                "<packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+            )?;
+            fixture_module(
+                &root,
+                "lib",
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+            )?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let parent_pom = repo.join("g/parent/1/parent-1.pom");
+            fs::remove_file(&parent_pom)?;
+            let mut first = plan_dependencies(&web, &repo, Some(&root))?.state;
+            first.begin()?;
+            fs::write(
+                &parent_pom,
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>",
+            )?;
+            install_pending(&first)?;
+            first.finish()?;
+            assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+
+            fs::write(
+                root.join("bom/pom.xml"),
+                "<project><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>ext</groupId><artifactId>dep</artifactId><version>2</version></dependency></dependencies></dependencyManagement></project>",
+            )?;
+            let next = plan_dependencies(&web, &repo, Some(&root))?;
+            let poms: Vec<_> = next.all_poms().into_iter().map(|m| m.artifact_id).collect();
+            assert_eq!(poms, ["bom", "parent"]);
+            assert!(next.jars[0].clean);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tampered_reused_rewritten_pom_rejects_commit_even_with_same_stamp() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        fixture_module(
+            &root,
+            "lib-a",
+            "<build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build>",
+        )?;
+        fixture_module(&root, "lib-b", "")?;
+        let web_deps = format!("{}{}", depends_on("lib-a"), depends_on("lib-b"))
+            .replace("</dependencies><dependencies>", "");
+        fixture_module(&root, "web", &web_deps)?;
+
+        let jar_a = repo.join("g/lib-a/1/lib-a-1.jar");
+        let pom_a = jar_a.with_extension("pom");
+        let jar_b = repo.join("g/lib-b/1/lib-b-1.jar");
+        fs::remove_file(&jar_a)?;
+
+        let pom_v1 = "<project><groupId>g</groupId><artifactId>lib-a</artifactId><version>1</version><!-- v1 --></project>";
+        let pom_v2 = "<project><groupId>g</groupId><artifactId>lib-a</artifactId><version>1</version><!-- v2 --></project>";
+        assert_eq!(pom_v1.len(), pom_v2.len());
+
+        let mut first = plan_dependencies(&web, &repo, Some(&root))?.state;
+        first.begin()?;
+        fs::write(&jar_a, "jar-a")?;
+        fs::write(&pom_a, pom_v1)?;
+        first.finish()?;
+
+        fs::remove_file(&jar_b)?;
+        let plan = plan_dependencies(&web, &repo, Some(&root))?;
+        assert_eq!(plan.jars.len(), 1);
+        assert_eq!(plan.jars[0].artifact_id, "lib-b");
+        let mut state = plan.state;
+        state.begin()?;
+        fs::write(&jar_b, "jar-b-new")?;
+
+        let mtime = fs::metadata(&pom_a)?.modified()?;
+        fs::write(&pom_a, pom_v2)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&pom_a)?
+            .set_modified(mtime)?;
+
+        assert!(state.finish().is_err());
+        assert!(web.join("target/quicklauncher-sources.pending").exists());
+
+        // 无旧 !pom 记录的改写型父 POM（初始仓库 POM 与源码一致）在构建期间被同时间戳篡改，同样必须拒绝提交。
+        let tmp2 = tempfile::tempdir()?;
+        let root2 = canonicalize_clean(tmp2.path())?;
+        let repo2 = root2.join("repo");
+        let web2 = root2.join("web");
+        fixture_module(
+            &root2,
+            "parent",
+            "<packaging>pom</packaging><build><plugins><plugin><artifactId>flatten-maven-plugin</artifactId></plugin></plugins></build><!-- v1 -->",
+        )?;
+        fixture_module(
+            &root2,
+            "lib-b",
+            "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+        )?;
+        fixture_module(&root2, "web", &depends_on("lib-b"))?;
+        let parent_repo_pom = repo2.join("g/parent/1/parent-1.pom");
+        let jar_b2 = repo2.join("g/lib-b/1/lib-b-1.jar");
+        fs::remove_file(&jar_b2)?;
+        let mut state2 = plan_dependencies(&web2, &repo2, Some(&root2))?.state;
+        state2.begin()?;
+        fs::write(&jar_b2, "new-b")?;
+        let mtime2 = fs::metadata(&parent_repo_pom)?.modified()?;
+        let replaced = fs::read_to_string(&parent_repo_pom)?.replace("v1", "v2");
+        fs::write(&parent_repo_pom, replaced)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&parent_repo_pom)?
+            .set_modified(mtime2)?;
+        assert!(state2.finish().is_err());
+        assert!(web2.join("target/quicklauncher-sources.pending").exists());
         Ok(())
     }
 
@@ -4181,17 +4856,15 @@ mod tests {
             assert_eq!(next.state.reuse_after_first_install(), expected);
             assert!(next.state.skipped.contains(&root.join("right-only")));
             assert_eq!(next.state.skipped.contains(&root.join("down")), flag == 0);
-            let mut command = std::process::Command::new("mvn");
-            command.args(["-pl", "all", "clean", "install"]);
-            let mut step = crate::LaunchStep {
-                label: String::new(),
-                command,
-                selection: Some((std::process::Command::new("mvn"), next.jars[2..].to_vec())),
-            };
-            assert!(step.retain_pending(&next.state));
-            let args: Vec<_> = step.command.get_args().collect();
+            let step = crate::LaunchStep::deferred_jar(
+                std::process::Command::new("mvn"),
+                &next.jars[2..],
+                false,
+            );
+            let (_, command) = next.state.next_install(&mut std::iter::once(step)).unwrap();
+            let args: Vec<_> = command.get_args().collect();
             assert_eq!(args[0], "-pl");
-            assert_eq!(&args[2..], ["clean", "install"]);
+            assert_eq!(&args[2..], ["clean", "install", "-Dmaven.test.skip=true"]);
             let selector = args[1].to_string_lossy();
             assert!(!selector.contains("right-only"));
             assert!(selector.contains("g:custom-child"));
@@ -4713,6 +5386,28 @@ mod tests {
         let renamed = plan()?;
         assert_eq!(renamed.jars.len(), 3);
         assert!(renamed.jars.iter().all(|m| m.clean));
+        Ok(())
+    }
+
+    #[test]
+    fn deep_idea_project_resolves_local_dependencies_within_scope() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let web = root.join("a/b/c/d/e/f/web");
+        fixture_module(&root, "lib", "")?;
+        fixture_module(web.parent().unwrap(), "web", &depends_on("lib"))?;
+        fs::create_dir(root.join(".idea"))?;
+        fs::write(
+            root.join(".idea/misc.xml"),
+            r#"<project><component name="MavenProjectsManager"><option name="originalFiles"><list>
+            <option value="$PROJECT_DIR$/a/b/c/d/e/f/web/pom.xml"/>
+            <option value="$PROJECT_DIR$/lib/pom.xml"/>
+        </list></option></component></project>"#,
+        )?;
+        let repo = root.join("empty");
+        assert!(plan_dependencies(&web, &repo, Some(&root.join("a")))?.is_empty());
+        let plan = plan_dependencies(&web, &repo, Some(&root))?;
+        assert_eq!(plan.jars[0].dir, root.join("lib"));
         Ok(())
     }
 

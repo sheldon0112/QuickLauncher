@@ -34,7 +34,7 @@ git diff --cached --check
 | 桌面 | `concurrent_archive_round_trip_and_clear`、`archive_write_failure_keeps_page_and_reports_error`、`long_log_pages_limit_bytes_without_losing_lines` | 双流合计十万行逐页核对顺序及清屏，模拟只读文件回退，长中文行分页按 512 KiB 原始文本限制并保留完整行 |
 | 核心 | `only_maven_tomcat_goals` | 筛选 IDEA Maven 目标与 XML 转义 |
 | 核心 | `resolves_nested_idea_modules_bom_and_detects_missing_and_outdated`、`merges_nested_idea_misc_xml_and_handles_non_utf8_pom`、`deep_bom_truncation_does_not_poison_shallow_cache`、`respects_scope_root_and_filters_classifier_and_non_jar_type`、`module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga`、`rejects_mismatched_version_coordinates`、`resolves_local_repository_priority_and_ignores_comments` | IDEA 多级模块清单合并、非 UTF-8 POM 容错、嵌套子模块、BOM 拓扑分层与深度截断防污染、安全批量 `-pl` 与嵌套/重复坐标回退、工作目录边界与 classifier 过滤、本地仓库优先级、缺失与源码/POM 更新增量判定及噪音过滤 |
-| 核心 | `selects_only_child_environment`、`discovers_idea_user_settings_with_run_config_precedence`、`module_plan_uses_idea_user_settings_and_explicit_override` | 检查工具路径、子进程环境、IDEA `userSettingsFile` 优先级（手动覆盖 > 运行配置级 > 项目级）、`-s` 命令参数构造与 `retain_pending` 重排去重 |
+| 核心 | `selects_only_child_environment`、`discovers_idea_user_settings_with_run_config_precedence`、`module_plan_uses_idea_user_settings_and_explicit_override` | 检查工具路径、子进程环境、IDEA `userSettingsFile` 优先级（手动覆盖 > 运行配置级 > 项目级）、`-s` 命令参数构造与 `next_install` 跳过整批、收窄混合批次及重新判断并行条件 |
 | 桌面 | `removes_only_launcher_records` | 旧配置、同名前缀、保留原 POM 与扫描隐藏 |
 | 桌面 | `tool_selection_is_scoped_and_resettable` | 环境按项目保存、隔离及恢复默认 |
 | 核心 | `partial_scan`、`resolve_port`、`inherited_port_keeps_module_available` | 损坏配置与正常配置并存，忽略端口注释，解析本地属性并拒绝循环，继承属性交给 Maven |
@@ -107,18 +107,25 @@ git diff --cached --check
 - `unchanged_repository_requires_fresh_identical_target` 对比旧目标、不同内容以及新生成的相同内容。模拟命令退出成功但没有更新产物时应保留待重试记录。JDK 用例在确认可复用后替换同长度同修改时间的首批 JAR，提交必须失败。`same_timestamp_pom_and_custom_final_name_jar_are_accepted` 验证同时间戳等长父 POM 更新与自定义 `<finalName>` 目标 JAR 比对。
 - `idea_candidates_scale_linearly` 分别用 100、200 个共享 workspace 的模块及 100 份独立运行配置，检查首次命中只遍历一个候选，全部查询后反向再查一遍，累计遍历次数应为 100、200、100。`indexed_idea_candidates_preserve_fallback_order` 先查询其他模块建立索引，再依次删除匹配的 settings 文件，验证同目录候选顺序、文件名排序、跨目录优先级和首个失效路径。
 - `shared_idea_xml_is_parsed_once_per_request` 用 100 个模块共享 4 份 XML，核对单次请求只解析 4 次、范围收窄时不越界、损坏文件修复后下次请求立即生效。Unix 用例 `shared_idea_symlink_expands_macros_per_project` 验证两个项目通过符号链接共享 XML 时只解析一次，分别按各自目录展开 `$PROJECT_DIR$`。
-- `idea_settings_are_keyed_by_module` 检查同项目两个独立配置和一个默认应用。界面用例 `module-settings` 与 `same-project-refresh` 验证切换后显示当前应用配置、默认应用无徽标、项目名不变时正式扫描替换缓存配置。运行配置文件缺失时检查回退到项目配置，再移除项目配置，检查直启日志明确提示 Maven 默认配置。手动指定和扫描范围之外的文件不应触发自动回退提示。
+- `scan_reuses_idea_xml_and_rechecks_inputs` 验证扫描和查询共用一次解析，等长改写后重新解析，删除 settings 后不沿用旧路径。
+- `identical_target_respects_jar_budget` 保持仓库 JAR 大小和修改时间不变。与目标内容相同时，16 MiB 可通过，增加一个字节后应拒绝提交并保留 pending。
+- 界面用例“清屏成功后即使快照失败也不能搜索或复制旧日志”和“清屏成功后快照失败会清除旧诊断、定位和复制入口”在清屏后模拟快照异常，核对旧行、旧诊断卡片和定位高亮立即移除，搜索关闭、复制按钮禁用，点击「诊断」显示暂无失败诊断。
+- `idea_settings_are_keyed_by_module` 检查设置窗口提前跳过模块配置准备与扫描，主窗口区分同项目两个独立配置和一个默认应用。界面用例 `module-settings` 与 `same-project-refresh` 验证切换后显示当前应用配置、默认应用无徽标、项目名不变时正式扫描替换缓存配置。运行配置文件缺失时检查回退到项目配置，再移除项目配置，检查直启日志明确提示 Maven 默认配置。手动指定和扫描范围之外的文件不应触发自动回退提示。
 - `module_plan_uses_idea_user_settings_and_explicit_override` 在同一仓库切换 settings 路径、原地修改配置，检查热启动零安装、旧计划拒绝、提交失败保留重试记录。`settings_snapshot_tracks_effective_files` 检查默认文件新增和全局配置变化，指定 -s 时不跟踪被覆盖的用户文件。
 - `independent_parent_context_invalidates_hot_build` 在独立父 POM 的 .mvn 下修改 maven.config，检查旧回执不能复用、下游 clean 和提交前删除配置时拒绝成功。`module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregator_poms` 检查独立 JAR 工作目录新增 jvm.config 后拒绝旧计划。
-- `migrate_024_owner_with_default_settings` 构造旧版仓库来源与 Web 清单，验证升级及热启动均无需重新安装，仓库记录保持原样。指定自定义配置、修改或移除默认配置、来源目录不符或替换 JAR 时应清理重建。
+- `migrate_024_owner_with_default_settings` 构造旧版仓库来源与 Web 清单，验证经内部接口与生产入口 `module_plan_with_options`（含 JDK 指纹追踪）升级及热启动均无需重新安装，仓库记录保持原样。指定自定义配置、修改或移除默认配置、来源目录不符或替换 JAR 时应清理重建。
 - 界面用例 `draft-refresh` 在编辑 JDK 或配置文件期间返回新的项目工具信息，核对保存请求的三个字段。`epoch-menu` 先打开选区菜单，同周期追加后菜单仍可用，新周期首页成功后菜单关闭，复制全部只包含新日志。
+- `deep_idea_settings_respect_project_scope` 和 `deep_idea_project_resolves_local_dependencies_within_scope` 验证七层应用既能读取项目内的运行配置和模块清单，又不会越过项目根。
+- `flatten_or_shade_plugin_commit_allows_rewritten_repo_pom` 模拟安装后连续两次热启动，再分别修改仓库及源 POM。`rewritten_parent_pom_invalidates_children_only_on_change`、`rewritten_parent_pom_tracks_build_context` 与 `rewritten_parent_pom_tracks_upstream_parents_and_boms` 覆盖父 POM 改写、切换 settings Profile/JDK/`.mvn`、本地祖父 POM / 跨 Web 预装祖父 POM / 外部仓库父 POM / 本地导入 BOM 变更、旧版缺少上下文记录的保守迁移、仓库替换、插件移除和下游清理。`inactive_rewrite_plugin_and_invalid_repo_pom_cannot_commit_or_reuse` 与 `tampered_reused_rewritten_pom_rejects_commit_even_with_same_stamp` 验证仅在 `<pluginManagement>` 声明插件、仓库 POM 损坏/坐标错配、复杂改写 POM（含命名空间前缀、GBK 注释、`<transformers>` 与 `<exclusions>`）放行，以及构建期间已复用改写 POM（含无旧 `!pom` 记录场景）被等长同时间戳替换时均拒绝提交并保留 pending。
+- `rejects_invalid_settings_even_after_repository` 覆盖仓库路径之后的 XML 损坏、全局配置错误，以及文档外 XML 声明/DOCTYPE、非法 DOCTYPE 名称与声明、非法或乱序 XML 声明属性与非法编码名、属性间缺空白、非法元素与属性名、属性值含 `<` 或裸 `&`、重复属性、文本含 `]]>` 或裸 `&`、无效 standalone、原始及字符引用解码出的非法控制字符，并确认合法命名空间、单引号声明、`SYSTEM` DOCTYPE 与 `<?m2e ...?>` 处理指令不误杀。`lifecycle` 用上述多类损坏配置分别在开启和跳过构建重启路径下验证：实例 ID 不变、原进程未收到停止信号、聚合 POM 未被覆盖且报错含文件路径。
+- `changed_inputs_cannot_publish_a_receipt` 在安装时更换 Web 的依赖声明，验证拒绝提交且保留 pending。`module_plan_uses_idea_user_settings_and_explicit_override` 在相同仓库切换 JDK 并切回，验证清理重建、同一 JDK 热启动及预检后 release 文件变化。
 - `aggregate_target_context_is_rechecked` 在预检后新增 `target/.mvn/maven.config`，再验证热启动、配置变化重建和提交前删除文件。`default_settings_preserve_legacy_jars_until_changed` 分别验证临时用户与全局 settings 的首次兼容、显式指定、后续修改和删除。临时 HOME 下写入仅含 `<settings/>` 的 `.m2/settings.xml`，再运行 `alternating_independent_installs_need_two_batches` 仍应分两批安装。
 - 界面用例 `refresh-failure` 在编辑工具时让正式扫描后的查询失败，验证旧配置隐藏且草稿不写回。`epoch-error` 模拟新实例首页损坏，检查旧日志无法复制，恢复后从首页读取且只复制新内容。`broken-page` 仍应保留同周期日志和游标。
 - `cross_layer_parallelism_and_custom_context` 使用两个独立模块和一个共同下游，验证合批并行、旧插件回退和 Web 配置隔离。在临时仓库用 Maven 3.9 和明确版本的标准插件复跑，先中断一次安装使三项都需要 clean，再检查双线程构建顺序以及热启动零安装。
 - `cancelled_claim_notifies_waiters_without_releasing_capacity` 在仍持有子进程时取消管线。共享者应立刻收到失败，容量等待者应等到清理完成。`cancelled_claim_rejects_new_shared_request_synchronously_and_isolates_maven_settings` 验证 `maven_settings` 不同时拒绝共享，且取消中的 `Claim` 同步拒绝新共享请求。`second_capacity_wait_preserves_completed_shared_receipts` 验证共享等待完成后二次进入容量等待仍保留已完成回执。
 - `slow_archive_does_not_block_pump_or_repopulate_clear` 在持有存储锁时写日志并清屏，检查管道不被阻塞。`unreadable_page_preserves_states_and_cursor` 截断归档后检查状态仍可用，界面用例 `broken-page` 验证保留日志和游标。
 - `completed_shared_chain_is_not_installed_twice` 复现两个服务共享公共模块和中间层，确认第二个请求复用本轮已安装的中间层，未变私有模块不影响共享，缺失的私有模块仍单独构建，配套 POM 缺失或输入变化时拒绝复用。`alternating_independent_installs_need_two_batches` 检查两个 100 模块批次的线程参数、未知版本和已有 Maven 配置回退。
-- Unix 桌面测试 `shared_build_waits_replans_and_cancels_independently` 用模拟命令阻塞安装，检查三个服务只安装一次共享 JAR、等待者独立取消、工具不一致拒绝、失败传播，以及三组独立安装达到上限后自动恢复。`skip_deps_start_respects_scope_root_for_idea_settings` 验证跳过本地依赖直启时 `scope_root` 截断外层 IDEA `userSettingsFile`。
+- Unix 桌面测试 `shared_build_waits_replans_and_cancels_independently` 用模拟命令阻塞安装，检查三个服务只安装一次共享 JAR、等待者独立取消、工具不一致拒绝、失败传播，以及三组独立安装达到上限后自动恢复；排队时修改临时 `projects.json`，核对子进程收到更新后的 `JAVA_HOME`。`queued_build_reloads_all_tool_sources_and_ignores_stale_receipts` 进一步覆盖等待期间切换项目 Maven、修改全局默认 JDK、更换项目 `maven_settings` 切换仓库、损坏 `projects.json` 失败中止，以及共享等待期间切换环境后拒绝复用旧构建回执。`skip_deps_start_respects_scope_root_for_idea_settings` 验证跳过本地依赖直启时 `scope_root` 截断外层 IDEA `userSettingsFile`。
 - 在隔离 Maven 仓库中修改上游常量，用 `javap -constants` 核对下游新值。删除类和重命名资源后，用 `jar tf` 确认旧条目消失。破坏接口后应中止，修复后重试，再次启动应无构建步骤。
 - 让同坐标不同版本的两个 JAR 依次依赖另一个可合批的上游 JAR，检查安装计划从上游开始，拆步后仍保持依赖顺序。
 - 在工作区外层 IDEA 清单中同时列出两个项目，移除当前项目的同名组件。CLI 和桌面端都应隔离平行项目。桌面端使用最深的启用扫描根，一级 Web 和聚合根保留同级组件。
@@ -145,7 +152,7 @@ git diff --cached --check
 运行桌面包测试及 npm run test:ui。使用临时应用验证以下反例。
 
 - 先输出内存异常，再输出独立的未知异常，报告不能沿用内存异常或上段编译计数。重启时若停止旧实例失败，保留实例和停止失败提示，不生成预检报告。
-- 两个同名模块报同样错误时仍可根据路径与端口区分。折叠报告后从快捷窗口查看诊断，应重新展开。定位后从快捷窗口重启应跟随新实例，手动暂停时保持阅读位置。复制诊断不应点亮日志复制按钮。
+- 两个同名模块报同样错误时仍可根据路径与端口区分。折叠报告后从快捷窗口查看诊断，应重新展开。定位后从快捷窗口重启应跟随新实例，手动暂停时应清空旧日志和选区菜单，保持暂停，恢复时只复制新实例内容。搜索期间重启应关闭旧搜索并清除命中。复制诊断不应点亮日志复制按钮。
 
 - 占用临时端口后启动，诊断应显示端口，不能跳转上次日志。重启预检失败仍保留原实例，主动停止无失败卡片。
 - 两个同名应用只让一个失败。正常启动前打印可恢复的连接错误，就绪后输出方法缺失并意外退出。只允许失败应用显示方法错误。跨归档页、搜索暂停及级别筛选时，定位仍应命中原始行，恢复跟随后还原筛选。

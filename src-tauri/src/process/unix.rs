@@ -513,6 +513,43 @@ time.sleep(10)"#,
         assert_ne!(old, instance);
         assert_eq!(crate::read_snapshot(&jobs, id).ports[id], Some(free));
         fs::write(&aggregate, "marker").unwrap();
+        let broken = dir.join("broken.xml");
+        for bad_xml in [
+            "<settings><broken></settings>",
+            "<settings/><?xml version=\"1.0\"?>",
+            "<settings><1bad/></settings>",
+            "<settings><server id=\"a<b\"/></settings>",
+            "<settings><password>ab]]>cd</password></settings>",
+            "<settings/><!DOCTYPE settings>",
+            "<settings><a b=\"1\"c=\"2\"/></settings>",
+            "<?xml version=\"1.0\" bogus=\"1\"?><settings/>",
+            "<settings><password>&#1;</password></settings>",
+        ] {
+            fs::write(&broken, bad_xml).unwrap();
+            for build in [true, false] {
+                let err = crate::process::perform_with_repo(
+                    &jobs,
+                    id,
+                    "restart",
+                    Some(instance),
+                    build,
+                    Some(&repo),
+                    None,
+                    || {
+                        Ok(Toolchain {
+                            maven_settings: Some(broken.clone()),
+                            ..tools()?
+                        })
+                    },
+                )
+                .0
+                .unwrap_err();
+                assert!(err.contains("broken.xml"), "xml={bad_xml} err={err}");
+                assert_eq!(jobs.lock().unwrap()[id].instance, Some(instance));
+                assert!(!web.join("stopping").exists());
+                assert_eq!(fs::read_to_string(&aggregate).unwrap(), "marker");
+            }
+        }
         // 另一个启动器正在安装时，重启预检不能停止现有服务或改写聚合文件。
         let external = fs::File::open(web.join("target/quicklauncher-sources.lock")).unwrap();
         external.try_lock().unwrap();
@@ -823,7 +860,7 @@ set -e
 case " $* " in
   *" install "*)
     echo install >> ../runs
-    while [ ! -e ../release ]; do [ -e ../runs ] || exit 1; sleep 0.03; done
+    while [ ! -e ../allow-install ]; do [ -e ../runs ] || exit 1; sleep 0.03; done
     if [ -e ../fail ]; then exit 1; fi
     name=common
     if [ -f name ]; then name=$(cat name); fi
@@ -831,7 +868,7 @@ case " $* " in
     mkdir -p "$dir"
     cp "../$name/pom.xml" "$dir/$name-1.pom"
     echo jar > "$dir/$name-1.jar" ;;
-  *" tomcat7:run "*) touch served; exec sleep 20 ;;
+  *" tomcat7:run "*) echo "$JAVA_HOME" > served; exec sleep 20 ;;
   *) exit 2 ;;
 esac
 "#,
@@ -862,15 +899,19 @@ esac
                 .insert(id.into(), test_job(id, web, None));
         }
         let start = |id| {
-            crate::process::perform_with_repo(
+            let defaults = tools().unwrap();
+            let root = root.clone();
+            crate::process::perform_with_loader(
                 &jobs,
                 id,
                 "start",
                 None,
                 true,
                 Some(&repo),
-                Some(&root),
-                tools,
+                move |_, project| {
+                    let data = crate::projects::Projects::load(&root.join("projects.json"))?;
+                    Ok((data.tools_for(project, &defaults), Some(root.clone())))
+                },
             )
             .0
             .unwrap()
@@ -903,7 +944,7 @@ esac
             Some(&root),
             || {
                 Ok(Toolchain {
-                    jdk: Some(other),
+                    jdk: Some(other.clone()),
                     maven: Some(root.clone()),
                     maven_settings: None,
                 })
@@ -916,20 +957,20 @@ esac
         let snap = crate::read_snapshot(&jobs, "c");
         assert_eq!(snap.states["c"], "构建中");
         perform(&jobs, "c", "stop", snap.instances.get("c").copied(), tools).unwrap();
-        fs::write(root.join("release"), "").unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
         wait(&|| root.join("a/served").exists() && root.join("b/served").exists());
         assert!(!root.join("c/served").exists());
         assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "install\n");
         crate::process::stop_all(&jobs).unwrap();
         fs::remove_file(repo.join("g/common/1/common-1.jar")).unwrap();
-        for file in ["a/served", "b/served", "release", "runs"] {
+        for file in ["a/served", "b/served", "allow-install", "runs"] {
             fs::remove_file(root.join(file)).unwrap();
         }
         fs::write(root.join("fail"), "").unwrap();
         start("a");
         wait(&|| root.join("runs").exists());
         start("b");
-        fs::write(root.join("release"), "").unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
         wait(&|| crate::read_snapshot(&jobs, "b").states["b"] == "异常");
         assert_eq!(
             crate::read_snapshot(&jobs, "b").diagnosis.unwrap().code,
@@ -938,7 +979,7 @@ esac
         assert!(!root.join("b/served").exists());
         assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "install\n");
         // 三组互不相交的依赖，前两个安装进程被闸门阻塞，第三个必须等待名额。
-        for file in ["release", "runs", "fail"] {
+        for file in ["allow-install", "runs", "fail"] {
             fs::remove_file(root.join(file)).unwrap();
         }
         for id in ["a", "b", "c"] {
@@ -962,7 +1003,10 @@ esac
         );
         let queued = crate::read_snapshot(&jobs, "c");
         assert!(queued.lines.iter().any(|l| l.contains("构建名额")));
-        fs::write(root.join("release"), "").unwrap();
+        // 排队期间切换项目 JDK，恢复时实际子进程必须采用新配置。
+        let config = serde_json::json!({"added": [], "hidden": [], "tools": {"c": {"jdk": other}}});
+        fs::write(root.join("projects.json"), config.to_string()).unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
         wait(&|| {
             ["a", "b", "c"]
                 .iter()
@@ -976,6 +1020,330 @@ esac
             3
         );
         crate::process::stop_all(&jobs).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("c/served")).unwrap().trim(),
+            other.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn queued_build_reloads_all_tool_sources_and_ignores_stale_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let settings_a = root.join("settings-a.xml");
+        let settings_b = root.join("settings-b.xml");
+        fs::write(
+            &settings_a,
+            format!(
+                "<settings><localRepository>{}</localRepository></settings>",
+                repo_a.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &settings_b,
+            format!(
+                "<settings><localRepository>{}</localRepository></settings>",
+                repo_b.display()
+            ),
+        )
+        .unwrap();
+
+        let make_jdk = |name: &str, version: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::write(dir.join("release"), format!("JAVA_VERSION=\"{version}\"")).unwrap();
+            for exe in ["java", "javac"] {
+                std::os::unix::fs::symlink("/usr/bin/true", dir.join("bin").join(exe)).unwrap();
+            }
+            dir
+        };
+        let jdk_a = make_jdk("jdk-a", "1.8.0_201");
+        let jdk_b = make_jdk("jdk-b", "17.0.10");
+
+        let make_maven = |name: &str, tag: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            let mvn = dir.join("bin/mvn");
+            let script = format!(
+                r#"#!/bin/sh
+set -e
+settings=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-s" ]; then settings="$a"; prev=""; continue; fi
+  if [ "$a" = "-s" ]; then prev="-s"; fi
+done
+repo="{default_repo}"
+if [ -n "$settings" ]; then
+  case "$settings" in
+    *settings-b.xml) repo="{repo_b}" ;;
+    *settings-a.xml) repo="{repo_a}" ;;
+  esac
+fi
+case " $* " in
+  *" install "*)
+    name=common
+    if [ -f name ]; then name=$(cat name); fi
+    echo "{tag}:$JAVA_HOME:$MAVEN_HOME:$settings:$name" >> "{root}/runs"
+    while [ ! -e "{root}/allow-install" ]; do [ -e "{root}/runs" ] || exit 1; sleep 0.03; done
+    dir="$repo/g/$name/1"
+    mkdir -p "$dir"
+    cp "{root}/$name/pom.xml" "$dir/$name-1.pom"
+    echo "{tag}:$JAVA_HOME:$settings" > "$dir/$name-1.jar" ;;
+  *" tomcat7:run "*)
+    echo "{tag}|$JAVA_HOME|$MAVEN_HOME|$settings" > served
+    exec sleep 20 ;;
+  *) exit 2 ;;
+esac
+"#,
+                tag = tag,
+                default_repo = repo_a.display(),
+                repo_a = repo_a.display(),
+                repo_b = repo_b.display(),
+                root = root.display(),
+            );
+            fs::write(&mvn, script).unwrap();
+            fs::set_permissions(mvn, fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        };
+        let maven_a = make_maven("maven-a", "A");
+        let maven_b = make_maven("maven-b", "B");
+
+        let default_file = root.join("defaults.json");
+        let write_defaults = |jdk: &std::path::Path, maven: &std::path::Path| {
+            let defaults = Toolchain {
+                jdk: Some(jdk.to_path_buf()),
+                maven: Some(maven.to_path_buf()),
+                maven_settings: Some(settings_a.clone()),
+            };
+            fs::write(&default_file, serde_json::to_string(&defaults).unwrap()).unwrap();
+        };
+        write_defaults(&jdk_a, &maven_a);
+
+        let jobs = Jobs::default();
+        let make_web = |id: &str, dep: &str| {
+            let lib_dir = root.join(dep);
+            if !lib_dir.exists() {
+                fs::create_dir_all(&lib_dir).unwrap();
+                fs::write(
+                    lib_dir.join("pom.xml"),
+                    format!("<project><groupId>g</groupId><artifactId>{dep}</artifactId><version>1</version></project>"),
+                )
+                .unwrap();
+            }
+            let web = root.join(id);
+            fs::create_dir_all(&web).unwrap();
+            fs::write(web.join("name"), dep).unwrap();
+            fs::write(
+                web.join("pom.xml"),
+                format!("<project><artifactId>{id}</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>{dep}</artifactId><version>1</version></dependency></dependencies></project>"),
+            )
+            .unwrap();
+            jobs.lock()
+                .unwrap()
+                .insert(id.into(), test_job(id, web, None));
+        };
+
+        let start = |id: &str| {
+            let root = root.clone();
+            let default_file = default_file.clone();
+            crate::process::perform_with_loader(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                None,
+                move |_, project| {
+                    let defaults: Toolchain =
+                        serde_json::from_slice(&fs::read(&default_file).map_err(crate::error)?)
+                            .map_err(crate::error)?;
+                    let data = crate::projects::Projects::load(&root.join("projects.json"))?;
+                    Ok((data.tools_for(project, &defaults), Some(root.clone())))
+                },
+            )
+            .0
+            .unwrap()
+        };
+
+        let wait = |condition: &dyn Fn() -> bool, inspect: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{inspect}: {:?}",
+                    crate::read_snapshot(&jobs, inspect).lines
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. 容量排队期间同时变更：项目 Maven、全局默认 JDK、项目 settings（切换到 repo-b）。
+        let limit = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+        let blockers: Vec<String> = (0..limit).map(|i| format!("blk-{i}")).collect();
+        for (i, id) in blockers.iter().enumerate() {
+            make_web(id, &format!("lib-blk-{i}"));
+            start(id);
+        }
+        make_web("q-mvn", "lib-mvn");
+        make_web("q-def", "lib-def");
+        make_web("q-set", "lib-set");
+        for id in ["q-mvn", "q-def", "q-set"] {
+            start(id);
+            assert!(
+                crate::read_snapshot(&jobs, id)
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("构建名额"))
+            );
+        }
+
+        // 等待期间修改全局默认 JDK 和 projects.json（项目 Maven + 项目 settings 切换仓库）。
+        write_defaults(&jdk_b, &maven_a);
+        let cfg = serde_json::json!({
+            "added": [],
+            "hidden": [],
+            "tools": {
+                "q-mvn": { "maven": maven_b },
+                "q-set": { "maven_settings": settings_b }
+            }
+        });
+        fs::write(root.join("projects.json"), cfg.to_string()).unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
+
+        for id in ["q-mvn", "q-def", "q-set"] {
+            wait(&|| root.join(id).join("served").exists(), id);
+        }
+        crate::process::stop_all(&jobs).unwrap();
+
+        let mvn_served = fs::read_to_string(root.join("q-mvn/served")).unwrap();
+        assert_eq!(
+            mvn_served.trim(),
+            format!(
+                "B|{}|{}|{}",
+                jdk_b.display(),
+                maven_b.display(),
+                settings_a.display()
+            )
+        );
+        let def_served = fs::read_to_string(root.join("q-def/served")).unwrap();
+        assert_eq!(
+            def_served.trim(),
+            format!(
+                "A|{}|{}|{}",
+                jdk_b.display(),
+                maven_a.display(),
+                settings_a.display()
+            )
+        );
+        let set_served = fs::read_to_string(root.join("q-set/served")).unwrap();
+        assert_eq!(
+            set_served.trim(),
+            format!(
+                "A|{}|{}|{}",
+                jdk_b.display(),
+                maven_a.display(),
+                settings_b.display()
+            )
+        );
+        assert!(repo_b.join("g/lib-set/1/lib-set-1.jar").is_file());
+        assert!(!repo_a.join("g/lib-set/1/lib-set-1.jar").exists());
+
+        // 2. 等待期间损坏 projects.json，恢复时必须失败且不以旧配置启动服务。
+        for file in ["allow-install", "runs"] {
+            let _ = fs::remove_file(root.join(file));
+        }
+        write_defaults(&jdk_a, &maven_a);
+        fs::write(root.join("projects.json"), r#"{"added":[],"hidden":[]}"#).unwrap();
+        for (i, id) in blockers.iter().enumerate() {
+            let dep = format!("lib-blk2-{i}");
+            let b_id = format!("{id}-b2");
+            make_web(&b_id, &dep);
+            start(&b_id);
+        }
+        make_web("q-bad", "lib-bad");
+        start("q-bad");
+        assert!(
+            crate::read_snapshot(&jobs, "q-bad")
+                .lines
+                .iter()
+                .any(|l| l.contains("构建名额"))
+        );
+        fs::write(root.join("projects.json"), "{").unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
+        wait(
+            &|| crate::read_snapshot(&jobs, "q-bad").states["q-bad"] == "异常",
+            "q-bad",
+        );
+        assert!(!root.join("q-bad/served").exists());
+        crate::process::stop_all(&jobs).unwrap();
+
+        // 3. 共享等待期间修改环境后，旧构建回执不得让新环境跳过重建。
+        for file in ["allow-install", "runs"] {
+            let _ = fs::remove_file(root.join(file));
+        }
+        write_defaults(&jdk_a, &maven_a);
+        fs::write(root.join("projects.json"), r#"{"added":[],"hidden":[]}"#).unwrap();
+        make_web("share-a", "shared-core");
+        make_web("share-b", "shared-core");
+        start("share-a");
+        wait(&|| root.join("runs").exists(), "share-a");
+        start("share-b");
+        assert!(
+            crate::read_snapshot(&jobs, "share-b")
+                .lines
+                .iter()
+                .any(|l| l.contains("等待"))
+        );
+        // share-b 在等待期间切换到 jdk_b（仓库仍是 repo-a），不得复用 share-a 用 jdk_a 生成的回执。
+        let switched = serde_json::json!({
+            "added": [],
+            "hidden": [],
+            "tools": {
+                "share-b": { "jdk": jdk_b }
+            }
+        });
+        fs::write(root.join("projects.json"), switched.to_string()).unwrap();
+        fs::write(root.join("allow-install"), "").unwrap();
+        wait(
+            &|| root.join("share-a/served").exists() && root.join("share-b/served").exists(),
+            "share-b",
+        );
+        crate::process::stop_all(&jobs).unwrap();
+
+        let runs = fs::read_to_string(root.join("runs")).unwrap();
+        let shared_runs: Vec<_> = runs
+            .lines()
+            .filter(|l| l.ends_with(":shared-core"))
+            .collect();
+        assert_eq!(
+            shared_runs.len(),
+            2,
+            "等待期间切换 JDK 后不能复用旧回执跳过安装：{runs}"
+        );
+        assert!(
+            shared_runs
+                .iter()
+                .any(|l| l.contains(jdk_a.to_str().unwrap()))
+        );
+        assert!(
+            shared_runs
+                .iter()
+                .any(|l| l.contains(jdk_b.to_str().unwrap()))
+        );
+        assert!(
+            fs::read_to_string(root.join("share-a/served"))
+                .unwrap()
+                .contains(jdk_a.to_str().unwrap())
+        );
+        assert!(
+            fs::read_to_string(root.join("share-b/served"))
+                .unwrap()
+                .contains(jdk_b.to_str().unwrap())
+        );
     }
 
     #[test]
@@ -1177,6 +1545,8 @@ esac
                         .0
                         .is_err()
                     );
+                    // 恢复预检前的输入，原构建才能提交相同的依赖图。
+                    write_web_pom("");
                     let failed = crate::read_snapshot(&jobs, id);
                     assert_eq!(failed.instances.get(id).copied(), inst);
                     let report = failed.diagnosis.unwrap();

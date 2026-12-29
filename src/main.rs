@@ -19,21 +19,20 @@ fn main() -> Result<()> {
                 eprintln!("{line}");
             }
             plan.prepare()?;
-            for step in &mut plan.prep {
-                if !step.retain_pending(&plan.state) {
-                    continue;
-                }
-                eprintln!("[QuickLauncher] 正在{}…", step.label);
-                let status = step.command.status()?;
+            let building = !plan.prep.is_empty();
+            let mut steps = plan.prep.into_iter();
+            while let Some((label, mut command)) = plan.state.next_install(&mut steps) {
+                eprintln!("[QuickLauncher] 正在{label}…");
+                let status = command.status()?;
                 if !status.success() {
-                    return Err(format!("{}失败（{status}）", step.label).into());
+                    return Err(format!("{label}失败（{status}）").into());
                 }
                 let reused = plan.state.reuse_after_first_install();
                 if reused > 0 {
                     eprintln!("[QuickLauncher] 公共模块编译接口未变，复用 {reused} 个下游模块");
                 }
             }
-            if !plan.prep.is_empty() {
+            if building {
                 plan.state.finish()?;
             }
             #[cfg(unix)]

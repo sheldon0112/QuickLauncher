@@ -91,8 +91,21 @@ fn module_settings(
     settings
 }
 
+fn idea_settings_for_window(
+    window: &str,
+    load: impl FnOnce() -> BTreeMap<String, PathBuf>,
+) -> BTreeMap<String, PathBuf> {
+    if window == "main" {
+        load()
+    } else {
+        BTreeMap::new()
+    }
+}
+
 #[tauri::command]
-pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Result<Options> {
+pub async fn tool_options(window: tauri::WebviewWindow, refresh: Option<bool>) -> Result<Options> {
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
     let force_refresh = refresh.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let base = discovered_tools(force_refresh)?;
@@ -104,16 +117,18 @@ pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Resul
         jdks.insert(base.default_jdk);
         mavens.insert(base.default_maven);
 
-        let projects_cfg = crate::projects::Projects::load(&crate::projects::file(&app)?)?;
+        let projects_cfg = crate::projects::load_for(&app)?;
         let configured = projects_cfg.tools().clone();
-        let idea_settings = quicklauncher::desktop_root()
-            .ok()
-            .map_or_else(BTreeMap::new, |root| {
-                module_settings(&app.state::<Jobs>(), &projects_cfg, &root)
-            });
-        for t in configured.values().cloned() {
-            jdks.extend(t.jdk);
-            mavens.extend(t.maven);
+        let idea_settings = idea_settings_for_window(&label, || {
+            quicklauncher::desktop_root()
+                .ok()
+                .map_or_else(BTreeMap::new, |root| {
+                    module_settings(&app.state::<Jobs>(), &projects_cfg, &root)
+                })
+        });
+        for t in configured.values() {
+            jdks.extend(t.jdk.iter().cloned());
+            mavens.extend(t.maven.iter().cloned());
         }
         jdks.remove(&jdk);
         mavens.remove(&maven);
@@ -163,14 +178,24 @@ mod tests {
             job.module.project = "demo".into();
             jobs.lock().unwrap().insert(id, job);
         }
-        let settings = module_settings(&jobs, &Default::default(), &root);
+        assert!(
+            idea_settings_for_window("settings", || {
+                panic!("设置窗口不应准备或扫描模块配置")
+            })
+            .is_empty()
+        );
+        let settings = idea_settings_for_window("main", || {
+            module_settings(&jobs, &Default::default(), &root)
+        });
         assert_eq!(settings.len(), 2);
         assert_eq!(settings["demo/a"], root.join("demo/a/settings.xml"));
         assert_eq!(settings["demo/b"], root.join("demo/b/settings.xml"));
 
         // 新一轮 tool_options 必须重新读取已变化的文件。
         fs::write(root.join("demo/a/.idea/workspace.xml"), "<project/>").unwrap();
-        let refreshed = module_settings(&jobs, &Default::default(), &root);
+        let refreshed = idea_settings_for_window("main", || {
+            module_settings(&jobs, &Default::default(), &root)
+        });
         assert_eq!(refreshed.len(), 1);
         assert_eq!(refreshed["demo/b"], root.join("demo/b/settings.xml"));
     }
