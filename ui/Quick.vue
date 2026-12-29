@@ -2,7 +2,7 @@
 import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Play, RotateCw, PanelTop, Square, Settings, Globe, Terminal } from "lucide-vue-next";
-import { syncPorts, type Module, type Snapshot } from "./modules";
+import { stableRecord, syncPorts, type Module, type Snapshot } from "./modules";
 import { baseName, isAbsPath, pathSegments } from "./platform";
 import { prefs, theme, shortcutLabel, openSettings } from "./preferences";
 const input = ref<HTMLInputElement>(),
@@ -76,7 +76,7 @@ async function refresh(ticket: number) {
   try {
     const s = await invoke<Snapshot>("snapshot", { id: "" });
     if (ticket !== session || busy.value) return;
-    states.value = s.states;
+    states.value = stableRecord(states.value, s.states);
     const id = results.value[selected.value]?.id;
     if (s.catalog) {
       const list = sorted(s.catalog);
@@ -92,7 +92,7 @@ async function refresh(ticket: number) {
     }
     syncPorts(items.value, s.ports);
     // 列表和端口都可能改变筛选结果，原目标消失时等待用户重新选择。
-    instances.value = s.instances;
+    instances.value = stableRecord(instances.value, s.instances);
     if (id) selected.value = results.value.findIndex((m) => m.id === id);
     loadError.value = "";
     ready.value = true;

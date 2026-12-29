@@ -108,6 +108,8 @@ async function windowFor(t, scenario) {
           const cached = ["First", "Second"].map((name) => ({
             id: "Cached/" + name, project: "Cached", port: null,
           }));
+          if (["same-project-refresh", "refresh-failure", "draft-refresh"].includes(s) && a.cached)
+            return { ...result, modules: items.slice(0, 1) };
           if (a.cached) return { ...result, modules: s.endsWith("-cache") ? cached : [] };
           window.scans++;
           if(s==="failed-cache") throw new Error("后台扫描失败");
@@ -125,6 +127,7 @@ async function windowFor(t, scenario) {
           return null;
         }
         if (cmd === "pick_folder" && a.kind === "scan") return "/other";
+        if (cmd === "pick_maven_settings") return "/custom/settings_override.xml";
         if (cmd === "pick_idea") return "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe";
         if (cmd === "save_scan_settings") {
           window.calls.push([cmd, a]);
@@ -191,6 +194,38 @@ async function windowFor(t, scenario) {
               lines: firstModule ? [a.since ? "旧模块尾页" : "旧模块首页"] : ["新模块"],
               log_epoch: firstModule ? 1 : 2, log_end: a.since ? 2 : 1,
               log_more: firstModule && !a.since, log_reset: !a.since,
+            };
+          }
+          if (s === "epoch-menu") {
+            const epoch = window.nextEpoch ? 2 : 1;
+            const reset = a.epoch !== epoch;
+            const append = !reset && window.append && a.since === 1;
+            return {
+              ports: {}, states: { "Demo/Frame": "运行中" }, instances: { "Demo/Frame": epoch },
+              lines: reset ? [epoch === 1 ? "上一实例日志" : "新实例首页"] : append ? ["同周期追加"] : [],
+              log_epoch: epoch, log_reset: reset, log_end: reset ? 1 : append ? 2 : a.since,
+            };
+          }
+          if (s === "epoch-error") {
+            const old = !window.sentOld;
+            window.sentOld = true;
+            const failed = !old && !window.recover;
+            if (window.recover) window.retry ??= a;
+            return {
+              ports: {}, states: { "Demo/Frame": "运行中" },
+              instances: { "Demo/Frame": old ? 7 : 8 },
+              lines: failed ? [] : [old ? "上一实例日志" : "新实例日志"],
+              log_epoch: old ? 1 : 2, log_reset: true, log_end: failed ? 0 : 1,
+              log_more: old, log_error: failed ? "读取历史日志失败" : undefined,
+            };
+          }
+          if (s === "broken-page") {
+            (window.requests ??= []).push(a);
+            return {
+              ports: {}, states: { "Demo/Frame": a.since ? "运行中" : "构建中" },
+              instances: { "Demo/Frame": 7 }, lines: a.since ? [] : ["已加载日志"],
+              log_epoch: 1, log_end: a.since ? 0 : 1, log_more: !a.since,
+              log_error: a.since ? "读取历史日志失败" : undefined,
             };
           }
           if (s === "paged") {
@@ -291,6 +326,7 @@ async function windowFor(t, scenario) {
           if (s === "same-default-tool") {
             return {
               configured: { Demo: { jdk: "/jdk17", maven: null } },
+              ideaSettings: {},
               jdk: [
                 { path: "/jdk17", version: "17" },
                 { path: "/jdk8", version: "8" },
@@ -298,8 +334,49 @@ async function windowFor(t, scenario) {
               maven: [{ path: "/mvn", version: "3.9" }],
             };
           }
+          if (s === "draft-refresh") {
+            const fresh = window.scans > 0;
+            if (fresh) await new Promise((r) => (window.finish = r));
+            return {
+              configured: fresh ? { Demo: { jdk: "/jdk17", maven: "/mvn39", maven_settings: "/new.xml" } } : {},
+              jdk: [{ path: "/jdk", version: "8" }, { path: "/jdk11", version: "11" }, { path: "/jdk17", version: "17" }],
+              maven: [{ path: "/mvn", version: "3.6" }, { path: "/mvn39", version: "3.9" }],
+            };
+          }
+          if (s === "refresh-failure" && window.scans) {
+            await new Promise((r) => (window.finish = r));
+            throw new Error("刷新工具失败");
+          }
+          if (["same-project-refresh", "refresh-failure", "module-settings"].includes(s)) {
+            return {
+              configured: {},
+              ideaSettings: {
+                "Demo/Frame": window.scans ? "/new/frame.xml" : "/cached/old.xml",
+                ...(s === "module-settings" ? { "Demo/Bidder": "/new/bidder.xml" } : {}),
+              },
+              jdk: [{ path: "/jdk", version: "8" }],
+              maven: [{ path: "/mvn", version: "3.9" }],
+            };
+          }
+          if (s === "idea-maven-settings") {
+            return {
+              configured: {},
+              ideaSettings: window.scans > 0 ? Object.fromEntries(items.map(({ id }) => [id, "/work/maven/conf/settings_cqs.xml"])) : {},
+              jdk: [{ path: "/default", version: "8" }],
+              maven: [{ path: "/work/maven", version: "3.6.3" }],
+            };
+          }
+          if (s === "win-default-maven-settings") {
+            return {
+              configured: {},
+              ideaSettings: { "Demo/Frame": "c:\\work\\maven\\conf\\settings.xml" },
+              jdk: [{ path: "C:\\jdk8", version: "8" }],
+              maven: [{ path: "C:\\Work\\Maven", version: "3.6.3" }],
+            };
+          }
           return {
             configured: { Demo: { jdk: "/custom", maven: null } },
+            ideaSettings: {},
             jdk: [
               { path: "/default", version: "8" },
               { path: "/custom", version: "21" },
@@ -453,6 +530,15 @@ test("折叠收藏和项目互不影响，搜索临时显示匹配项", async (t
   assert.equal(await demo.isVisible(), false);
   await p.locator("nav").getByText("收藏", { exact: true }).click();
   await demo.waitFor();
+});
+
+test("历史日志损坏仍刷新状态并保留已加载日志与游标", async (t) => {
+  const p = await windowFor(t, "broken-page");
+  await p.locator(".warn").filter({ hasText: "读取历史日志失败" }).waitFor();
+  await p.locator("article").first().getByText("运行中").waitFor();
+  await p.locator(".output").getByText("已加载日志").waitFor();
+  await p.waitForFunction(() => window.requests.length >= 3);
+  assert.equal(await p.evaluate(() => window.requests.at(-1).since), 1);
 });
 
 test("日志右键可取消或清屏，只清除当前模块", async (t) => {
@@ -755,19 +841,7 @@ test("日志支持工具栏和右键复制全部或选中内容，暂停图标�
   assert.equal(await p.evaluate(() => window.calls.length), 2);
 
   // 选中局部日志后右键可复制选中内容
-  const lastRow = output.locator("div").last();
-  await lastRow.evaluate((el) => {
-    const textNode = Array.from(el.childNodes).find(
-      (n) => n.nodeType === Node.TEXT_NODE && n.nodeValue,
-    );
-    const range = document.createRange();
-    range.setStart(textNode, 0);
-    range.setEnd(textNode, 5);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  });
-  await lastRow.click({ button: "right" });
+  await openSelectionMenu(output);
   await p.getByRole("button", { name: "复制选中内容", exact: true }).click();
   assert.deepEqual(await p.evaluate(() => window.calls.at(-1)), [
     "copy_text",
@@ -1133,3 +1207,173 @@ test("自动构建本地依赖开关与主窗口互补启动按钮联动", async
   assert.equal(await quickBuilding.locator("footer.red").innerText(), "服务尚未就绪，暂无法打开网页");
   assert.deepEqual(await quickBuilding.evaluate(() => window.calls), []);
 });
+
+test("项目环境栏与编辑弹窗展示 IDEA userSettingsFile 并支持手动覆盖与恢复自动", async (t) => {
+  const p = await windowFor(t, "idea-maven-settings");
+  const env = p.locator(".environment");
+  await env.waitFor();
+  assert.ok((await env.innerText()).includes("settings_cqs.xml"));
+  await env.click();
+  const dlg = p.locator("dialog[open]");
+  await dlg.waitFor();
+  await dlg
+    .locator("select#maven-settings option")
+    .filter({ hasText: "自动（IDEA） — settings_cqs.xml" })
+    .waitFor({ state: "attached" });
+  await dlg.getByText("IDEA 自动识别：/work/maven/conf/settings_cqs.xml").waitFor();
+
+  // 手动选择自定义 settings.xml 并保存
+  await dlg.getByRole("button", { name: "选择文件…" }).click();
+  assert.equal(
+    await dlg.locator("select#maven-settings").inputValue(),
+    "/custom/settings_override.xml",
+  );
+  await dlg.locator(".primary").click();
+  await dlg.waitFor({ state: "detached" });
+  const calls = await p.evaluate(() => window.calls);
+  assert.deepEqual(calls.at(-1), [
+    "set_tools",
+    {
+      key: "Demo",
+      tools: {
+        jdk: null,
+        maven: null,
+        maven_settings: "/custom/settings_override.xml",
+      },
+    },
+  ]);
+
+  // 再次打开选择文件后切到自动再切回自定义，无需重选即可保留原自定义项
+  await env.click();
+  await dlg.waitFor();
+  await dlg.getByRole("button", { name: "选择文件…" }).click();
+  await dlg.locator("select#maven-settings").selectOption({ index: 0 });
+  assert.equal(
+    await dlg.locator("select#maven-settings option").count(),
+    2,
+  );
+  await dlg
+    .locator("select#maven-settings")
+    .selectOption("/custom/settings_override.xml");
+  assert.equal(
+    await dlg.locator("select#maven-settings").inputValue(),
+    "/custom/settings_override.xml",
+  );
+  await dlg.locator("select#maven-settings").selectOption({ index: 0 });
+  await dlg.locator(".primary").click();
+  await dlg.waitFor({ state: "detached" });
+  const calls2 = await p.evaluate(() => window.calls);
+  assert.deepEqual(calls2.at(-1), [
+    "set_tools",
+    {
+      key: "Demo",
+      tools: { jdk: null, maven: null, maven_settings: null },
+    },
+  ]);
+
+  // Windows 路径大小写不同但指向默认 Maven conf/settings.xml 时不在环境栏误显徽标
+  const winPage = await windowFor(t, "win-default-maven-settings");
+  const winEnv = winPage.locator(".environment");
+  await winEnv.waitFor();
+  assert.ok(!(await winEnv.innerText()).includes("settings.xml"));
+});
+
+test("同项目各应用分别显示 IDEA 配置，编辑项目时提示差异", async (t) => {
+  const p = await windowFor(t, "module-settings");
+  const env = p.locator(".environment");
+  assert.match(await env.innerText(), /frame\.xml/);
+  await p.locator("article").filter({ hasText: "Bidder" }).click();
+  assert.match(await env.innerText(), /bidder\.xml/);
+  await env.click();
+  await p.locator("dialog .location").filter({ hasText: "各应用分别" }).waitFor();
+});
+
+test("正式扫描后同项目更新工具信息，默认应用不继承其他应用的配置", async (t) => {
+  const p = await windowFor(t, "same-project-refresh");
+  const env = p.locator(".environment");
+  const bidder = p.locator("article").filter({ hasText: "Bidder" });
+  await bidder.waitFor();
+  assert.match(await env.innerText(), /frame\.xml/);
+  await bidder.click();
+  assert.doesNotMatch(await env.innerText(), /\.xml/);
+  await env.click();
+  await p.locator("dialog .location").filter({ hasText: "各应用分别" }).waitFor();
+});
+
+test("正式扫描后工具刷新失败不允许继续使用旧配置", async (t) => {
+  const p = await windowFor(t, "refresh-failure");
+  await p.locator(".environment").click();
+  const dlg = p.locator("dialog[open]");
+  await dlg.getByRole("button", { name: "选择文件…" }).click();
+  await p.waitForFunction(() => !!window.finish);
+  await p.evaluate(() => window.finish());
+  await p.getByText(/刷新工具失败/).waitFor({ state: "attached" });
+  assert.equal(await p.locator(".environment").count(), 0);
+  await dlg.locator(".primary").click();
+  await dlg.getByText(/启动环境信息不可用/).waitFor();
+  assert.deepEqual(await p.evaluate(() => window.calls), []);
+});
+
+test("新实例首页失败清除旧日志并从首页恢复", async (t) => {
+  const p = await windowFor(t, "epoch-error");
+  await p.getByText("读取历史日志失败").waitFor();
+  assert.equal(await p.locator(".output").getByText("上一实例日志").count(), 0);
+  assert.ok(await p.getByTitle("复制全部日志").isDisabled());
+  await p.evaluate(() => { window.recover = true; });
+  await p.locator(".output").getByText("新实例日志").waitFor();
+  assert.equal(await p.evaluate(() => window.retry.since ?? 0), 0);
+  await p.getByTitle("复制全部日志").click();
+  assert.deepEqual(await p.evaluate(() => window.calls), [["copy_text", { text: "新实例日志" }]]);
+});
+
+async function openSelectionMenu(output) {
+  const lastRow = output.locator("div").last();
+  await lastRow.evaluate((el) => {
+    const textNode = Array.from(el.childNodes).find(
+      (n) => n.nodeType === Node.TEXT_NODE && n.nodeValue,
+    );
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 5);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  });
+  await lastRow.click({ button: "right" });
+}
+
+test("正常换代清除旧日志菜单，同周期追加保留选区", async (t) => {
+  const p = await windowFor(t, "epoch-menu");
+  const output = p.locator(".output");
+  await output.getByText("上一实例日志").waitFor();
+  await openSelectionMenu(output);
+  const copy = p.getByRole("button", { name: "复制选中内容", exact: true });
+  await copy.waitFor();
+  await p.evaluate(() => { window.append = true; });
+  await output.getByText("同周期追加").waitFor();
+  assert.ok(await copy.isVisible());
+  await p.evaluate(() => { window.nextEpoch = true; });
+  await output.getByText("新实例首页").waitFor();
+  assert.equal(await copy.count(), 0);
+  await p.getByTitle("复制全部日志").click();
+  assert.deepEqual(await p.evaluate(() => window.calls), [["copy_text", { text: "新实例首页" }]]);
+});
+
+for (const field of ["jdk", "maven_settings"]) {
+  test(`编辑 ${field} 时刷新保留草稿并合并其他最新字段`, async (t) => {
+    const p = await windowFor(t, "draft-refresh");
+    await p.locator(".environment").click();
+    const dlg = p.locator("dialog[open]");
+    if (field === "jdk") await dlg.locator("#jdk").selectOption("/jdk11");
+    else await dlg.getByRole("button", { name: "选择文件…" }).click();
+    await p.waitForFunction(() => !!window.finish);
+    await p.evaluate(() => window.finish());
+    await p.locator(".environment").filter({ hasText: "3.9" }).waitFor({ state: "attached" });
+    await dlg.locator(".primary").click();
+    assert.deepEqual(await p.evaluate(() => window.calls.at(-1)[1].tools), {
+      jdk: field === "jdk" ? "/jdk11" : "/jdk17",
+      maven: "/mvn39",
+      maven_settings: field === "jdk" ? "/new.xml" : "/custom/settings_override.xml",
+    });
+  });
+}

@@ -1,3 +1,4 @@
+pub(crate) mod scheduler;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -14,7 +15,7 @@ use std::{
     collections::VecDeque,
     io,
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus},
     sync::{
         Arc, Mutex, RwLock,
@@ -24,27 +25,24 @@ use std::{
     time::Duration,
 };
 
-pub(crate) enum PipelineStep {
-    Install(LaunchStep),
-    Serve {
-        cmd: Command,
-        port: Option<u16>,
-        state: quicklauncher::BuildState,
-    },
+struct Serve {
+    cmd: Command,
+    port: Option<u16>,
+    state: quicklauncher::BuildState,
 }
 
+#[derive(Default)]
 pub(crate) struct LaunchPipeline {
-    steps: VecDeque<PipelineStep>,
+    steps: VecDeque<LaunchStep>,
+    serve: Option<Serve>,
+    claim: Option<scheduler::Claim>,
     cancelled: bool,
 }
 
 #[cfg(test)]
 impl LaunchPipeline {
     pub(crate) fn empty_for_test() -> Self {
-        Self {
-            steps: VecDeque::new(),
-            cancelled: false,
-        }
+        Self::default()
     }
 }
 
@@ -106,6 +104,9 @@ impl Job {
             self.pipeline = None;
         } else if let Some(pipeline) = self.pipeline.as_mut() {
             pipeline.cancelled = true;
+            if let Some(claim) = &pipeline.claim {
+                claim.cancel();
+            }
         }
     }
     pub fn refresh(&mut self) {
@@ -254,11 +255,35 @@ pub(crate) fn perform_with_repo(
     scope_root: Option<&Path>,
     tools: impl FnOnce() -> Result<Toolchain>,
 ) -> (Result<()>, bool) {
+    let options = BuildOptions {
+        build_deps,
+        local_repo: local_repo.map(Path::to_owned),
+        scope_root: scope_root.map(Path::to_owned),
+    };
+    perform_request(jobs, id, op, instance, options, tools, None)
+}
+
+struct BuildOptions {
+    build_deps: bool,
+    local_repo: Option<PathBuf>,
+    scope_root: Option<PathBuf>,
+}
+
+fn perform_request(
+    jobs: &Jobs,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    options: BuildOptions,
+    tools: impl FnOnce() -> Result<Toolchain>,
+    wait: Option<&scheduler::Wait>,
+) -> (Result<()>, bool) {
     let closing = CLOSING.read().unwrap();
     if *closing {
         return (Err("应用正在退出".into()), false);
     }
     // busy 期间禁止移除或替换模块，慢操作只持有该次操作的子进程；不提前 take j.pipeline，避免预检期间误触发取消。
+    let resume = wait.is_some();
     let (path, mut child, mut output, mut port, had_pipeline) = {
         let mut entries = jobs.lock().unwrap();
         let Some(j) = entries.get_mut(id) else {
@@ -270,7 +295,17 @@ pub(crate) fn perform_with_repo(
         j.refresh();
         let has_pipeline = j.pipeline.is_some();
         let alive = j.child.is_some() || has_pipeline;
-        if op == "start" {
+        if resume {
+            if instance.is_none()
+                || instance != j.instance
+                || j.child.is_some()
+                || j.pipeline
+                    .as_ref()
+                    .is_none_or(|p| p.serve.is_some() || p.cancelled)
+            {
+                return (Err("等待的启动已取消".into()), false);
+            }
+        } else if op == "start" {
             if alive {
                 return (Err("应用已启动".into()), false);
             }
@@ -285,16 +320,17 @@ pub(crate) fn perform_with_repo(
             j.child.take(),
             j.output.clone(),
             j.module.port,
-            has_pipeline,
+            has_pipeline && !resume,
         )
     };
     let mut next_pipeline: Option<LaunchPipeline> = None;
     let mut clear_old_pipeline = false;
+    let mut waiting = None;
     let result = (|| {
         let mut launch = None;
         if op != "stop" {
             let tools = tools()?;
-            let paths = tools.paths().map_err(error)?;
+            let (jdk, maven) = tools.paths().map_err(error)?;
             let target = quicklauncher::module_port(&path).map_err(error)?;
             if let Some(p) = target {
                 {
@@ -310,18 +346,59 @@ pub(crate) fn perform_with_repo(
                 check_port(p, child.as_ref().filter(|_| port == target))?;
             }
             // 预检只构造计划，保留旧管线正在使用的聚合 POM。
-            let mut plan = quicklauncher::module_plan_with_options(
-                &path, &tools, build_deps, local_repo, scope_root,
+            let planning = std::time::Instant::now();
+            let mut plan = quicklauncher::module_plan_after_wait(
+                &path,
+                &tools,
+                options.build_deps,
+                options.local_repo.as_deref(),
+                options.scope_root.as_deref(),
+                &wait.map(scheduler::Wait::receipts).unwrap_or_default(),
             )
             .map_err(error)?;
+            if options.build_deps {
+                plan.summary.push(format!(
+                    "[QuickLauncher] 依赖分析 {} ms，计划安装批次 {}",
+                    planning.elapsed().as_millis(),
+                    plan.prep.len()
+                ));
+            }
+            let tool_key = (jdk, maven, plan.maven_settings.clone());
+            if let Some(wait) = scheduler::reserve(jobs, id, &plan, &tool_key, wait)? {
+                if op == "restart" {
+                    return Err("正在构建共享依赖或名额已满，原服务保持运行，请稍后重试".into());
+                }
+                if !resume {
+                    output = Arc::new(Mutex::new(Output::new_started()));
+                }
+                {
+                    let mut out = output.lock().unwrap();
+                    out.building = true;
+                    out.push_line(format!("[QuickLauncher] {}", wait.message()));
+                }
+                port = target;
+                waiting = Some((wait, tools, options));
+                next_pipeline = Some(LaunchPipeline::default());
+                return Ok(());
+            }
             // 本实例仍在构建时旧管线持锁，停止后由 prepare 重新获取。
             if op == "restart" && !had_pipeline {
                 plan.reserve_build().map_err(error)?;
             }
-            launch = Some((plan, target, paths));
+            launch = Some((plan, target, tool_key));
         }
         if let Some(c) = child.as_mut() {
             clear_old_pipeline = true;
+            if had_pipeline {
+                let entries = jobs.lock().unwrap();
+                if let Some(claim) = entries
+                    .get(id)
+                    .and_then(|j| j.pipeline.as_ref())
+                    .and_then(|p| p.claim.as_ref())
+                {
+                    claim.cancel();
+                }
+            }
             {
                 let mut out = output.lock().unwrap();
                 out.stopping = true;
@@ -355,7 +432,7 @@ pub(crate) fn perform_with_repo(
             out.stopping = true;
             out.mark_stopped();
         }
-        if let Some((mut plan, target, (jdk, maven))) = launch {
+        if let Some((mut plan, target, (jdk, maven, maven_settings))) = launch {
             if op == "restart"
                 && let Some(p) = target
             {
@@ -365,40 +442,53 @@ pub(crate) fn perform_with_repo(
             let mut prep = VecDeque::from(plan.prep);
             let (first_cmd, first_label, summary, pipeline) = if let Some(first) = prep.pop_front()
             {
-                let mut steps: VecDeque<PipelineStep> =
-                    prep.into_iter().map(PipelineStep::Install).collect();
-                steps.push_back(PipelineStep::Serve {
-                    state: plan.state,
-                    cmd: plan.serve,
-                    port: target,
-                });
                 (
                     first.command,
                     Some(first.label),
                     plan.summary,
                     Some(LaunchPipeline {
-                        steps,
-                        cancelled: false,
+                        steps: prep,
+                        serve: Some(Serve {
+                            state: plan.state,
+                            cmd: plan.serve,
+                            port: target,
+                        }),
+                        ..Default::default()
                     }),
                 )
             } else {
-                (plan.serve, None, Vec::new(), None)
+                (plan.serve, None, plan.summary, None)
             };
             let (proc, stdout, stderr) = ManagedProcess::spawn_piped(first_cmd)?;
-            let mut fresh = Output::new_started();
+            if !resume {
+                output = Arc::new(Mutex::new(Output::new_started()));
+            }
+            let mut fresh = output.lock().unwrap();
+            if resume {
+                fresh.push_line("[QuickLauncher] 等待结束，已重新检查本地依赖".into());
+            }
             fresh.building = pipeline.is_some();
-            fresh.push_line(format!(
-                "JDK {}  ·  Maven {}",
-                jdk.display(),
-                maven.display()
-            ));
+            if let Some(settings) = maven_settings {
+                fresh.push_line(format!(
+                    "JDK {}  ·  Maven {}  ·  配置 {}",
+                    jdk.display(),
+                    maven.display(),
+                    settings.display()
+                ));
+            } else {
+                fresh.push_line(format!(
+                    "JDK {}  ·  Maven {}",
+                    jdk.display(),
+                    maven.display()
+                ));
+            }
             for line in summary {
                 fresh.push_line(line);
             }
             if let Some(label) = first_label {
                 fresh.push_line(format!("[QuickLauncher] 正在{label}…"));
             }
-            output = Arc::new(Mutex::new(fresh));
+            drop(fresh);
             pump(stdout, output.clone(), pipeline.is_none());
             pump(stderr, output.clone(), pipeline.is_none());
             child = Some(proc);
@@ -411,8 +501,12 @@ pub(crate) fn perform_with_repo(
         let mut entries = jobs.lock().unwrap();
         let j = entries.get_mut(id).unwrap();
         let mut assigned = None;
-        if result.is_ok() && child.is_some() {
-            let next_id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if result.is_ok() && (child.is_some() || waiting.is_some()) {
+            let next_id = if resume {
+                instance.unwrap()
+            } else {
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            };
             j.instance = Some(next_id);
             if next_pipeline.is_some() {
                 assigned = Some(next_id);
@@ -421,10 +515,17 @@ pub(crate) fn perform_with_repo(
         j.child = child;
         j.module.port = port;
         j.output = output;
-        if result.is_ok() {
-            j.pipeline = next_pipeline;
-        } else if clear_old_pipeline {
-            j.cancel_pipeline();
+        let claim = j.reservation.take();
+        match &result {
+            Ok(()) => {
+                if let Some(pipeline) = &mut next_pipeline {
+                    pipeline.claim = claim;
+                }
+                j.pipeline = next_pipeline;
+            }
+            Err(e) if resume => fail_wait(j, e),
+            Err(_) if clear_old_pipeline => j.cancel_pipeline(),
+            Err(_) => {}
         }
         j.pending = None;
         j.busy = false;
@@ -433,9 +534,53 @@ pub(crate) fn perform_with_repo(
     if let Some(expected_instance) = spawn_pipeline_instance {
         let jobs_bg = Arc::clone(jobs);
         let id_bg = id.to_string();
-        thread::spawn(move || advance_pipeline(jobs_bg, id_bg, expected_instance));
+        thread::spawn(move || start_pipeline(jobs_bg, id_bg, expected_instance, waiting));
     }
     (result, true)
+}
+
+fn start_pipeline(
+    jobs_bg: Jobs,
+    id_bg: String,
+    expected_instance: u64,
+    waiting: Option<(scheduler::Wait, Toolchain, BuildOptions)>,
+) {
+    let Some((wait, tools, options)) = waiting else {
+        return advance_pipeline(jobs_bg, id_bg, expected_instance);
+    };
+    loop {
+        if with_live_pipeline(&jobs_bg, &id_bg, expected_instance, |_| ()).is_none() {
+            return;
+        }
+        match wait.ready() {
+            Err(e) => {
+                with_live_pipeline(&jobs_bg, &id_bg, expected_instance, |j| fail_wait(j, &e));
+                return;
+            }
+            Ok(true) => break,
+            Ok(false) => thread::sleep(Duration::from_millis(80)),
+        }
+    }
+    // 预检失败由 perform_request 写入等待实例的日志，已取消的实例不再回写。
+    let _ = perform_request(
+        &jobs_bg,
+        &id_bg,
+        "start",
+        Some(expected_instance),
+        options,
+        || Ok(tools),
+        Some(&wait),
+    );
+}
+
+fn fail_wait(j: &mut Job, message: &str) {
+    j.pipeline = None;
+    j.instance = None;
+    let mut out = j.output.lock().unwrap();
+    out.failed = true;
+    out.building = false;
+    out.exited = true;
+    out.push_line(format!("[QuickLauncher] {message}"));
 }
 
 /// 等待 `j.busy` 释放并在确认当前管线实例依然有效且未处于停止中时执行回调。
@@ -464,6 +609,8 @@ fn with_live_pipeline<R>(
 }
 
 fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
+    let mut batch_started = std::time::Instant::now();
+    let mut batch_number = 1;
     let mut residual_checks: u8 = 0;
     loop {
         thread::sleep(Duration::from_millis(80));
@@ -504,14 +651,19 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     // 先取走已退出子进程，但保持 j.pipeline 为 Some 直至下一阶段成功写回 j.child，
                     // 避免过渡窗口内 refresh() 误收割旧进程或前端状态闪烁。
                     j.child = None;
-                    let step = j.pipeline.as_mut().and_then(|p| p.steps.pop_front());
-                    let Some(step) = step else {
-                        j.pipeline = None;
-                        j.instance = None;
-                        j.output.lock().unwrap().building = false;
-                        return;
+                    let pipeline = j.pipeline.as_mut().unwrap();
+                    let step = pipeline.steps.pop_front();
+                    let serve = if step.is_none()
+                        || pipeline
+                            .serve
+                            .as_ref()
+                            .is_some_and(|s| s.state.can_check_reuse())
+                    {
+                        pipeline.serve.take()
+                    } else {
+                        None
                     };
-                    (step, j.output.clone())
+                    (step, j.output.clone(), serve)
                 }
                 Ok(ProcessState::ExitedClean(status)) => {
                     j.child = None;
@@ -555,14 +707,60 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
             }
         };
 
-        let (step, output) = next_step;
+        let (mut step, output, check) = next_step;
+        output.lock().unwrap().push_line(format!(
+            "[QuickLauncher] 安装批次 {batch_number} 完成，耗时 {} ms",
+            batch_started.elapsed().as_millis()
+        ));
+        batch_number += 1;
+        let mut serve = check;
+        if step.is_some()
+            && let Some(mut target) = serve.take()
+        {
+            let reused = target.state.reuse_after_first_install();
+            if reused > 0 {
+                output.lock().unwrap().push_line(format!(
+                    "[QuickLauncher] 公共模块编译接口未变，复用 {reused} 个下游模块"
+                ));
+                let Some(next) = with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                    let steps = &mut j.pipeline.as_mut().unwrap().steps;
+                    if let Some(first) = step.take() {
+                        steps.push_front(first);
+                    }
+                    steps.retain_mut(|s| s.retain_pending(&target.state));
+                    steps.pop_front()
+                }) else {
+                    return;
+                };
+                step = next;
+            }
+            if step.is_none() {
+                serve = Some(target);
+            } else if with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                j.pipeline.as_mut().unwrap().serve = Some(target);
+            })
+            .is_none()
+            {
+                return;
+            }
+        }
         let (is_serve, label, cmd, preflight) = match step {
-            PipelineStep::Install(s) => (false, Some(s.label), s.command, Ok(())),
-            PipelineStep::Serve { cmd, port, state } => {
+            Some(s) => (false, Some(s.label), s.command, Ok(())),
+            None => {
+                let Some(Serve { cmd, port, state }) = serve else {
+                    return;
+                };
                 if with_live_pipeline(&jobs, &id, expected_instance, |_| ()).is_none() {
                     return;
                 }
-                let ready = state.finish().map_err(error).and_then(|()| match port {
+                let ready = state.finish_with_receipt().map_err(error).map(|receipt| {
+                    with_live_pipeline(&jobs, &id, expected_instance, |j| {
+                        if let Some(claim) = j.pipeline.as_ref().and_then(|p| p.claim.as_ref()) {
+                            claim.complete(receipt);
+                        }
+                    });
+                });
+                let ready = ready.and_then(|()| match port {
                     Some(p) => check_port(p, None),
                     None => Ok(()),
                 });
@@ -583,6 +781,7 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                 if with_live_pipeline(&jobs, &id, expected_instance, |_| ()).is_none() {
                     return;
                 }
+                batch_started = std::time::Instant::now();
                 ManagedProcess::spawn_piped(cmd)
             }
             Err(e) => Err(e),
@@ -682,6 +881,9 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
             }
             j.refresh();
             if let Some(child) = j.child.take() {
+                if let Some(claim) = j.pipeline.as_ref().and_then(|p| p.claim.as_ref()) {
+                    claim.cancel();
+                }
                 j.busy = true;
                 j.pending = None;
                 targets.push((id.clone(), child, j.output.clone()));
@@ -803,6 +1005,7 @@ pub(crate) fn test_job(id: &str, path: std::path::PathBuf, port: Option<u16>) ->
         instance: None,
         pending: None,
         pipeline: None,
+        reservation: None,
         output: Default::default(),
     }
 }

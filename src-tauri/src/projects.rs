@@ -62,6 +62,22 @@ pub async fn pick_idea(window: tauri::WebviewWindow) -> Result<Option<PathBuf>> 
         .map(|p| p.into_path().map_err(error))
         .transpose()
 }
+
+#[tauri::command]
+pub async fn pick_maven_settings(window: tauri::WebviewWindow) -> Result<Option<PathBuf>> {
+    if window.label() != "main" {
+        return Err("请在主窗口选择 Maven 配置文件".into());
+    }
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_title("选择 Maven 配置文件（settings.xml）")
+        .add_filter("XML 配置文件", &["xml"])
+        .blocking_pick_file()
+        .map(|p| p.into_path().map_err(error))
+        .transpose()
+}
 pub fn file(app: &AppHandle) -> Result<PathBuf> {
     Ok(app
         .path()
@@ -105,6 +121,9 @@ pub fn group(id: &str) -> &str {
     }
 }
 impl Projects {
+    pub fn tools(&self) -> &BTreeMap<String, Toolchain> {
+        &self.tools
+    }
     pub fn idea_path(&self) -> Option<PathBuf> {
         self.idea_path.clone()
     }
@@ -185,7 +204,7 @@ impl Projects {
     fn set_tools_with_defaults(
         &mut self,
         key: &str,
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] mut t: Toolchain,
+        mut t: Toolchain,
         defaults: &Toolchain,
     ) -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -194,6 +213,20 @@ impl Projects {
         {
             *jdk = jdk.join("Contents/Home");
         }
+        t.maven_settings = match t.maven_settings.take() {
+            Some(path) if !path.as_os_str().is_empty() => {
+                if !path.is_absolute() {
+                    return Err("Maven 配置文件必须为绝对路径".into());
+                }
+                let canon = quicklauncher::canonicalize_clean(&path)
+                    .map_err(|_| format!("未找到 Maven 配置文件 {}", path.display()))?;
+                if !quicklauncher::toolchain::has_maven_settings(&canon) {
+                    return Err(format!("未找到 Maven 配置文件 {}", path.display()));
+                }
+                Some(canon)
+            }
+            _ => None,
+        };
         if t == Toolchain::default() {
             self.tools.remove(key);
         } else {
@@ -405,14 +438,8 @@ fn removes_only_launcher_records() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-pub fn configured(app: &AppHandle) -> Result<BTreeMap<String, Toolchain>> {
-    Ok(Projects::load(&file(app)?)?.tools)
-}
-
-pub fn scope_for(app: &AppHandle, path: &Path) -> Option<PathBuf> {
-    let root = quicklauncher::desktop_root().ok()?;
-    let data = Projects::load(&file(app).ok()?).ok()?;
-    data.project_scope(&root, path)
+pub(crate) fn load_for(app: &AppHandle) -> Result<Projects> {
+    Projects::load(&file(app)?)
 }
 #[tauri::command]
 pub fn set_tools(
@@ -442,6 +469,7 @@ fn tool_selection_is_scoped_and_resettable() {
     let tools = Toolchain {
         jdk: Some(dir.clone()),
         maven: Some(dir.clone()),
+        maven_settings: None,
     };
     assert!(data.set_tools("河北", tools.clone()).is_err());
     #[cfg(unix)]
@@ -452,6 +480,20 @@ fn tool_selection_is_scoped_and_resettable() {
     for file in ["java.exe", "javac.exe", "mvn.cmd"] {
         fs::write(bin.join(file), b"").unwrap();
     }
+    // 无效的 Maven 配置文件必须被拒绝
+    let bad_settings = Toolchain {
+        maven_settings: Some(dir.join("missing.xml")),
+        ..tools.clone()
+    };
+    assert!(data.set_tools("河北", bad_settings).is_err());
+
+    let settings = dir.join("settings_cqs.xml");
+    fs::write(&settings, "<settings/>").unwrap();
+    let settings_canon = quicklauncher::canonicalize_clean(&settings).unwrap();
+    let tools = Toolchain {
+        maven_settings: Some(settings_canon.clone()),
+        ..tools
+    };
     data.set_tools("河北", tools.clone()).unwrap();
     let file = dir.join("projects.json");
     data.write(&file).unwrap();
@@ -478,6 +520,7 @@ fn external_without_workspace() {
     let tools = Toolchain {
         jdk: Some(dir.join("custom")),
         maven: None,
+        maven_settings: None,
     };
     let mut old = String::new();
     for name in ["first", "second"] {

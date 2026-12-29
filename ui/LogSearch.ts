@@ -34,9 +34,15 @@ export function useLogSearch(
     const n = results.value.count;
     if (!n) return;
     hit.value = ((hit.value - 1 + delta + n) % n) + 1;
-    const next = results.value.offsets.findIndex((n) => n >= hit.value);
+    const { offsets } = results.value;
+    let low = 0, high = offsets.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (offsets[mid] < hit.value) low = mid + 1;
+      else high = mid;
+    }
     pending = true;
-    reveal((next < 0 ? results.value.offsets.length : next) - 1);
+    reveal(low - 1);
   }
   function centerMatch(el: Element | null) {
     if (!el || !pending) return;

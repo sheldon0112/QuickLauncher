@@ -1,12 +1,16 @@
 use crate::{Result, canonicalize_clean, user_home};
 use quick_xml::{Reader, events::Event};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{Deserializer, IgnoredAny, MapAccess, Visitor},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
+    io::Read,
     path::{Component, Path, PathBuf},
-    rc::Rc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -64,8 +68,12 @@ struct Resources {
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Build {
+    final_name: Option<String>,
     source_directory: Option<String>,
     resources: Resources,
+    plugins: Option<Plugins>,
+    plugin_management: Option<Management>,
+    extensions: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -81,8 +89,10 @@ struct Pom {
     dependency_management: DependencyManagement,
     dependencies: Dependencies,
     build: Build,
+    profiles: Option<serde::de::IgnoredAny>,
 }
 
+#[derive(Clone)]
 struct PomNode {
     dir: PathBuf,
     raw_bytes: Vec<u8>,
@@ -91,7 +101,305 @@ struct PomNode {
     eff_version: Option<String>,
 }
 
+// 未识别的插件内容仍允许普通构建，只关闭复用和自动并行。
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Management {
+    plugins: Plugins,
+    #[serde(rename = "$value")]
+    extra: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Plugins {
+    plugin: Vec<Plugin>,
+    #[serde(rename = "$value")]
+    extra: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Clone, Default)]
+enum ConfigValue {
+    Text(String),
+    #[default]
+    Complex,
+}
+
+impl<'de> Deserialize<'de> for ConfigValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = ConfigValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Maven 插件配置项值")
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ConfigValue::Text(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(ConfigValue::Text(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut text: Option<String> = None;
+                let mut complex = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "$text" {
+                        let val: String = map.next_value()?;
+                        match &mut text {
+                            Some(prev) => prev.push_str(&val),
+                            None => text = Some(val),
+                        }
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                        complex = true;
+                    }
+                }
+                if complex {
+                    Ok(ConfigValue::Complex)
+                } else {
+                    Ok(ConfigValue::Text(text.unwrap_or_default()))
+                }
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+#[derive(Clone, Default)]
+struct PluginConfig {
+    entries: Vec<(String, ConfigValue)>,
+}
+
+impl<'de> Deserialize<'de> for PluginConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ConfigVisitor;
+        impl<'de> Visitor<'de> for ConfigVisitor {
+            type Value = PluginConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Maven 插件 <configuration> 块")
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                let mut entries = Vec::new();
+                if !v.trim().is_empty() {
+                    entries.push(("$text".into(), ConfigValue::Text(v.to_owned())));
+                }
+                Ok(PluginConfig { entries })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let val: ConfigValue = map.next_value()?;
+                    if key == "$text"
+                        && matches!(&val, ConfigValue::Text(text) if text.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    entries.push((key, val));
+                }
+                Ok(PluginConfig { entries })
+            }
+        }
+        deserializer.deserialize_any(ConfigVisitor)
+    }
+}
+
+const CODEGEN_MARKERS: &[&str] = &["lombok", "kotlin", "aspectj", "mapstruct", "scala-"];
+
+fn has_codegen_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    CODEGEN_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn is_codegen_dep(dep: &Dep) -> bool {
+    dep.group_id.as_deref().is_some_and(has_codegen_marker) || has_codegen_marker(&dep.artifact_id)
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Plugin {
+    group_id: Option<String>,
+    artifact_id: String,
+    version: Option<String>,
+    configuration: Option<PluginConfig>,
+    #[serde(rename = "$value")]
+    extra: Vec<serde::de::IgnoredAny>,
+}
+
+impl Plugin {
+    fn compiler_options_safe(&self, parameters_argument: bool) -> bool {
+        self.extra.is_empty()
+            && self.configuration.as_ref().is_none_or(|config| {
+                config.entries.iter().all(|(k, v)| match k.as_str() {
+                    "source" | "target" | "release" | "encoding" | "parameters" | "debug"
+                    | "showWarnings" => true,
+                    "compilerArgument" if parameters_argument => {
+                        matches!(v, ConfigValue::Text(text) if text.trim() == "-parameters")
+                    }
+                    _ => false,
+                })
+            })
+    }
+}
+
+fn standard_plugins(build: &Build) -> (bool, bool) {
+    if build
+        .plugin_management
+        .as_ref()
+        .is_some_and(|m| !m.extra.is_empty())
+    {
+        return (false, false);
+    }
+    let mut parallel = true;
+    let plain = build
+        .plugins
+        .iter()
+        .chain(build.plugin_management.iter().map(|m| &m.plugins))
+        .all(|plugins| {
+            plugins.extra.is_empty()
+                && !plugins.plugin.is_empty()
+                && plugins.plugin.iter().all(|p| {
+                    if !p.extra.is_empty() {
+                        return false;
+                    }
+                    // 仅允许明确指定的稳定 3.x 插件，未知版本保留串行。
+                    parallel &= p.version.as_deref().is_some_and(|v| {
+                        let mut parts = v.split('.');
+                        parts.next() == Some("3")
+                            && parts.next().is_some_and(|n| n.parse::<u16>().is_ok())
+                            && parts.next().is_some_and(|n| n.parse::<u16>().is_ok())
+                            && parts.next().is_none()
+                    });
+                    p.group_id
+                        .as_deref()
+                        .is_none_or(|g| g == "org.apache.maven.plugins")
+                        && match p.artifact_id.as_str() {
+                            "maven-compiler-plugin" => p.compiler_options_safe(false),
+                            "maven-jar-plugin"
+                            | "maven-resources-plugin"
+                            | "maven-install-plugin"
+                            | "maven-clean-plugin"
+                            | "maven-surefire-plugin" => p.configuration.is_none(),
+                            _ => false,
+                        }
+                })
+        });
+    (plain, plain && parallel)
+}
+
+// flatten-maven-plugin / maven-shade-plugin 会在 install 时改写写入仓库的 POM，不能要求与源码 pom.xml 逐字节一致。
+fn rewrites_installed_pom(node: &PomNode) -> bool {
+    let build = &node.pom.build;
+    build
+        .plugins
+        .iter()
+        .chain(build.plugin_management.iter().map(|m| &m.plugins))
+        .flat_map(|ps| &ps.plugin)
+        .any(|p| {
+            matches!(
+                p.artifact_id.as_str(),
+                "flatten-maven-plugin" | "maven-shade-plugin"
+            )
+        })
+}
+
+fn sanitize_final_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.contains('$')
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return None;
+    }
+    Some(format!("{name}.jar"))
+}
+
+// 外部父 POM 的管理项不一定参与当前 JAR 构建。只放行标准生命周期和已知的元数据插件。
+fn inherited_build_safe(node: &PomNode) -> bool {
+    let build = &node.pom.build;
+    if node.pom.profiles.is_some()
+        || build.extensions.is_some()
+        || node.has_annotation_processor_property()
+    {
+        return false;
+    }
+    for plugins in build
+        .plugins
+        .iter()
+        .chain(build.plugin_management.iter().map(|m| &m.plugins))
+    {
+        for p in &plugins.plugin {
+            let group = p.group_id.as_deref().unwrap_or("org.apache.maven.plugins");
+            let id = p.artifact_id.as_str();
+            if group == "org.apache.maven.plugins"
+                && id == "maven-compiler-plugin"
+                && !p.compiler_options_safe(true)
+            {
+                return false;
+            }
+        }
+    }
+    build.plugins.as_ref().is_none_or(|ps| {
+        ps.extra.is_empty()
+            && ps.plugin.iter().all(|p| {
+                matches!(
+                    (
+                        p.group_id.as_deref().unwrap_or("org.apache.maven.plugins"),
+                        p.artifact_id.as_str(),
+                    ),
+                    (
+                        "org.apache.maven.plugins",
+                        "maven-compiler-plugin"
+                            | "maven-jar-plugin"
+                            | "maven-deploy-plugin"
+                            | "maven-release-plugin"
+                            | "maven-javadoc-plugin",
+                    ) | ("pl.project13.maven", "git-commit-id-plugin")
+                        | ("org.codehaus.mojo", "buildnumber-maven-plugin")
+                        | ("org.zeroturnaround", "jrebel-maven-plugin")
+                )
+            })
+    })
+}
+
 impl PomNode {
+    fn has_annotation_processor_property(&self) -> bool {
+        self.pom
+            .properties
+            .keys()
+            .any(|k| k.to_ascii_lowercase().contains("annotationprocessor"))
+    }
+
+    fn build_features(&self) -> (bool, bool) {
+        let build = &self.pom.build;
+        let plain = build.extensions.is_none()
+            && self.pom.profiles.is_none()
+            && !self.has_annotation_processor_property()
+            && !self.pom.dependencies.dependency.iter().any(is_codegen_dep);
+        if !plain {
+            (false, false)
+        } else if build.plugins.is_none() && build.plugin_management.is_none() {
+            (true, true)
+        } else {
+            standard_plugins(build)
+        }
+    }
+
     fn is_pom_packaging(&self) -> bool {
         self.pom.packaging.trim() == "pom"
     }
@@ -131,6 +439,7 @@ pub struct PendingModule {
     pub reason: BuildReason,
     pub can_batch: bool,
     pub clean: bool,
+    pub(crate) parallel_layer: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +448,9 @@ pub struct DependencyPlan {
     pub pom_layers: Vec<Vec<PendingModule>>,
     pub jars: Vec<PendingModule>,
     pub state: BuildState,
+    pub shared: usize,
+    pub cache_hit: bool,
+    pub cached_modules: usize,
 }
 
 impl DependencyPlan {
@@ -155,15 +467,34 @@ impl DependencyPlan {
     }
 }
 
-fn read_pom_file(pom_file: &Path) -> Result<(Vec<u8>, Pom)> {
-    let raw_bytes = fs::read(pom_file)?;
-    let xml = String::from_utf8_lossy(&raw_bytes);
+fn parse_pom(raw_bytes: &[u8]) -> Result<Pom> {
+    let xml = String::from_utf8_lossy(raw_bytes);
     let pom: Pom = quick_xml::de::from_str(xml.trim_start_matches('\u{feff}'))?;
-    Ok((raw_bytes, pom))
+    Ok(pom)
 }
 
-fn read_node(pom_file: &Path) -> Result<Rc<PomNode>> {
-    let (raw_bytes, pom) = read_pom_file(pom_file)?;
+fn read_node(pom_file: &Path) -> Result<Arc<PomNode>> {
+    parse_node(pom_file, fs::read(pom_file)?)
+}
+
+fn parse_node(pom_file: &Path, raw_bytes: Vec<u8>) -> Result<Arc<PomNode>> {
+    // 缓存原始解析结果。每次仍读文件并逐字节比较，版本展开只修改请求自己的副本。
+    static PARSED: Mutex<VecDeque<(PathBuf, Arc<PomNode>)>> = Mutex::new(VecDeque::new());
+    let cacheable = raw_bytes.len() <= 256 * 1024;
+    if cacheable {
+        let cached = PARSED
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p.as_os_str() == pom_file.as_os_str())
+            .map(|(_, n)| n.clone());
+        if let Some(node) = cached
+            && node.raw_bytes == raw_bytes
+        {
+            return Ok(node);
+        }
+    }
+    let pom = parse_pom(&raw_bytes)?;
     let eff_group = pom
         .group_id
         .as_deref()
@@ -191,13 +522,32 @@ fn read_node(pom_file: &Path) -> Result<Rc<PomNode>> {
         })
         .map(str::to_string);
     let dir = pom_file.parent().ok_or("缺少 POM 所在目录")?.to_path_buf();
-    Ok(Rc::new(PomNode {
+    let node = Arc::new(PomNode {
         dir,
         raw_bytes,
         pom,
         eff_group,
         eff_version,
-    }))
+    });
+    if cacheable {
+        let mut entries = PARSED.lock().unwrap();
+        entries.retain(|(p, _)| p.as_os_str() != pom_file.as_os_str());
+        entries.push_front((pom_file.to_owned(), node.clone()));
+        let mut budget: usize = 16 * 1024 * 1024;
+        let keep = entries
+            .iter()
+            .take(512)
+            .take_while(|(_, n)| {
+                let Some(left) = budget.checked_sub(n.raw_bytes.len()) else {
+                    return false;
+                };
+                budget = left;
+                true
+            })
+            .count();
+        entries.truncate(keep);
+    }
+    Ok(node)
 }
 
 fn resolve_pom_file(base: &Path, rel: &str) -> Option<PathBuf> {
@@ -326,7 +676,7 @@ fn expand_poms(
     seeds: Vec<PathBuf>,
     scope_root: Option<&Path>,
     errors: &mut BTreeMap<PathBuf, String>,
-) -> BTreeMap<PathBuf, Rc<PomNode>> {
+) -> BTreeMap<PathBuf, Arc<PomNode>> {
     let mut nodes = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut queue = VecDeque::from(seeds);
@@ -372,9 +722,9 @@ fn discover_project_poms(
     web: &Path,
     scope_root: Option<&Path>,
     errors: &mut BTreeMap<PathBuf, String>,
-) -> BTreeMap<PathBuf, Rc<PomNode>> {
+) -> BTreeMap<PathBuf, Arc<PomNode>> {
     let home = user_home().ok();
-    let mut nodes: Option<BTreeMap<PathBuf, Rc<PomNode>>> = None;
+    let mut nodes: Option<BTreeMap<PathBuf, Arc<PomNode>>> = None;
 
     // 1. 优先读取所属 IDEA 项目的 .idea/misc.xml；遇到多级 .idea 时不提前中断，
     //    合并所有包含当前 web 模块的清单（内层优先保留，外层补充跨目录组件）。
@@ -496,6 +846,7 @@ fn resolve_props(raw: &str, props: &HashMap<String, String>, node: &PomNode) -> 
             let replacement = match key {
                 "project.version" | "pom.version" => node.eff_version.as_deref(),
                 "project.groupId" | "pom.groupId" => node.eff_group.as_deref(),
+                "project.artifactId" | "pom.artifactId" => Some(node.pom.artifact_id.trim()),
                 "project.parent.version" => node
                     .pom
                     .parent
@@ -570,8 +921,13 @@ impl Dep {
 
 #[derive(Clone, Default)]
 struct EffectiveEnv {
+    external: External,
     props: HashMap<String, String>,
     dep_mgmt: HashMap<DepKey, Dep>,
+    imports: Vec<Arc<EffectiveEnv>>,
+    abi_safe: bool,
+    rewrites_pom: bool,
+    final_name: Option<String>,
     /// 自身与 `<parent>` 链上直接声明的有效 `<dependencies>`（不从 `scope=import` BOM 继承）。
     deps: Vec<Dep>,
     local_poms: BTreeSet<PathBuf>,
@@ -579,12 +935,40 @@ struct EffectiveEnv {
     direct_local_boms: BTreeSet<PathBuf>,
 }
 
+impl EffectiveEnv {
+    // 显式管理项优先，BOM 按导入顺序查找。共享父模型，避免为每个消费者展开整张表。
+    fn managed(&self, key: &DepKey) -> Option<&Dep> {
+        fn lookup<'a>(
+            env: &'a EffectiveEnv,
+            key: &DepKey,
+            visited: &mut BTreeSet<*const EffectiveEnv>,
+        ) -> Option<&'a Dep> {
+            if !visited.insert(env) {
+                return None;
+            }
+            env.dep_mgmt
+                .get(key)
+                .or_else(|| env.imports.iter().find_map(|bom| lookup(bom, key, visited)))
+        }
+        if self.imports.is_empty() {
+            return self.dep_mgmt.get(key);
+        }
+        lookup(self, key, &mut BTreeSet::new())
+    }
+}
+
 struct Resolver<'a> {
     local_repo: &'a Path,
-    nodes: &'a BTreeMap<PathBuf, Rc<PomNode>>,
+    external: HashMap<std::ffi::OsString, Option<u64>>,
+    cached: ModuleCache,
+    imports: ImportCache,
+    new_imports: ImportCache,
+    resolved: ModuleCache,
+    hits: usize,
+    nodes: &'a BTreeMap<PathBuf, Arc<PomNode>>,
     by_coord: HashMap<(String, String, String), PathBuf>,
-    repo_cache: HashMap<(String, String, String), Option<Rc<PomNode>>>,
-    env_cache: HashMap<(String, String, String), Rc<EffectiveEnv>>,
+    repo_cache: HashMap<(String, String, String), Option<Arc<PomNode>>>,
+    env_cache: HashMap<(String, String, String), Arc<EffectiveEnv>>,
     in_progress: BTreeSet<(String, String, String)>,
 }
 
@@ -607,7 +991,7 @@ fn is_build_dep(dep: &Dep) -> bool {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(web: &Path, local_repo: &'a Path, nodes: &'a BTreeMap<PathBuf, Rc<PomNode>>) -> Self {
+    fn new(web: &Path, local_repo: &'a Path, nodes: &'a BTreeMap<PathBuf, Arc<PomNode>>) -> Self {
         let mut by_coord: HashMap<(String, String, String), PathBuf> = HashMap::new();
         for (dir, node) in nodes {
             if let Some(coord) = node.coord() {
@@ -626,6 +1010,12 @@ impl<'a> Resolver<'a> {
         }
         Self {
             local_repo,
+            external: HashMap::new(),
+            cached: ModuleCache::new(),
+            imports: ImportCache::new(),
+            new_imports: ImportCache::new(),
+            resolved: ModuleCache::new(),
+            hits: 0,
             nodes,
             by_coord,
             repo_cache: HashMap::new(),
@@ -634,18 +1024,59 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn read_repo_pom(&mut self, g: &str, a: &str, v: &str) -> Option<Rc<PomNode>> {
+    fn read_repo_pom(
+        &mut self,
+        g: &str,
+        a: &str,
+        v: &str,
+        inputs: &mut External,
+    ) -> Option<Arc<PomNode>> {
         let key = (g.to_string(), a.to_string(), v.to_string());
-        if let Some(cached) = self.repo_cache.get(&key) {
-            return cached.clone();
+        let path = repo_artifact_dir(self.local_repo, g, a, v).join(format!("{a}-{v}.pom"));
+        let loaded = self.repo_cache.entry(key).or_insert_with(|| {
+            let bytes = fs::read(&path).ok();
+            self.external
+                .insert(path.as_os_str().to_owned(), bytes.as_ref().map(fingerprint));
+            parse_node(&path, bytes?).ok()
+        });
+        let path = path.into_os_string();
+        inputs.insert(path.clone(), self.external[&path]);
+        loaded.clone()
+    }
+
+    fn current_inputs(&mut self, inputs: &External) -> bool {
+        inputs.iter().all(|(path, stamp)| {
+            self.external
+                .entry(path.clone())
+                .or_insert_with(|| fs::read(path).ok().map(fingerprint))
+                == stamp
+        })
+    }
+
+    // 仅缓存深度为零的模块结果，避免把截断的 BOM 链或父级上下文带到另一入口。
+    fn module(&mut self, node: &Arc<PomNode>) -> Arc<ModuleModel> {
+        if let Some(found) = self.resolved.get(&node.dir) {
+            return found.clone();
         }
-        let pom_file = repo_artifact_dir(self.local_repo, g, a, v).join(format!("{a}-{v}.pom"));
-        let loaded = pom_file
-            .is_file()
-            .then(|| read_node(&pom_file).ok())
-            .flatten();
-        self.repo_cache.insert(key, loaded.clone());
-        loaded
+        let value = if let Some(found) = self.cached.remove(&node.dir)
+            && self.current_inputs(&found.external)
+        {
+            self.hits += 1;
+            found
+        } else {
+            let env = self.effective_env(node, 0);
+            Arc::new(ModuleModel {
+                deps: env.deps.clone(),
+                local_poms: env.local_poms.clone(),
+                direct_local_boms: env.direct_local_boms.clone(),
+                abi_safe: env.abi_safe,
+                rewrites_pom: env.rewrites_pom,
+                final_name: env.final_name.clone(),
+                external: env.external.clone(),
+            })
+        };
+        self.resolved.insert(node.dir.clone(), value.clone());
+        value
     }
 
     fn find_local_parent(&self, node: &PomNode) -> Option<PathBuf> {
@@ -669,30 +1100,39 @@ impl<'a> Resolver<'a> {
             .cloned()
     }
 
-    fn effective_env(&mut self, node: &Rc<PomNode>, depth: usize) -> Rc<EffectiveEnv> {
+    fn effective_env(&mut self, node: &Arc<PomNode>, depth: usize) -> Arc<EffectiveEnv> {
         self.effective_env_checked(node, depth).0
     }
 
     fn effective_env_checked(
         &mut self,
-        node: &Rc<PomNode>,
+        node: &Arc<PomNode>,
         depth: usize,
-    ) -> (Rc<EffectiveEnv>, bool) {
+    ) -> (Arc<EffectiveEnv>, bool) {
         let cache_key = node.coord();
         if let Some(ref key) = cache_key {
             if let Some(cached) = self.env_cache.get(key) {
-                return (Rc::clone(cached), true);
+                return (Arc::clone(cached), true);
+            }
+            // 只跨请求共享完整的第一层导入，保留相同的最大递归深度。
+            if depth == 1
+                && let Some((raw, cached)) = self.imports.remove(&node.dir)
+                && raw == fingerprint(&node.raw_bytes)
+                && self.current_inputs(&cached.external)
+            {
+                self.env_cache.insert(key.clone(), cached.clone());
+                return (cached, true);
             }
             if !self.in_progress.insert(key.clone()) {
-                return (Rc::new(EffectiveEnv::default()), false);
+                return (Arc::new(EffectiveEnv::default()), false);
             }
         }
 
         let mut complete = true;
         let mut env = EffectiveEnv::default();
-        let mut chain: Vec<Rc<PomNode>> = Vec::new();
+        let mut chain: Vec<Arc<PomNode>> = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut cur = Some(Rc::clone(node));
+        let mut cur = Some(Arc::clone(node));
         while let Some(item) = cur {
             if chain.len() >= 10 {
                 complete = false;
@@ -726,14 +1166,15 @@ impl<'a> Resolver<'a> {
                     if pnode.is_pom_packaging() {
                         env.local_poms.insert(pdir);
                     }
-                    cur = Some(Rc::clone(pnode));
+                    cur = Some(Arc::clone(pnode));
                 } else {
                     cur = None;
                 }
             } else if let Some(ref p) = next_parent
                 && let (Some(g), Some(v)) = (p.group_id.as_deref(), p.version.as_deref())
             {
-                cur = self.read_repo_pom(g.trim(), p.artifact_id.trim(), v.trim());
+                cur =
+                    self.read_repo_pom(g.trim(), p.artifact_id.trim(), v.trim(), &mut env.external);
             } else {
                 cur = None;
             }
@@ -746,7 +1187,20 @@ impl<'a> Resolver<'a> {
         }
 
         // Maven 先合并子项目与父项目显式声明，再按导入顺序填补 BOM 默认值。
-        let mut imported = HashMap::new();
+        env.rewrites_pom = chain.iter().any(|n| rewrites_installed_pom(n));
+        env.final_name = chain
+            .iter()
+            .find_map(|n| n.pom.build.final_name.as_deref())
+            .and_then(|raw| sanitize_final_name(&resolve_props(raw, &env.props, node)));
+        env.abi_safe = complete
+            && chain.last().is_some_and(|n| n.pom.parent.is_none())
+            && chain.iter().all(|n| {
+                if self.nodes.contains_key(&n.dir) {
+                    n.build_features().0
+                } else {
+                    inherited_build_safe(n)
+                }
+            });
         let mut direct = BTreeMap::<DepKey, Dep>::new();
         for (idx, item) in chain.iter().enumerate() {
             // 继承的表达式在子项目中展开。导入 BOM 会递归使用 BOM 自己的项目上下文。
@@ -797,35 +1251,36 @@ impl<'a> Resolver<'a> {
                     }
                     found
                 } else {
-                    self.read_repo_pom(&dg, &da, &dv)
+                    self.read_repo_pom(&dg, &da, &dv, &mut env.external)
                 };
                 if let Some(bom_node) = bom_node {
                     let (bom_env, bom_complete) = self.effective_env_checked(&bom_node, depth + 1);
                     complete &= bom_complete;
                     env.local_poms.extend(bom_env.local_poms.iter().cloned());
-                    for (k, v) in &bom_env.dep_mgmt {
-                        imported.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
+                    env.external.extend(bom_env.external.clone());
+                    env.imports.push(bom_env);
                 }
             }
         }
 
-        for (key, dep) in imported {
-            env.dep_mgmt.entry(key).or_insert(dep);
-        }
         for (key, mut dep) in direct {
-            if let Some(managed) = env.dep_mgmt.get(&key) {
+            if let Some(managed) = env.managed(&key) {
                 dep.inherit(managed);
             }
             if is_build_dep(&dep) {
                 env.deps.push(dep);
             }
         }
-        let rc = Rc::new(env);
+        env.abi_safe &= complete && !env.deps.iter().any(is_codegen_dep);
+        let rc = Arc::new(env);
         if let Some(key) = cache_key {
             self.in_progress.remove(&key);
             if complete {
-                self.env_cache.insert(key, Rc::clone(&rc));
+                if depth == 1 {
+                    self.new_imports
+                        .insert(node.dir.clone(), (fingerprint(&node.raw_bytes), rc.clone()));
+                }
+                self.env_cache.insert(key, Arc::clone(&rc));
             }
         }
         (rc, complete)
@@ -850,7 +1305,7 @@ fn is_ignored_source_file(name: &str) -> bool {
         || name == "rebel.xml"
 }
 
-fn fingerprint(value: impl Hash) -> u64 {
+pub(crate) fn fingerprint(value: impl Hash) -> u64 {
     let mut hash = DefaultHasher::new();
     value.hash(&mut hash);
     hash.finish()
@@ -864,33 +1319,178 @@ struct Artifact {
     previous: String,
     source: Option<String>,
     install: bool,
+    rewrites_pom: bool,
+    pom_was_outdated: bool,
+    target_name: Option<String>,
+    input: u64,
+    external: Option<u64>,
+    module_dir: PathBuf,
+    compared: Option<Vec<u8>>,
+    target_before: Option<String>,
+    companion: Option<String>,
+}
+
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let mut ba = [0_u8; 64 * 1024];
+    let mut bb = [0_u8; 64 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return fb.read(&mut bb[..1]).ok() == Some(0);
+        }
+        let mut read_b = 0;
+        while read_b < na {
+            match fb.read(&mut bb[read_b..na]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => read_b += n,
+            }
+        }
+        if ba[..na] != bb[..na] {
+            return false;
+        }
+    }
 }
 
 impl Artifact {
-    fn inspect(repo: &Path, path: PathBuf, source: Option<String>) -> Result<Self> {
+    fn input_key(
+        node: &PomNode,
+        path: &Path,
+        source: &Option<String>,
+        context: Option<u64>,
+    ) -> u64 {
+        fingerprint((&node.dir, path, &node.raw_bytes, source, context))
+    }
+
+    fn inspect(
+        repo: &Path,
+        path: PathBuf,
+        source: Option<String>,
+        node: &PomNode,
+        context: Option<u64>,
+    ) -> Result<Self> {
         // 按仓库相对路径共享记录，避免将用户坐标直接拼到元数据目录下。
         let key = fingerprint(path.strip_prefix(repo).unwrap_or(&path));
         let record = repo.join(".quicklauncher").join(format!("{key:016x}"));
         Ok(Self {
             stamp: artifact_stamp(&path),
             previous: read_record(&record)?,
+            module_dir: node.dir.clone(),
+            compared: None,
+            target_before: None,
+            companion: source
+                .as_ref()
+                .and_then(|_| artifact_stamp(&path.with_extension("pom"))),
+            external: None,
+            input: Self::input_key(node, &path, &source, context),
             path,
             record,
             source,
             install: false,
+            rewrites_pom: false,
+            pom_was_outdated: false,
+            target_name: None,
         })
     }
 
+    fn target_jar(&self) -> PathBuf {
+        let name = self
+            .target_name
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+            .unwrap_or_else(|| self.path.file_name().unwrap());
+        self.module_dir.join("target").join(name)
+    }
+
+    // 可复现构建或粗粒度时间戳可能保留仓库文件的 stamp。
+    // POM 仅在预检时不同且安装后内容一致时放行；JAR 仅在本轮新生成的目标与仓库逐字节一致时放行。
+    fn rebuilt_identically(&self) -> bool {
+        if self.source.is_none() {
+            return self.pom_was_outdated
+                && fs::read(self.module_dir.join("pom.xml"))
+                    .is_ok_and(|raw| !pom_bytes_differ(&raw, &self.path));
+        }
+        let target = self.target_jar();
+        if self.target_before == artifact_stamp(&target) {
+            return false;
+        }
+        same_file_contents(&target, &self.path)
+    }
+
+    fn installed(&self) -> Result<String> {
+        let stamp = installed_stamp(&self.path)?;
+        if self.source.is_some() {
+            installed_stamp(&self.path.with_extension("pom"))?;
+        }
+        if self.stamp.as_ref() == Some(&stamp) && !self.rebuilt_identically() {
+            return Err(format!("无法确认 Maven 已更新安装产物：{}", self.path.display()).into());
+        }
+        Ok(stamp)
+    }
+
+    fn verify_inputs(&self, context: Option<u64>, check_repo_pom: bool) -> Result<()> {
+        let node = read_node(&self.module_dir.join("pom.xml"))?;
+        let source = if self.source.is_some() {
+            Some(collect_sources(&node)?.identity(&self.module_dir, context, self.external))
+        } else {
+            None
+        };
+        if Self::input_key(&node, &self.path, &source, context) != self.input
+            || (check_repo_pom
+                && !self.rewrites_pom
+                && pom_bytes_differ(&node.raw_bytes, &self.path.with_extension("pom")))
+        {
+            return Err(format!(
+                "构建输入或仓库 POM 已变化，请重新启动应用：{}",
+                self.module_dir.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn verify(&self) -> Result<()> {
-        if artifact_stamp(&self.path) != self.stamp || read_record(&self.record)? != self.previous {
+        if self.compared.as_ref().is_some_and(|bytes| {
+            crate::abi::snapshot(&self.path, crate::abi::MAX_JAR).as_ref() != Some(bytes)
+        }) || (!self.install
+            && self.source.is_some()
+            && artifact_stamp(&self.path.with_extension("pom")) != self.companion)
+            || artifact_stamp(&self.path) != self.stamp
+            || read_record(&self.record)? != self.previous
+        {
             return Err(format!("本地依赖已变化，请重新启动应用：{}", self.path.display()).into());
         }
         Ok(())
     }
 }
 
+/// 仅供已等待同一轮构建的服务使用，不写入磁盘。
+#[derive(Default)]
+pub struct CompletedBuild(HashMap<PathBuf, (u64, Option<String>, bool)>);
+
+impl CompletedBuild {
+    fn matches(&self, artifact: &Artifact) -> Option<bool> {
+        let (input, stamp, installed) = self.0.get(&artifact.path)?;
+        (*input == artifact.input && stamp.is_some() && *stamp == artifact.stamp)
+            .then_some(*installed)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct BuildState {
+    work_dirs: BTreeSet<PathBuf>,
+    settings: crate::toolchain::BuildSettings,
+    context: Option<u64>,
     file: PathBuf,
     sources: String,
     pending: String,
@@ -898,6 +1498,11 @@ pub struct BuildState {
     previous: String,
     previous_pending: String,
     locks: Vec<fs::File>,
+    // 只比较首批中的直接变更，消费者必须覆盖所有变化的上游。
+    reuse: BTreeMap<PathBuf, Vec<u8>>,
+    consumers: Edges,
+    pub(crate) skipped: BTreeSet<PathBuf>,
+    model: Option<Arc<Model>>,
 }
 
 fn read_record(file: &Path) -> Result<String> {
@@ -908,8 +1513,18 @@ fn read_record(file: &Path) -> Result<String> {
     }
 }
 
+fn installed_stamp(path: &Path) -> Result<String> {
+    let stamp = artifact_stamp(path)
+        .ok_or_else(|| format!("安装产物缺失、为空或不可用：{}", path.display()))?;
+    fs::File::open(path).map_err(|e| format!("无法读取安装产物 {}：{e}", path.display()))?;
+    Ok(stamp)
+}
+
 fn artifact_stamp(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
     let time = meta
         .modified()
         .ok()?
@@ -939,8 +1554,57 @@ fn acquire_lock(path: &Path, shared: bool, message: &str) -> Result<fs::File> {
     }
 }
 
+fn build_context(
+    dirs: &BTreeSet<PathBuf>,
+    manifest: &Path,
+    settings: Option<u64>,
+) -> Result<(Option<u64>, bool)> {
+    let mut configs = Vec::new();
+    for dir in dirs {
+        if let Some(key) = crate::maven_context(dir)? {
+            configs.push(key);
+        }
+    }
+    // -f 指定的聚合 POM 与清单位于同一目录。没有独立 .mvn 时继承已检查的 Web 配置。
+    if let Some(target) = manifest.parent()
+        && target.join(".mvn").is_dir()
+    {
+        let aggregate = crate::maven_context(target)?;
+        // 空目录也可能遮蔽上级配置。
+        if aggregate.is_some() || !configs.is_empty() {
+            configs.push(fingerprint((target, aggregate)));
+        }
+    }
+    let custom = !configs.is_empty();
+    let key = (custom || settings.is_some()).then(|| fingerprint((configs, settings)));
+    Ok((key, custom))
+}
+
 impl BuildState {
+    /// 仅供本实例调度。仓库文件锁及快照复核仍是执行前的最终检查。
+    pub fn build_inputs(&self) -> impl Iterator<Item = (&Path, u64, bool)> {
+        self.artifacts.iter().flat_map(|a| {
+            [
+                (a.path.as_path(), a.input, a.install),
+                // 不同仓库仍可能同时写同一个模块的 target。
+                (a.module_dir.as_path(), a.input, a.install),
+            ]
+        })
+    }
+
+    fn verify_context(&self) -> Result<()> {
+        if self.model.as_ref().is_some_and(|m| !m.current()) {
+            return Err("仓库父 POM 或 BOM 已变化，请重新启动应用".into());
+        }
+        self.settings.verify()?;
+        if build_context(&self.work_dirs, &self.file, self.settings.key())?.0 != self.context {
+            return Err("Maven 配置已变化，请重新启动应用".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn reserve(&mut self) -> Result<()> {
+        self.verify_context()?;
         if self.file.as_os_str().is_empty() || !self.locks.is_empty() {
             return Ok(());
         }
@@ -973,6 +1637,11 @@ impl BuildState {
 
     pub(crate) fn begin(&mut self) -> Result<()> {
         self.reserve()?;
+        for artifact in &mut self.artifacts {
+            if artifact.install && artifact.source.is_some() && artifact.stamp.is_some() {
+                artifact.target_before = artifact_stamp(&artifact.target_jar());
+            }
+        }
         if !self.pending.is_empty() {
             crate::atomic_write(
                 &self.file.with_extension("pending"),
@@ -982,26 +1651,109 @@ impl BuildState {
         Ok(())
     }
 
+    pub fn can_check_reuse(&self) -> bool {
+        !self.reuse.is_empty()
+    }
+
+    pub(crate) fn confirm_first_batch(&mut self, batch: &[PendingModule]) {
+        self.reuse
+            .retain(|dir, _| batch.iter().any(|m| &m.dir == dir));
+    }
+
+    pub fn reuse_after_first_install(&mut self) -> usize {
+        let before = std::mem::take(&mut self.reuse);
+        if self.locks.is_empty() || before.is_empty() {
+            return 0;
+        }
+        let mut budget = crate::abi::MAX_JAR;
+        let mut compatible = BTreeSet::new();
+        let mut snapshots = Vec::new();
+        for (idx, root) in self.artifacts.iter().enumerate() {
+            let Some(jar) = before.get(&root.module_dir) else {
+                continue;
+            };
+            let Ok(stamp) = root.installed() else {
+                continue;
+            };
+            let Some(bytes) = crate::abi::snapshot(&root.path, budget) else {
+                continue;
+            };
+            budget -= bytes.len() as u64;
+            if artifact_stamp(&root.path).as_ref() == Some(&stamp)
+                && crate::abi::compatible(jar, &bytes).is_some()
+            {
+                compatible.insert(root.module_dir.clone());
+                snapshots.push((idx, stamp, bytes));
+            }
+        }
+        if compatible.is_empty()
+            || self.artifacts.iter().filter(|a| a.install).any(|a| {
+                // 仅对首批已安装模块复核仓库 POM；后续尚未安装的批次只复核本地输入未变化。
+                let check_repo_pom = before.contains_key(&a.module_dir);
+                a.verify_inputs(self.context, check_repo_pom).is_err()
+            })
+        {
+            return 0;
+        }
+        for (idx, stamp, bytes) in snapshots {
+            let root = &mut self.artifacts[idx];
+            root.stamp = Some(stamp);
+            root.compared = Some(bytes);
+        }
+        for item in &mut self.artifacts {
+            if item.install
+                && self
+                    .consumers
+                    .get(&item.module_dir)
+                    .is_some_and(|deps| deps.is_subset(&compatible))
+            {
+                item.install = false;
+                compatible.insert(item.module_dir.clone());
+                self.skipped.insert(item.module_dir.clone());
+            }
+        }
+        self.skipped.len()
+    }
+
     pub fn finish(mut self) -> Result<()> {
+        self.commit()
+    }
+
+    pub fn finish_with_receipt(mut self) -> Result<CompletedBuild> {
+        self.commit()?;
+        Ok(CompletedBuild(
+            self.artifacts
+                .into_iter()
+                .map(|a| (a.path, (a.input, a.stamp, a.install)))
+                .collect(),
+        ))
+    }
+
+    fn commit(&mut self) -> Result<()> {
         if self.file.as_os_str().is_empty() {
             return Ok(());
         }
         if self.locks.is_empty() {
             return Err("未持有依赖构建锁".into());
         }
-        // 未安装项只承认预检快照，防止旧计划吞掉另一 Web 刚安装的上游变化。
-        for artifact in &self.artifacts {
-            if !artifact.install {
-                artifact.verify()?;
+        // 先检查实际产物，避免配套 POM 缺失掩盖 JAR 未安装。
+        let built = self.artifacts.iter().any(|a| a.install);
+        self.verify_context()?;
+        for artifact in &mut self.artifacts {
+            if artifact.install && artifact.compared.is_none() {
+                artifact.stamp = Some(artifact.installed()?);
             }
+            if built {
+                artifact.verify_inputs(self.context, true)?;
+            }
+        }
+        // 扫描结束后再复核快照，避免长扫描期间产物被其他构建替换。
+        for artifact in &self.artifacts {
+            artifact.verify()?;
         }
         for artifact in &self.artifacts {
             let path = &artifact.path;
-            let stamp = if artifact.install {
-                artifact_stamp(path)
-            } else {
-                artifact.stamp.clone()
-            };
+            let stamp = &artifact.stamp;
             if let Some(stamp) = stamp {
                 if artifact.install
                     && let Some(source) = &artifact.source
@@ -1028,6 +1780,17 @@ struct Sources {
 }
 
 impl Sources {
+    fn identity(&self, dir: &Path, context: Option<u64>, external: Option<u64>) -> String {
+        let mut source = format!("{dir:?}\t{:016x}", fingerprint(&self.files));
+        if let Some(key) = context {
+            source.push_str(&format!(":{key:016x}"));
+        }
+        if let Some(key) = external {
+            source.push_str(&format!("+{key:016x}"));
+        }
+        source
+    }
+
     fn scan(&mut self, dir: &Path, skip_top_dir: Option<&str>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -1112,7 +1875,7 @@ fn topo_layers_poms(dirs: &BTreeSet<PathBuf>, resolver: &mut Resolver<'_>) -> Ve
             {
                 deps.insert(parent_dir);
             }
-            let env = resolver.effective_env(&node, 0);
+            let env = resolver.module(&node);
             for bom_dir in &env.direct_local_boms {
                 if dirs.contains(bom_dir) && bom_dir != dir {
                     deps.insert(bom_dir.clone());
@@ -1129,35 +1892,46 @@ fn topo_layers(
     dirs: &BTreeSet<PathBuf>,
     prereqs: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Vec<Vec<PathBuf>> {
-    let mut remaining = dirs.clone();
-    let mut placed: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut layers = Vec::new();
-    while !remaining.is_empty() {
-        let ready: Vec<PathBuf> = remaining
-            .iter()
-            .filter(|dir| {
-                prereqs
-                    .get(*dir)
-                    .is_none_or(|deps| deps.iter().all(|d| placed.contains(d)))
-            })
-            .cloned()
-            .collect();
-        if ready.is_empty() {
-            // 防御极端循环引用：打破环，剩余项按确定顺序输出。
-            layers.push(remaining.into_iter().collect());
-            break;
+    let mut remaining = BTreeMap::new();
+    let mut consumers = HashMap::<&PathBuf, Vec<&PathBuf>>::new();
+    let mut ready = Vec::new();
+    for dir in dirs {
+        let deps = prereqs.get(dir);
+        if let Some(deps) = deps.filter(|deps| !deps.is_empty()) {
+            remaining.insert(dir, deps.len());
+            for dep in deps {
+                consumers.entry(dep).or_default().push(dir);
+            }
+        } else {
+            ready.push(dir.clone());
         }
+    }
+    let mut layers = Vec::new();
+    while !ready.is_empty() {
+        let mut next = Vec::new();
         for dir in &ready {
-            remaining.remove(dir);
-            placed.insert(dir.clone());
+            for consumer in consumers.remove(dir).unwrap_or_default() {
+                let count = remaining.get_mut(consumer).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    remaining.remove(consumer);
+                    next.push(consumer.clone());
+                }
+            }
         }
         layers.push(ready);
+        next.sort_unstable();
+        ready = next;
+    }
+    // 循环依赖仍按原有确定顺序交给 Maven 诊断。
+    if !remaining.is_empty() {
+        layers.push(remaining.into_keys().cloned().collect());
     }
     layers
 }
 
 // 先按原始坐标关联父链，再用继承的属性建立最终索引。
-fn resolve_versions(web: &Path, local_repo: &Path, nodes: &mut BTreeMap<PathBuf, Rc<PomNode>>) {
+fn resolve_versions(web: &Path, local_repo: &Path, nodes: &mut BTreeMap<PathBuf, Arc<PomNode>>) {
     let mut raw = None;
     let mut versions = BTreeMap::new();
     for (dir, node) in nodes.iter() {
@@ -1187,7 +1961,7 @@ fn resolve_versions(web: &Path, local_repo: &Path, nodes: &mut BTreeMap<PathBuf,
     }
     drop(raw);
     for (dir, (version, parent)) in versions {
-        let node = Rc::get_mut(nodes.get_mut(&dir).unwrap()).expect("坐标解析期间节点独占");
+        let node = Arc::make_mut(nodes.get_mut(&dir).unwrap());
         node.eff_version = Some(version);
         if let Some(p) = &mut node.pom.parent {
             p.version = Some(parent);
@@ -1195,11 +1969,92 @@ fn resolve_versions(web: &Path, local_repo: &Path, nodes: &mut BTreeMap<PathBuf,
     }
 }
 
-pub fn plan_dependencies(
+type Edges = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+
+type External = BTreeMap<std::ffi::OsString, Option<u64>>;
+type ImportCache = HashMap<PathBuf, (u64, Arc<EffectiveEnv>)>;
+type ModuleCache = HashMap<PathBuf, Arc<ModuleModel>>;
+
+struct ModuleModel {
+    deps: Vec<Dep>,
+    local_poms: BTreeSet<PathBuf>,
+    direct_local_boms: BTreeSet<PathBuf>,
+    abi_safe: bool,
+    rewrites_pom: bool,
+    final_name: Option<String>,
+    external: External,
+}
+
+#[derive(Debug)]
+struct Model {
+    poms: BTreeSet<PathBuf>,
+    jars: BTreeSet<PathBuf>,
+    jar_deps: Edges,
+    pom_deps: Edges,
+    pom_layers: Vec<Vec<PathBuf>>,
+    abi_safe: BTreeSet<PathBuf>,
+    rewrites_pom: BTreeSet<PathBuf>,
+    final_names: HashMap<PathBuf, String>,
+    count: usize,
+    stamps: HashMap<PathBuf, Option<u64>>,
+    external: BTreeMap<PathBuf, Option<u64>>,
+}
+
+impl Model {
+    fn current(&self) -> bool {
+        self.external
+            .iter()
+            .all(|(path, expected)| match fs::read(path) {
+                Ok(bytes) => Some(fingerprint(&bytes)) == *expected,
+                Err(e) => expected.is_none() && e.kind() == std::io::ErrorKind::NotFound,
+            })
+    }
+}
+
+// 只缓存解析结果，不保存安装决策、源码状态和锁。文件读取与解析均在锁外执行。
+#[derive(Default)]
+struct ProjectModels {
+    modules: ModuleCache,
+    imports: ImportCache,
+    graphs: VecDeque<(PathBuf, Arc<Model>)>,
+}
+static MODELS: Mutex<VecDeque<(u64, ProjectModels)>> = Mutex::new(VecDeque::new());
+
+fn model_key(resolver: &Resolver<'_>) -> u64 {
+    let mut hash = DefaultHasher::new();
+    resolver.local_repo.hash(&mut hash);
+    for (dir, n) in resolver.nodes {
+        // 同坐标的候选由 Web 邻近度决定，只有实际选择相同时才允许共享。
+        n.coord()
+            .and_then(|c| resolver.by_coord.get(&c))
+            .hash(&mut hash);
+        (
+            dir,
+            &n.raw_bytes,
+            &n.eff_version,
+            n.pom.parent.as_ref().and_then(|p| p.version.as_ref()),
+        )
+            .hash(&mut hash);
+    }
+    hash.finish()
+}
+
+#[cfg(test)]
+fn plan_dependencies(web: &Path, repo: &Path, scope: Option<&Path>) -> Result<DependencyPlan> {
+    plan_with_receipts(web, repo, scope, &[], Default::default())
+}
+
+pub(crate) fn plan_with_receipts(
     web: &Path,
     local_repo: &Path,
     scope_root: Option<&Path>,
+    receipts: &[&CompletedBuild],
+    settings: crate::toolchain::BuildSettings,
 ) -> Result<DependencyPlan> {
+    let mut coverage: Vec<_> = receipts
+        .iter()
+        .map(|r| (r, BTreeSet::<PathBuf>::new()))
+        .collect();
     let web = canonicalize_clean(web)?;
     // 对 scope_root 同样规范化，避免 Windows 目录大小写差异、Junction 或符号链接导致路径前缀匹配失败。
     let scope_owned = scope_root.map(|r| canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
@@ -1215,61 +2070,178 @@ pub fn plan_dependencies(
 
     let mut resolver = Resolver::new(&web, local_repo, &nodes);
     let mut missing = BTreeSet::new();
-    let mut used_poms = BTreeSet::new();
-    let mut used_jars = BTreeSet::new();
-    let mut jar_deps = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
-    let mut pom_deps = BTreeMap::new();
-    let mut visited = BTreeSet::from([web.clone()]);
-    let mut queue = VecDeque::from([web_node]);
-
-    while let Some(cur) = queue.pop_front() {
-        let env = resolver.effective_env(&cur, 0);
-        used_poms.extend(env.local_poms.iter().cloned());
-        if cur.is_jar_packaging() && !env.local_poms.is_empty() {
-            pom_deps.insert(cur.dir.clone(), env.local_poms.clone());
-        }
-
-        for dep in &env.deps {
-            let dg = dep.group_id.clone().unwrap_or_default();
-            let da = dep.artifact_id.clone();
-            let dv = dep.version.clone().unwrap_or_default();
-            if dg.is_empty()
-                || da.is_empty()
-                || dv.is_empty()
-                || dg.contains('$')
-                || dv.contains('$')
-            {
-                continue;
-            }
-            let coord = (dg, da, dv);
-            let Some(loc_dir) = resolver.by_coord.get(&coord).cloned() else {
-                if !errors.is_empty() {
-                    missing.insert(coord);
-                }
-                continue;
-            };
-            if loc_dir == web {
-                continue;
-            }
-            if let Some(loc_node) = nodes.get(&loc_dir) {
-                if loc_node.is_pom_packaging() {
-                    used_poms.insert(loc_dir.clone());
-                } else if loc_node.is_jar_packaging() && dep.dep_type.trim() != "pom" {
-                    used_jars.insert(loc_dir.clone());
-                    jar_deps
-                        .entry(cur.dir.clone())
-                        .or_default()
-                        .insert(loc_dir.clone());
-                }
-                if visited.insert(loc_dir) {
-                    queue.push_back(Rc::clone(loc_node));
-                }
-            }
-        }
+    let key = model_key(&resolver);
+    let cached = if errors.is_empty() {
+        MODELS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, project)| project.graphs.iter().find(|(w, _)| w == &web))
+            .map(|(_, m)| m.clone())
+    } else {
+        None
+    };
+    let hit = cached.filter(|m| m.current());
+    if hit.is_none()
+        && errors.is_empty()
+        && let Some((_, project)) = MODELS.lock().unwrap().iter().find(|(k, _)| *k == key)
+    {
+        resolver.cached = project.modules.clone();
+        resolver.imports = project.imports.clone();
     }
+    let cache_hit = hit.is_some();
+    let model = if let Some(m) = hit {
+        m
+    } else {
+        let mut abi_safe = BTreeSet::new();
+        let mut rewrites_pom = BTreeSet::new();
+        let mut final_names = HashMap::new();
+        let mut used_poms = BTreeSet::new();
+        let mut used_jars = BTreeSet::new();
+        let mut jar_deps = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+        let mut pom_deps = BTreeMap::new();
+        let mut visited = BTreeSet::from([web.clone()]);
+        let mut queue = VecDeque::from([web_node]);
 
-    let mut plan = DependencyPlan::default();
+        while let Some(cur) = queue.pop_front() {
+            let env = resolver.module(&cur);
+            if env.abi_safe {
+                abi_safe.insert(cur.dir.clone());
+            }
+            if env.rewrites_pom {
+                rewrites_pom.insert(cur.dir.clone());
+            }
+            if let Some(ref name) = env.final_name {
+                final_names.insert(cur.dir.clone(), name.clone());
+            }
+            used_poms.extend(env.local_poms.iter().cloned());
+            if cur.is_jar_packaging() && !env.local_poms.is_empty() {
+                pom_deps.insert(cur.dir.clone(), env.local_poms.clone());
+            }
 
+            for dep in &env.deps {
+                let dg = dep.group_id.clone().unwrap_or_default();
+                let da = dep.artifact_id.clone();
+                let dv = dep.version.clone().unwrap_or_default();
+                if dg.is_empty()
+                    || da.is_empty()
+                    || dv.is_empty()
+                    || dg.contains('$')
+                    || dv.contains('$')
+                {
+                    continue;
+                }
+                let coord = (dg, da, dv);
+                let Some(loc_dir) = resolver.by_coord.get(&coord).cloned() else {
+                    if !errors.is_empty() {
+                        missing.insert(coord);
+                    }
+                    continue;
+                };
+                if loc_dir == web {
+                    continue;
+                }
+                if let Some(loc_node) = nodes.get(&loc_dir) {
+                    if loc_node.is_pom_packaging() {
+                        used_poms.insert(loc_dir.clone());
+                    } else if loc_node.is_jar_packaging() && dep.dep_type.trim() != "pom" {
+                        used_jars.insert(loc_dir.clone());
+                        jar_deps
+                            .entry(cur.dir.clone())
+                            .or_default()
+                            .insert(loc_dir.clone());
+                    }
+                    if visited.insert(loc_dir) {
+                        queue.push_back(Arc::clone(loc_node));
+                    }
+                }
+            }
+        }
+
+        let pom_layers = topo_layers_poms(&used_poms, &mut resolver);
+        for dir in &used_poms {
+            if let Some(module) = resolver.resolved.get(dir)
+                && module.rewrites_pom
+            {
+                rewrites_pom.insert(dir.clone());
+            }
+        }
+        let mut inputs = HashMap::new();
+        for module in resolver.resolved.values() {
+            for (path, stamp) in &module.external {
+                if inputs.insert(path, stamp).is_some_and(|old| old != stamp) {
+                    return Err("仓库父 POM 或 BOM 已变化，请重新启动应用".into());
+                }
+            }
+        }
+        let model = Arc::new(Model {
+            poms: used_poms,
+            jars: used_jars,
+            jar_deps,
+            pom_deps,
+            pom_layers,
+            abi_safe,
+            rewrites_pom,
+            final_names,
+            count: resolver.resolved.len(),
+            stamps: resolver
+                .resolved
+                .iter()
+                .map(|(dir, m)| {
+                    (
+                        dir.clone(),
+                        (!m.external.is_empty()).then(|| fingerprint(&m.external)),
+                    )
+                })
+                .collect(),
+            external: inputs
+                .into_iter()
+                .map(|(p, s)| (PathBuf::from(p), *s))
+                .collect(),
+        });
+        if errors.is_empty() {
+            let mut models = MODELS.lock().unwrap();
+            let mut project = models
+                .iter()
+                .position(|(k, _)| *k == key)
+                .and_then(|i| models.remove(i))
+                .map(|(_, m)| m)
+                .unwrap_or_default();
+            project.modules.extend(resolver.resolved.drain());
+            if project.imports.len() + resolver.new_imports.len() > 256 {
+                project.imports.clear();
+            }
+            project
+                .imports
+                .extend(resolver.new_imports.drain().take(256));
+            project.graphs.retain(|(w, _)| w != &web);
+            project.graphs.push_front((web.clone(), model.clone()));
+            project.graphs.truncate(16);
+            models.push_front((key, project));
+            models.truncate(16);
+        }
+        model
+    };
+    let Model {
+        poms: used_poms,
+        jars: used_jars,
+        jar_deps,
+        pom_deps,
+        abi_safe,
+        rewrites_pom,
+        final_names,
+        ..
+    } = model.as_ref();
+    let mut plan = DependencyPlan {
+        cache_hit,
+        cached_modules: if cache_hit {
+            model.count
+        } else {
+            resolver.hits
+        },
+        ..Default::default()
+    };
     let file = web.join("target/quicklauncher-sources");
     let previous = read_record(&file)?;
     let pending = read_record(&file.with_extension("pending"))?;
@@ -1299,13 +2271,48 @@ pub fn plan_dependencies(
     if used_poms.is_empty() && used_jars.is_empty() {
         return Ok(plan);
     }
+    // 热启动没有待安装批次，仍须按完整依赖图复核可能独立执行 Maven 的目录。
+    // 父 POM 同层只剩一项时会拆步。多版本 JAR 固定拆步，避免工作目录随命中情况改变。
+    let mut work_dirs = used_poms.clone();
+    work_dirs.insert(web.clone());
+    work_dirs.extend(standalone_dirs(
+        &web,
+        used_jars.iter().filter_map(|dir| {
+            let (g, a, _) = nodes.get(dir)?.coord()?;
+            Some((dir, (g, a)))
+        }),
+    ));
+    let (context, custom) = build_context(&work_dirs, &file, settings.key())?;
+    // 兼容上一版的整体指纹。旧记录已失配时无法还原原先的归属，只能保守一次。
+    let legacy = previous.lines().find(|l| l.starts_with("!external "));
+    let legacy_changed =
+        legacy.is_some_and(|l| l != format!("!external {:016x}", fingerprint(&model.external)));
+    // 旧仓库未标记来源的 JAR 只在 Web 清单建立配置基线，不冒领其安装来源。
+    let context_tag = context.map(|k| format!("{k:016x}"));
+    let baseline_context = context_tag.as_deref().unwrap_or("-");
+    let mut context_changed = false;
+    plan.state
+        .sources
+        .push_str(&format!("!context {baseline_context}\n"));
+    let mut prior_models = BTreeMap::new();
+    if custom {
+        coverage.clear();
+    }
     let retry: BTreeSet<_> = pending.lines().collect();
     let mut prior = BTreeMap::<&str, BTreeSet<&str>>::new();
     let mut stamps = BTreeMap::new();
     // 旧清单只有模块标题与缩进的文件名。保留空模块，区分首次扫描和首次新增文件。
     let mut key = "";
     for line in previous.lines() {
-        if let Some((path, stamp)) = line.strip_prefix('@').and_then(|s| s.split_once('\t')) {
+        if let Some(previous_context) = line.strip_prefix("!context ") {
+            context_changed = previous_context != baseline_context;
+        } else if let Some((path, stamp)) = line
+            .strip_prefix("!model ")
+            .and_then(|s| s.split_once('\t'))
+        {
+            prior_models.insert(path, stamp);
+        } else if let Some((path, stamp)) = line.strip_prefix('@').and_then(|s| s.split_once('\t'))
+        {
             stamps.insert(path, stamp);
         } else if let Some(path) = line.strip_prefix('\t') {
             prior.entry(key).or_default().insert(path);
@@ -1315,6 +2322,9 @@ pub fn plan_dependencies(
         }
     }
     plan.state.file = file;
+    plan.state.work_dirs = work_dirs;
+    plan.state.settings = settings;
+    plan.state.context = context;
     let mut changed = BTreeSet::new();
     let mut artifact_times = BTreeMap::new();
     let artifact_changed = |artifact: &Artifact| {
@@ -1324,7 +2334,7 @@ pub fn plan_dependencies(
             .is_some_and(|stamp| artifact.stamp.as_deref() != Some(*stamp))
     };
 
-    for layer in topo_layers_poms(&used_poms, &mut resolver) {
+    for layer in model.pom_layers.clone() {
         let mut pending_layer = Vec::new();
         for dir in layer {
             let Some(node) = nodes.get(&dir) else {
@@ -1334,7 +2344,9 @@ pub fn plan_dependencies(
                 continue;
             };
             let repo_pom = repo_artifact_dir(local_repo, &g, &a, &v).join(format!("{a}-{v}.pom"));
-            let mut artifact = Artifact::inspect(local_repo, repo_pom.clone(), None)?;
+            let mut artifact =
+                Artifact::inspect(local_repo, repo_pom.clone(), None, node, context)?;
+            artifact.rewrites_pom = rewrites_pom.contains(&dir);
             let reason = if !repo_pom.is_file() {
                 Some(BuildReason::Missing)
             } else if pom_bytes_differ(&node.raw_bytes, &repo_pom) {
@@ -1342,6 +2354,7 @@ pub fn plan_dependencies(
             } else {
                 None
             };
+            artifact.pom_was_outdated = matches!(reason, Some(BuildReason::Outdated));
             if reason.is_some() || artifact_changed(&artifact) {
                 changed.insert(dir.clone());
             }
@@ -1353,6 +2366,11 @@ pub fn plan_dependencies(
                 fs::metadata(&repo_pom).and_then(|m| m.modified()).ok(),
             );
             artifact.install = reason.is_some();
+            for (receipt, covered) in &mut coverage {
+                if !artifact.install && receipt.matches(&artifact).is_some() {
+                    covered.insert(dir.clone());
+                }
+            }
             plan.state.artifacts.push(artifact);
             if let Some(reason) = reason {
                 pending_layer.push(PendingModule {
@@ -1362,6 +2380,7 @@ pub fn plan_dependencies(
                     reason,
                     can_batch: node.can_batch_pom(),
                     clean: false,
+                    parallel_layer: None,
                 });
             }
         }
@@ -1370,88 +2389,268 @@ pub fn plan_dependencies(
         }
     }
 
-    for dir in topo_layers(&used_jars, &jar_deps).into_iter().flatten() {
-        let Some(node) = nodes.get(&dir) else {
-            continue;
-        };
-        let Some((g, a, v)) = node.coord() else {
-            continue;
-        };
-        let rdir = repo_artifact_dir(local_repo, &g, &a, &v);
-        let repo_pom = rdir.join(format!("{a}-{v}.pom"));
-        let repo_jar = rdir.join(format!("{a}-{v}.jar"));
-        let sources = collect_sources(node)?;
-        let key = format!("{dir:?} {repo_jar:?}");
-        let baseline = prior.remove(key.as_str());
-        let known = baseline.is_some();
-        let mut old = baseline.unwrap_or_default();
-        let mut added = false;
-        plan.state.sources.push_str(&format!("{key}\n"));
-        let source = format!("{dir:?}\t{:016x}", fingerprint(&sources.files));
-        let mut artifact = Artifact::inspect(local_repo, repo_jar.clone(), Some(source.clone()))?;
-        for path in sources.files.into_keys() {
-            let name = format!("{:?}", path.strip_prefix(&dir).unwrap_or(&path));
-            added |= known && !old.remove(name.as_str());
-            plan.state.sources.push_str(&format!("\t{name}\n"));
-        }
-        let installed = fs::metadata(&repo_jar).and_then(|m| m.modified()).ok();
-        // 旧清单没有仓库时间记录时，按上下游产物时间兜底。
-        let first_check = !stamps.contains_key(format!("{repo_jar:?}").as_str());
-        let upstream_changed = jar_deps
-            .get(&dir)
-            .into_iter()
-            .chain(pom_deps.get(&dir))
-            .flatten()
-            .any(|dep| {
-                changed.contains(dep)
-                    || first_check
-                        && artifact_times
-                            .get(dep)
-                            .is_some_and(|time| *time > installed)
-            });
-        let pom_changed = repo_pom.is_file() && pom_bytes_differ(&node.raw_bytes, &repo_pom);
-        let replaced = artifact_changed(&artifact);
-        // 其他工作副本的同坐标 JAR 不能当作本项目产物。普通源码编辑仍保留增量编译。
-        let foreign = match artifact.previous.rsplit_once('\t') {
-            Some((owner, stamp)) => {
-                artifact.stamp.as_deref() != Some(stamp)
-                    || !owner.starts_with(&format!("{dir:?}\t"))
-                    || (sources.latest <= installed && owner != source)
+    // 有父模型变更或失败重试时禁用 ABI 快捷路径。
+    let eligible = !custom && changed.is_empty() && pending.is_empty();
+    let mut roots = BTreeSet::new();
+    for (level, layer) in topo_layers(used_jars, jar_deps).into_iter().enumerate() {
+        let start = plan.jars.len();
+        for dir in layer.iter().cloned() {
+            let Some(node) = nodes.get(&dir) else {
+                continue;
+            };
+            let Some((g, a, v)) = node.coord() else {
+                continue;
+            };
+            let rdir = repo_artifact_dir(local_repo, &g, &a, &v);
+            let repo_pom = rdir.join(format!("{a}-{v}.pom"));
+            let repo_jar = rdir.join(format!("{a}-{v}.jar"));
+            let sources = collect_sources(node)?;
+            let key = format!("{dir:?} {repo_jar:?}");
+            let baseline = prior.remove(key.as_str());
+            let known = baseline.is_some();
+            let mut old = baseline.unwrap_or_default();
+            let mut added = false;
+            plan.state.sources.push_str(&format!("{key}\n"));
+            let external = model.stamps[&dir];
+            let stamp = format!("{:016x}", external.unwrap_or_default());
+            let prior_model = prior_models.get(format!("{dir:?}").as_str());
+            let external_changed = legacy_changed || prior_model.is_some_and(|old| **old != stamp);
+            let baseline_known = prior_model.is_some() || legacy.is_some() || external.is_none();
+            plan.state
+                .sources
+                .push_str(&format!("!model {dir:?}\t{stamp}\n"));
+            let source = sources.identity(&dir, context, external);
+            let mut artifact = Artifact::inspect(
+                local_repo,
+                repo_jar.clone(),
+                Some(source.clone()),
+                node,
+                context,
+            )?;
+            artifact.external = external;
+            artifact.rewrites_pom = rewrites_pom.contains(&dir);
+            artifact.target_name = final_names.get(&dir).cloned();
+            for path in sources.files.into_keys() {
+                let name = format!("{:?}", path.strip_prefix(&dir).unwrap_or(&path));
+                added |= known && !old.remove(name.as_str());
+                plan.state.sources.push('\t');
+                plan.state.sources.push_str(&name);
+                plan.state.sources.push('\n');
             }
-            // 兼容无来源记录的旧仓库。基线建立后，来源不明的替换不能直接复用。
-            None => replaced,
-        };
-        let clean = !old.is_empty()
-            || retry.contains(key.as_str())
-            || upstream_changed
-            || pom_changed
-            || foreign;
-        let reason = if !repo_pom.is_file() || !repo_jar.is_file() {
-            Some(BuildReason::Missing)
-        } else if clean || added || sources.latest > installed {
-            Some(BuildReason::Outdated)
-        } else {
-            None
-        };
-        // 同一源码目录已由其他 Web 安装时，只需让消费它的下游失效。
-        if reason.is_some() || replaced {
-            changed.insert(dir.clone());
+            let installed = fs::metadata(&repo_jar).and_then(|m| m.modified()).ok();
+            // 旧清单没有仓库时间记录时，按上下游产物时间兜底。
+            let first_check = !stamps.contains_key(format!("{repo_jar:?}").as_str());
+            let upstream_changed = jar_deps
+                .get(&dir)
+                .into_iter()
+                .chain(pom_deps.get(&dir))
+                .flatten()
+                .any(|dep| {
+                    changed.contains(dep)
+                        || first_check
+                            && artifact_times
+                                .get(dep)
+                                .is_some_and(|time| *time > installed)
+                });
+            let has_pom = repo_pom.is_file();
+            let pom_changed = has_pom && pom_bytes_differ(&node.raw_bytes, &repo_pom);
+            let replaced = artifact_changed(&artifact);
+            // 其他工作副本的同坐标 JAR 不能当作本项目产物。普通源码编辑仍保留增量编译。
+            let owner = artifact.previous.rsplit_once('\t');
+            let previous_source = source
+                .rsplit_once('+')
+                .filter(|_| external.is_some())
+                .map(|(base, _)| base);
+            // 0.2.4 来源只有目录和源码指纹。只在默认配置下，按原 Web 清单核对后沿用。
+            // 迁移只写 Web 的 !context，不把未重新安装的 JAR 标为本次构建。
+            let legacy_source = if context.is_some()
+                && !custom
+                && !plan.state.settings.explicit
+                && !context_changed
+                && known
+                && baseline_known
+                && !first_check
+                && !replaced
+            {
+                source.rsplit_once(':').map(|(base, _)| base)
+            } else {
+                None
+            };
+            let matches_source = |prior: &str| {
+                prior == source || previous_source == Some(prior) || legacy_source == Some(prior)
+            };
+            let edited = sources.latest > installed
+                && !owner.is_some_and(|(prior, _)| matches_source(prior));
+            let foreign = match owner {
+                Some((owner, installed_stamp)) => {
+                    let id = owner.rsplit_once('\t').map_or("", |(_, id)| id);
+                    let prior_context = id
+                        .split('+')
+                        .next()
+                        .and_then(|s| s.split_once(':'))
+                        .map(|(_, v)| v);
+                    // 移除默认配置后两边都可能没有上下文后缀，仍须检查 Web 基线。
+                    (prior_context != context_tag.as_deref() && legacy_source != Some(owner))
+                        || (prior_context.is_none() && context_changed && !replaced)
+                        || artifact.stamp.as_deref() != Some(installed_stamp)
+                        || !owner.starts_with(&format!("{dir:?}\t"))
+                        || id
+                            .split_once('+')
+                            .is_some_and(|(_, v)| external.is_none() || v != stamp)
+                        || (!matches_source(owner) && (sources.latest <= installed || custom))
+                }
+                // 兼容无来源记录的旧仓库。基线建立后，来源不明的替换不能直接复用。
+                None => replaced || custom || plan.state.settings.explicit || context_changed,
+            };
+            let clean = external_changed
+                || !old.is_empty()
+                || retry.contains(key.as_str())
+                || upstream_changed
+                || pom_changed
+                || foreign;
+            let reason = if !has_pom || artifact.stamp.is_none() {
+                Some(BuildReason::Missing)
+            } else if clean || added || edited {
+                Some(BuildReason::Outdated)
+            } else {
+                None
+            };
+            if eligible
+                && reason.is_some()
+                && known
+                && baseline_known
+                && !external_changed
+                && !first_check
+                && !foreign
+                && !replaced
+                && has_pom
+                && artifact.stamp.is_some()
+                && !pom_changed
+                && !added
+                && old.is_empty()
+                && abi_safe.contains(&dir)
+            {
+                if edited && !clean {
+                    roots.insert(dir.clone());
+                } else if upstream_changed && !edited {
+                    let deps: BTreeSet<_> = jar_deps
+                        .get(&dir)
+                        .into_iter()
+                        .flatten()
+                        .filter(|dep| changed.contains(*dep))
+                        .cloned()
+                        .collect();
+                    if !deps.is_empty()
+                        && deps
+                            .iter()
+                            .all(|d| roots.contains(d) || plan.state.consumers.contains_key(d))
+                    {
+                        plan.state.consumers.insert(dir.clone(), deps);
+                    }
+                }
+            }
+            // 同一源码目录已由其他 Web 安装时，只需让消费它的下游失效。
+            if reason.is_some() || replaced {
+                changed.insert(dir.clone());
+            }
+            // 按每份回执单独核对整条上游链。未覆盖的消费者仍需感知 changed。
+            let mut shared = false;
+            for (receipt, covered) in &mut coverage {
+                let Some(built) = receipt.matches(&artifact) else {
+                    continue;
+                };
+                if !has_pom
+                    || pom_changed
+                    || foreign
+                    || retry.contains(key.as_str())
+                    || (reason.is_some()
+                        && (!built
+                            || artifact.previous
+                                != format!("{source}\t{}", artifact.stamp.as_ref().unwrap())))
+                    || !jar_deps
+                        .get(&dir)
+                        .into_iter()
+                        .chain(pom_deps.get(&dir))
+                        .flatten()
+                        .all(|d| covered.contains(d))
+                {
+                    continue;
+                }
+                covered.insert(dir.clone());
+                shared |= reason.is_some();
+            }
+            let reason = if shared {
+                plan.shared += 1;
+                None
+            } else {
+                reason
+            };
+            artifact_times.insert(dir.clone(), installed);
+            artifact.install = reason.is_some();
+            plan.state.artifacts.push(artifact);
+            if let Some(reason) = reason {
+                plan.state.pending.push_str(&format!("{key}\n"));
+                plan.jars.push(PendingModule {
+                    group_id: g,
+                    artifact_id: a,
+                    can_batch: !plan.state.work_dirs.contains(&dir),
+                    dir,
+                    reason,
+                    clean,
+                    parallel_layer: Some(level),
+                });
+            }
         }
-        artifact_times.insert(dir.clone(), installed);
-        artifact.install = reason.is_some();
-        plan.state.artifacts.push(artifact);
-        if let Some(reason) = reason {
-            plan.state.pending.push_str(&format!("{key}\n"));
-            plan.jars.push(PendingModule {
-                group_id: g,
-                artifact_id: a,
-                dir,
-                reason,
-                can_batch: true,
-                clean,
-            });
+        // 仅合并同层独立模块。循环依赖的兜底层保持原序。
+        let batch = &mut plan.jars[start..];
+        if layer.iter().any(|dir| {
+            jar_deps
+                .get(dir)
+                .is_some_and(|deps| deps.iter().any(|dep| layer.binary_search(dep).is_ok()))
+        }) {
+            for m in batch {
+                plan.state.consumers.remove(&m.dir);
+                roots.remove(&m.dir);
+                m.parallel_layer = None;
+            }
+        } else if batch.iter().any(|m| !m.clean) && batch.iter().any(|m| m.clean) {
+            batch.sort_by_key(|m| m.clean);
         }
     }
+    let mut parallel = true;
+    let plain = plan.jars.len() > 1
+        && used_poms.iter().chain(used_jars.iter()).all(|dir| {
+            nodes.get(dir).is_some_and(|n| {
+                let (plain, safe) = n.build_features();
+                parallel &= safe;
+                plain && (n.pom.parent.is_none() || resolver.find_local_parent(n).is_some())
+            })
+        });
+    if !plain || !parallel || custom {
+        for m in &mut plan.jars {
+            m.parallel_layer = None;
+        }
+    }
+    if !plan.state.consumers.is_empty() {
+        let mut budget = crate::abi::MAX_JAR;
+        let first: BTreeSet<_> = plan
+            .jars
+            .iter()
+            .take_while(|m| !m.clean)
+            .map(|m| &m.dir)
+            .collect();
+        for a in &plan.state.artifacts {
+            if first.contains(&a.module_dir)
+                && roots.contains(&a.module_dir)
+                && a.install
+                && let Some(bytes) = crate::abi::snapshot(&a.path, budget)
+            {
+                budget -= bytes.len() as u64;
+                plan.state.reuse.insert(a.module_dir.clone(), bytes);
+            }
+        }
+    }
+    plan.state.model = Some(model);
     plan.state.previous = previous;
     plan.state.previous_pending = pending;
     Ok(plan)
@@ -1478,10 +2677,23 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(rel)
 }
 
-/// 判断模块目录是否与当前 Web 模块位于同一根路径（例如 Windows 同一盘符），能否写入聚合 POM。
-pub fn can_aggregate_dir(web: &Path, module_dir: &Path) -> bool {
-    let web_base = canonicalize_clean(web).unwrap_or_else(|_| web.to_path_buf());
-    relative_path(&web_base.join("target"), module_dir).is_some()
+// 入口已规范化 Web 目录。跨盘模块及同一 Reactor 内同 GA 多版本必须单独安装。
+pub(crate) fn standalone_dirs<'a>(
+    web: &Path,
+    items: impl Iterator<Item = (&'a PathBuf, (String, String))>,
+) -> BTreeSet<PathBuf> {
+    let base = web.join("target");
+    let mut dirs = BTreeSet::new();
+    let mut first = HashMap::new();
+    for (dir, ga) in items {
+        if relative_path(&base, dir).is_none() {
+            dirs.insert(dir.clone());
+        } else if let Some(other) = first.insert(ga, dir) {
+            dirs.insert(other.clone());
+            dirs.insert(dir.clone());
+        }
+    }
+    dirs
 }
 
 fn escape_xml(input: &str) -> String {
@@ -1530,7 +2742,7 @@ fn application(dir: &Path) -> Result<Pom> {
     if !pom_file.is_file() {
         return Err("请选择包含 pom.xml 的应用目录".into());
     }
-    let (_, pom) = read_pom_file(&pom_file)?;
+    let pom = parse_pom(&fs::read(&pom_file)?)?;
     if pom.artifact_id.is_empty() || pom.packaging == "pom" {
         return Err("请选择具体应用模块，不能选择聚合 POM".into());
     }
@@ -1605,6 +2817,332 @@ mod tests {
         )
     }
 
+    fn install_pending(state: &BuildState) -> Result<()> {
+        for a in &state.artifacts {
+            if a.install && a.stamp == artifact_stamp(&a.path) && a.compared.is_none() {
+                fs::write(&a.path, format!("rebuilt {:?}", SystemTime::now()))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_inputs_cannot_publish_a_receipt() -> Result<()> {
+        for change in ["source", "pom", "context", "module"] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            fixture_module(&root, "lib", "")?;
+            let jar = repo.join("g/lib/1/lib-1.jar");
+            fs::remove_file(&jar)?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::write(&jar, "rebuilt")?;
+            match change {
+                "source" => {
+                    fs::create_dir_all(root.join("lib/src"))?;
+                    fs::write(root.join("lib/src/C.java"), "class C {}")?;
+                }
+                "pom" => fs::write(jar.with_extension("pom"), "<project/>")?,
+                "context" => {
+                    fs::create_dir(web.join(".mvn"))?;
+                    fs::write(web.join(".mvn/maven.config"), "-Pother")?;
+                }
+                _ => fs::write(root.join("lib/pom.xml"), "<project/>")?,
+            }
+            assert!(state.finish_with_receipt().is_err(), "{change}");
+            assert!(web.join("target/quicklauncher-sources.pending").exists());
+            assert!(!web.join("target/quicklauncher-sources").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reused_jar_requires_its_companion_pom() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        fixture_module(&root, "lib", "")?;
+        let repo = root.join("repo");
+        let mut state = plan_dependencies(&root.join("web"), &repo, Some(&root))?.state;
+        fs::remove_file(repo.join("g/lib/1/lib-1.pom"))?;
+        assert!(state.begin().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_repository_requires_fresh_identical_target() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        fixture_module(&root, "lib", "")?;
+        fs::create_dir_all(root.join("lib/src"))?;
+        fs::create_dir_all(root.join("lib/target"))?;
+        let target = root.join("lib/target/lib-1.jar");
+        fs::write(&target, "fake-jar")?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("lib/src/A.java"), "class A {}")?;
+        let plan = || plan_dependencies(&root.join("web"), &repo, Some(&root));
+        for content in [None, Some("unrelated"), Some("fake-jar")] {
+            let mut next = plan()?;
+            assert_eq!(next.jars.len(), 1);
+            next.state.begin()?;
+            if let Some(bytes) = content {
+                fs::write(&target, bytes)?;
+            }
+            assert_eq!(next.state.finish().is_ok(), content == Some("fake-jar"));
+        }
+        assert!(plan()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_install_output_keeps_retry_record() -> Result<()> {
+        for (ext, empty) in [("jar", false), ("pom", false), ("jar", true), ("pom", true)] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            fixture_module(&root, "lib", "")?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            let missing = repo.join(format!("g/lib/1/lib-1.{ext}"));
+            if empty {
+                fs::write(&missing, [])?;
+            } else {
+                fs::remove_file(&missing)?;
+            }
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            assert!(
+                state
+                    .finish()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("lib-1.{ext}"))
+            );
+            assert!(web.join("target/quicklauncher-sources.pending").exists());
+            assert!(!web.join("target/quicklauncher-sources").exists());
+            fixture_module(&root, "lib", "")?;
+            let mut retry = plan_dependencies(&web, &repo, Some(&root))?;
+            assert!(retry.jars[0].clean);
+            retry.state.begin()?;
+            install_pending(&retry.state)?;
+            retry.state.finish()?;
+            assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_target_context_is_rechecked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let web = root.join("web");
+        let repo = root.join("repo");
+        fixture_module(&root, "lib", "")?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut stale = plan()?;
+        let config = web.join("target/.mvn/maven.config");
+        fs::create_dir_all(config.parent().unwrap())?;
+        fs::write(&config, "-Pdev")?;
+        assert!(stale.state.begin().is_err());
+        let mut first = plan()?;
+        assert!(first.jars[0].clean);
+        first.state.begin()?;
+        install_pending(&first.state)?;
+        first.state.finish()?;
+        assert!(plan()?.is_empty());
+        fs::write(&config, "-Pprod")?;
+        let mut next = plan()?;
+        assert!(next.jars[0].clean);
+        next.state.begin()?;
+        install_pending(&next.state)?;
+        fs::remove_file(config)?;
+        assert!(next.state.finish_with_receipt().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn default_settings_preserve_legacy_jars_until_changed() -> Result<()> {
+        for file in [".m2/settings.xml", "maven/conf/settings.xml"] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let web = root.join("web");
+            fixture_module(&root, "lib", "")?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let config = root.join(file);
+            fs::create_dir_all(config.parent().unwrap())?;
+            fs::write(&config, "<settings/>")?;
+            let plan = |selected: Option<&Path>| {
+                let (_, settings) = crate::toolchain::BuildSettings::read(
+                    &root,
+                    Some(&root.join("maven")),
+                    selected,
+                )?;
+                plan_with_receipts(&web, &root.join("repo"), Some(&root), &[], settings)
+            };
+            let mut first = plan(None)?;
+            assert!(first.is_empty(), "{file}");
+            first.state.begin()?;
+            first.state.finish()?;
+            assert!(plan(None)?.is_empty());
+            assert!(plan(Some(&config))?.jars[0].clean);
+            fs::write(&config, "<settings><offline>true</offline></settings>")?;
+            assert!(plan(None)?.jars[0].clean);
+            fs::remove_file(config)?;
+            assert!(plan(None)?.jars[0].clean);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_024_owner_with_default_settings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let web = root.join("web");
+        let repo = root.join("repo");
+        let lib = root.join("lib");
+        fixture_module(&root, "lib", "")?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        let jar = repo.join("g/lib/1/lib-1.jar");
+        let stamp = artifact_stamp(&jar).unwrap();
+        let record = repo
+            .join(".quicklauncher")
+            .join(format!("{:016x}", fingerprint(jar.strip_prefix(&repo)?)));
+        fs::create_dir_all(record.parent().unwrap())?;
+        let owner = format!(
+            "{lib:?}\t{:016x}\t{stamp}",
+            fingerprint(&Sources::default().files)
+        );
+        fs::write(&record, &owner)?;
+        let manifest = web.join("target/quicklauncher-sources");
+        fs::create_dir_all(manifest.parent().unwrap())?;
+        fs::write(&manifest, format!("{lib:?} {jar:?}\n@{jar:?}\t{stamp}\n"))?;
+        let maven = root.join("maven");
+        let config = maven.join("conf/settings.xml");
+        fs::create_dir_all(config.parent().unwrap())?;
+        fs::write(&config, "<settings/>")?;
+        let plan = |selected: Option<&Path>| {
+            let (_, settings) =
+                crate::toolchain::BuildSettings::read(&root, Some(&maven), selected)?;
+            plan_with_receipts(&web, &repo, Some(&root), &[], settings)
+        };
+        assert!(plan(Some(&config))?.jars[0].clean);
+        let mut first = plan(None)?;
+        assert!(first.is_empty());
+        first.state.begin()?;
+        first.state.finish()?;
+        assert_eq!(fs::read_to_string(&record)?, owner);
+        assert!(plan(None)?.is_empty());
+        fs::write(&config, "<settings><offline>true</offline></settings>")?;
+        assert!(plan(None)?.jars[0].clean);
+        fs::remove_file(&config)?;
+        assert!(plan(None)?.jars[0].clean);
+        fs::write(&config, "<settings/>")?;
+        fs::write(&record, owner.replace(&format!("{lib:?}"), "other"))?;
+        assert!(plan(None)?.jars[0].clean);
+        fs::write(&record, owner)?;
+        fs::write(&jar, "replaced jar")?;
+        assert!(plan(None)?.jars[0].clean);
+        Ok(())
+    }
+
+    #[test]
+    fn alternating_independent_installs_need_two_batches() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let mut deps = String::from("<dependencies>");
+        for i in 0..200 {
+            let name = format!("lib{i:03}");
+            fixture_module(&root, &name, "")?;
+            if i % 2 == 0 {
+                fs::remove_file(repo.join(format!("g/{name}/1/{name}-1.jar")))?;
+            } else {
+                fs::write(repo.join(format!("g/{name}/1/{name}-1.pom")), "old")?;
+            }
+            deps.push_str(&format!("<dependency><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version></dependency>"));
+        }
+        fixture_module(&root, "web", &format!("{deps}</dependencies>"))?;
+        let plan = plan_dependencies(&web, &repo, Some(&root))?;
+        assert_eq!(plan.jars.len(), 200);
+        assert_eq!(plan.jars.iter().filter(|j| j.clean).count(), 100);
+        assert_eq!(plan.jars.chunk_by(|a, b| a.clean == b.clean).count(), 2);
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin)?;
+        #[cfg(unix)]
+        for name in ["java", "javac", "mvn"] {
+            std::os::unix::fs::symlink("/usr/bin/true", bin.join(name))?;
+        }
+        #[cfg(windows)]
+        for name in ["java.exe", "javac.exe", "mvn.cmd"] {
+            fs::write(bin.join(name), "")?;
+        }
+        let tools = crate::toolchain::Toolchain {
+            jdk: Some(root.clone()),
+            maven: Some(root.clone()),
+            maven_settings: None,
+        };
+        let launch = crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?;
+        assert_eq!(launch.prep.len(), 2);
+        for (i, step) in launch.prep.iter().enumerate() {
+            let args: Vec<_> = step.command.get_args().collect();
+            assert_eq!(args.iter().any(|a| *a == "clean"), i == 1);
+            let selector = args.windows(2).find(|pair| pair[0] == "-pl").unwrap()[1];
+            assert_eq!(selector.to_string_lossy().split(',').count(), 100);
+        }
+        assert!(
+            launch
+                .prep
+                .iter()
+                .all(|s| !s.command.get_args().any(|a| a == "-T"))
+        );
+        fs::create_dir(root.join("lib"))?;
+        fs::write(root.join("lib/maven-core-3.9.6.jar"), "fixture")?;
+        let parallel =
+            crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?;
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+            && std::env::var_os("MAVEN_ARGS").is_none()
+        {
+            for step in parallel.prep {
+                let args = step.command.get_args().collect::<Vec<_>>();
+                assert!(args.windows(2).any(|a| a == ["-T", "2"]));
+            }
+        }
+        fs::create_dir(root.join(".mvn"))?;
+        fs::write(root.join(".mvn/maven.config"), "-T 1")?;
+        let configured =
+            crate::module_plan_with_options(&web, &tools, true, Some(&repo), Some(&root))?;
+        assert!(
+            configured
+                .prep
+                .iter()
+                .all(|s| !s.command.get_args().any(|a| a == "-T"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn topology_preserves_layers_and_cycle_fallback() {
+        let dirs = ["a", "b", "c", "d", "e", "f"].map(PathBuf::from);
+        let [a, b, c, d, e, f] = dirs.clone();
+        let deps = BTreeMap::from([
+            (a.clone(), BTreeSet::from([b.clone(), c.clone()])),
+            (d.clone(), BTreeSet::from([a.clone()])),
+            (e.clone(), BTreeSet::from([f.clone()])),
+            (f.clone(), BTreeSet::from([e.clone()])),
+        ]);
+        assert_eq!(
+            topo_layers(&dirs.into(), &deps),
+            vec![vec![b, c], vec![a], vec![d], vec![e, f]]
+        );
+    }
+
     #[test]
     fn isolates_same_gav_across_worktrees() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1631,6 +3169,7 @@ mod tests {
                 &fs::read(tree.join("lib/pom.xml"))?,
                 true,
             );
+            install_pending(&next.state)?;
             next.state.finish()?;
             assert!(plan()?.is_empty());
         }
@@ -1845,6 +3384,1019 @@ mod tests {
         retry.finish()?;
         assert!(!pending.exists());
         assert!(plan()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wrapper_only_does_not_split_shared_installations() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        fs::create_dir_all(root.join(".mvn/wrapper"))?;
+        fixture_module(&root, "lib", "")?;
+        for name in ["a", "b"] {
+            fixture_module(&root, name, &depends_on("lib"))?;
+        }
+        let plan = |name: &str| plan_dependencies(&root.join(name), &repo, Some(&root));
+        fs::remove_file(repo.join("g/lib/1/lib-1.jar"))?;
+        let mut first = plan("a")?.state;
+        first.begin()?;
+        install_pending(&first)?;
+        first.finish()?;
+        if std::env::var_os("MAVEN_ARGS").is_none() {
+            assert!(plan("b")?.is_empty());
+        }
+        fs::write(root.join(".mvn/maven.config"), "-Pcustom")?;
+        assert!(!plan("b")?.is_empty());
+        Ok(())
+    }
+
+    fn minimal_jar(ret_opcode: u8) -> Vec<u8> {
+        // 最小合法 Java 8 类字节码：`public class C { public int f() { return 1 or 2; } }`
+        let mut class = Vec::new();
+        class.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]);
+        class.extend_from_slice(&8u16.to_be_bytes()); // constant_pool_count = 8 (1..=7)
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_utf8(&mut class, "C"); // #1
+        class.extend_from_slice(&[7, 0, 1]); // #2 Class #1
+        push_utf8(&mut class, "java/lang/Object"); // #3
+        class.extend_from_slice(&[7, 0, 3]); // #4 Class #3
+        push_utf8(&mut class, "f"); // #5
+        push_utf8(&mut class, "()I"); // #6
+        push_utf8(&mut class, "Code"); // #7
+        class.extend_from_slice(&0x0021u16.to_be_bytes()); // PUBLIC | SUPER
+        class.extend_from_slice(&2u16.to_be_bytes()); // this_class
+        class.extend_from_slice(&4u16.to_be_bytes()); // super_class
+        class.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        class.extend_from_slice(&0u16.to_be_bytes()); // fields
+        class.extend_from_slice(&1u16.to_be_bytes()); // methods
+        class.extend_from_slice(&0x0001u16.to_be_bytes()); // PUBLIC
+        class.extend_from_slice(&5u16.to_be_bytes()); // name "f"
+        class.extend_from_slice(&6u16.to_be_bytes()); // desc "()I"
+        class.extend_from_slice(&1u16.to_be_bytes()); // attributes_count
+        class.extend_from_slice(&7u16.to_be_bytes()); // "Code"
+        class.extend_from_slice(&14u32.to_be_bytes()); // attribute_length
+        class.extend_from_slice(&1u16.to_be_bytes()); // max_stack
+        class.extend_from_slice(&1u16.to_be_bytes()); // max_locals
+        class.extend_from_slice(&2u32.to_be_bytes()); // code_length
+        class.extend_from_slice(&[ret_opcode, 0xAC]); // iconst_1/2; ireturn
+        class.extend_from_slice(&0u16.to_be_bytes()); // exception_table
+        class.extend_from_slice(&0u16.to_be_bytes()); // code attrs
+        class.extend_from_slice(&0u16.to_be_bytes()); // class attrs
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            zw.start_file("C.class", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zw, &class).unwrap();
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn maven_context_ignores_extraneous_files_and_non_dir() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        // 普通文件 .mvn 不得阻断启动
+        let proj_file = root.join("file-mvn");
+        let web_file = proj_file.join("web");
+        fs::create_dir_all(&web_file)?;
+        fs::write(proj_file.join(".mvn"), "not a directory")?;
+        if std::env::var_os("MAVEN_ARGS").is_none_or(|v| v.is_empty()) {
+            assert_eq!(crate::maven_context(&web_file)?, None);
+        }
+
+        // .mvn 目录内含 .DS_Store / README 等无关文件时不应触发隔离
+        let proj = root.join("ds-store");
+        fs::create_dir_all(proj.join(".mvn/wrapper"))?;
+        fs::write(proj.join(".mvn/.DS_Store"), "finder")?;
+        fs::write(proj.join(".mvn/README.md"), "note")?;
+        fixture_module(&proj, "lib", "")?;
+        for name in ["a", "b"] {
+            fixture_module(&proj, name, &depends_on("lib"))?;
+        }
+        let repo_ds = proj.join("repo");
+        fs::remove_file(repo_ds.join("g/lib/1/lib-1.jar"))?;
+        let mut first = plan_dependencies(&proj.join("a"), &repo_ds, Some(&proj))?.state;
+        first.begin()?;
+        install_pending(&first)?;
+        first.finish()?;
+        if std::env::var_os("MAVEN_ARGS").is_none_or(|v| v.is_empty()) {
+            assert_eq!(crate::maven_context(&proj.join("a"))?, None);
+            assert!(plan_dependencies(&proj.join("b"), &repo_ds, Some(&proj))?.is_empty());
+        }
+        let _ = repo;
+        Ok(())
+    }
+
+    #[test]
+    fn flatten_or_shade_plugin_commit_allows_rewritten_repo_pom() -> Result<()> {
+        for plugin in ["flatten-maven-plugin", "maven-shade-plugin"] {
+            let tmp = tempfile::tempdir()?;
+            let root = canonicalize_clean(tmp.path())?;
+            let repo = root.join("repo");
+            let web = root.join("web");
+            let build = format!(
+                "<build><plugins><plugin><artifactId>{plugin}</artifactId><version>1.0.0</version></plugin></plugins></build>"
+            );
+            fixture_module(&root, "lib", &build)?;
+            fixture_module(&root, "web", &depends_on("lib"))?;
+            let jar = repo.join("g/lib/1/lib-1.jar");
+            fs::remove_file(&jar)?;
+            let mut state = plan_dependencies(&web, &repo, Some(&root))?.state;
+            state.begin()?;
+            fs::write(&jar, "rebuilt-jar")?;
+            // 模拟 flatten / shade 插件写入改写后的仓库 POM（与源码 pom.xml 字节不同）
+            fs::write(
+                jar.with_extension("pom"),
+                "<project><groupId>g</groupId><artifactId>lib</artifactId><version>1</version><!-- flattened --></project>",
+            )?;
+            state.finish_with_receipt()?;
+            assert!(!web.join("target/quicklauncher-sources.pending").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_batch_pending_pom_does_not_block_abi_reuse() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        fixture_module(&root, "common", "")?;
+        fixture_module(&root, "down", &depends_on("common"))?;
+        fixture_module(&root, "a-other", "")?;
+        let web_deps = format!("{}{}", depends_on("down"), depends_on("a-other"))
+            .replace("</dependencies><dependencies>", "");
+        fixture_module(&root, "web", &web_deps)?;
+
+        let common_jar = repo.join("g/common/1/common-1.jar");
+        fs::write(&common_jar, minimal_jar(0x04))?;
+        fs::create_dir_all(root.join("common/src/main/java"))?;
+        fs::write(root.join("common/src/main/java/C.java"), "v1")?;
+
+        // 建立成功基线
+        let mut base = plan_dependencies(&web, &repo, Some(&root))?;
+        base.state.begin()?;
+        fs::write(&common_jar, minimal_jar(0x04))?;
+        install_pending(&base.state)?;
+        base.state.finish()?;
+        assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+
+        // 1. 即使同层字典序靠前的模块 a-other 需要 clean（POM 变更），排在后面的 common（仅改方法体）也应重排至首批并启用 ABI 复用
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("common/src/main/java/C.java"), "v2")?;
+        fs::write(
+            root.join("a-other/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>a-other</artifactId><version>1</version><!-- changed --></project>",
+        )?;
+
+        let mut plan = plan_dependencies(&web, &repo, Some(&root))?;
+        // 确认 common 被重排到首批（clean = false），a-other 与 down 均排在后续 clean 批次
+        assert_eq!(plan.jars.len(), 3);
+        assert_eq!(plan.jars[0].artifact_id, "common");
+        assert!(!plan.jars[0].clean);
+        assert!(plan.jars[1..].iter().all(|m| m.clean));
+        plan.state.confirm_first_batch(&plan.jars[..1]);
+        plan.state.begin()?;
+
+        // 仅模拟完成批次 1（安装 common 的新 ABI 兼容 JAR；此时 a-other 的仓库 POM 仍是旧值！）
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&common_jar, minimal_jar(0x05))?;
+
+        let reused = plan.state.reuse_after_first_install();
+        assert_eq!(reused, 1, "未安装的后续批次 POM 变更不应阻断首批 ABI 复用");
+        assert!(plan.state.skipped.contains(&root.join("down")));
+        assert!(!plan.state.skipped.contains(&root.join("a-other")));
+        Ok(())
+    }
+
+    #[test]
+    fn same_timestamp_pom_and_custom_final_name_jar_are_accepted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+
+        // 1. 本地父 POM 等长修改后，即使 mtime 与长度不变，只要内容已更新为新 POM 即可通过提交
+        let parent_v1 = "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><properties><k>1</k></properties></project>";
+        let parent_v2 = "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><properties><k>2</k></properties></project>";
+        assert_eq!(parent_v1.len(), parent_v2.len());
+        fs::create_dir_all(root.join("parent"))?;
+        fs::write(root.join("parent/pom.xml"), parent_v1)?;
+        install_fake(&repo, "g", "parent", "1", parent_v1.as_bytes(), false);
+        let repo_parent = repo.join("g/parent/1/parent-1.pom");
+        let fixed_time = fs::metadata(&repo_parent)?.modified()?;
+
+        // 2. 使用 ${project.artifactId} 的自定义 finalName JAR 在仓库 stamp 不变且 target/<finalName>.jar 刚重建并与仓库一致时通过
+        let lib_xml = "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>lib</artifactId><build><finalName>custom-${project.artifactId}</finalName></build></project>";
+        fs::create_dir_all(root.join("lib/target"))?;
+        fs::create_dir_all(root.join("lib/src"))?;
+        fs::write(root.join("lib/pom.xml"), lib_xml)?;
+        install_fake(&repo, "g", "lib", "1", lib_xml.as_bytes(), true);
+        let target_jar = root.join("lib/target/custom-lib.jar");
+        fs::write(&target_jar, "fake-jar")?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("parent/pom.xml"), parent_v2)?;
+        fs::write(root.join("lib/src/A.java"), "class A {}")?;
+
+        let mut plan = plan_dependencies(&web, &repo, Some(&root))?;
+        assert_eq!(plan.pom_layers.len(), 1);
+        assert_eq!(plan.jars.len(), 1);
+        plan.state.begin()?;
+        // 写入新父 POM 内容，但刻意保持与旧仓库 POM 完全相同的 mtime（同长度 + 同 mtime）
+        fs::write(&repo_parent, parent_v2)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&repo_parent)?
+            .set_modified(fixed_time)?;
+        // 仅更新 target/custom-lib.jar（与仓库 fake-jar 内容逐字节相同，仓库 stamp 未变）
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&target_jar, "fake-jar")?;
+        plan.state.finish()?;
+        assert!(plan_dependencies(&web, &repo, Some(&root))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_parent_context_invalidates_hot_build() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        fixture_module(&root, "parent", "<packaging>pom</packaging>")?;
+        fixture_module(
+            &root,
+            "lib",
+            "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent>",
+        )?;
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        let config = root.join("parent/.mvn/maven.config");
+        fs::create_dir_all(config.parent().unwrap())?;
+        fs::write(&config, "-Pdev")?;
+        fs::remove_file(repo.join("g/parent/1/parent-1.pom"))?;
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut first = plan()?;
+        assert_eq!(first.pom_count(), 1);
+        first.state.begin()?;
+        install_pending(&first.state)?;
+        fs::copy(
+            root.join("parent/pom.xml"),
+            repo.join("g/parent/1/parent-1.pom"),
+        )?;
+        let receipt = first.state.finish_with_receipt()?;
+        assert!(plan()?.is_empty());
+        fs::write(&config, "-Puat")?;
+        let mut next =
+            plan_with_receipts(&web, &repo, Some(&root), &[&receipt], Default::default())?;
+        assert_eq!(next.jars.len(), 1);
+        assert!(next.jars[0].clean);
+        next.state.begin()?;
+        install_pending(&next.state)?;
+        fs::remove_file(config)?;
+        assert!(next.state.finish_with_receipt().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_layer_parallelism_and_custom_context() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let compiler = "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build>";
+        fixture_module(&root, "left", compiler)?;
+        fixture_module(&root, "right", "")?;
+        let deps = format!("{}{}", depends_on("left"), depends_on("right"))
+            .replace("</dependencies><dependencies>", "");
+        fixture_module(&root, "join", &deps)?;
+        fixture_module(&root, "web", &depends_on("join"))?;
+        fixture_module(&root, "other", &depends_on("join"))?;
+        for name in ["left", "right", "join"] {
+            fs::remove_file(repo.join(format!("g/{name}/1/{name}-1.jar")))?;
+        }
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut first = plan()?;
+        first.state.begin()?;
+        drop(first);
+        let mut retry = plan()?;
+        assert!(retry.jars.iter().all(|m| m.clean));
+        assert!(crate::parallel_batch(&retry.jars));
+        assert!(!crate::parallel_batch(&retry.jars[1..]));
+        retry.state.begin()?;
+        install_pending(&retry.state)?;
+        let receipt = retry.state.finish_with_receipt()?;
+        for name in ["web", "other"] {
+            fs::create_dir(root.join(name).join(".mvn"))?;
+            fs::write(
+                root.join(name).join(".mvn/maven.config"),
+                format!("-P{name}"),
+            )?;
+        }
+        let mut custom =
+            plan_with_receipts(&web, &repo, Some(&root), &[&receipt], Default::default())?;
+        assert_eq!(custom.shared, 0);
+        assert_eq!(custom.jars.len(), 3);
+        custom.state.begin()?;
+        install_pending(&custom.state)?;
+        custom.state.finish()?;
+        assert!(plan()?.is_empty());
+        assert_eq!(
+            plan_dependencies(&root.join("other"), &repo, Some(&root))?
+                .jars
+                .len(),
+            3
+        );
+        fs::write(web.join(".mvn/maven.config"), "-Pchanged")?;
+        assert_eq!(plan()?.jars.len(), 3);
+        fixture_module(&root, "left", &compiler.replace("3.13.0", "2.0.0"))?;
+        assert!(!crate::parallel_batch(&plan()?.jars));
+        Ok(())
+    }
+
+    #[test]
+    fn external_bom_invalidates_only_its_branch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let bom = "<project><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><packaging>pom</packaging></project>";
+        install_fake(&repo, "g", "bom", "1", bom.as_bytes(), false);
+        let parent = "<project><groupId>g</groupId><artifactId>base</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>";
+        install_fake(&repo, "g", "base", "1", parent.as_bytes(), false);
+        fixture_module(
+            &root,
+            "lib",
+            "<parent><groupId>g</groupId><artifactId>base</artifactId><version>1</version><relativePath/></parent>",
+        )?;
+        fixture_module(&root, "consumer", &depends_on("lib"))?;
+        fixture_module(&root, "other", "")?;
+        fixture_module(
+            &root,
+            "web",
+            &depends_on("consumer").replace(
+                "</dependencies>",
+                &depends_on("other").replace("<dependencies>", ""),
+            ),
+        )?;
+        fixture_module(&root, "second", &depends_on("lib"))?;
+        let plan = |name: &str| plan_dependencies(&root.join(name), &repo, Some(&root));
+        let mut first = plan("web")?;
+        first.state.begin()?;
+        install_pending(&first.state)?;
+        first.state.finish()?;
+        assert!(plan("web")?.is_empty());
+        let second = plan("second")?;
+        assert_eq!(second.cached_modules, 1);
+        assert_eq!(second.state.artifacts.len(), 1);
+        assert!(plan("second")?.cache_hit);
+        let file = repo.join("g/bom/1/bom-1.pom");
+        fs::write(&file, format!("{bom} "))?;
+        let mut changed = plan("web")?;
+        assert!(!changed.cache_hit);
+        assert_eq!(changed.cached_modules, 3);
+        assert_eq!(
+            changed
+                .jars
+                .iter()
+                .map(|m| m.artifact_id.as_str())
+                .collect::<Vec<_>>(),
+            ["lib", "consumer"]
+        );
+        assert!(changed.jars.iter().all(|m| m.clean));
+        changed.state.begin()?;
+        install_pending(&changed.state)?;
+        let receipt = changed.state.finish_with_receipt()?;
+        assert!(plan("web")?.is_empty());
+        fs::remove_file(&file)?;
+        let mut retried = plan_with_receipts(
+            &root.join("web"),
+            &repo,
+            Some(&root),
+            &[&receipt],
+            Default::default(),
+        )?;
+        assert_eq!(retried.shared, 0);
+        assert_eq!(retried.jars.len(), 2);
+        retried.state.begin()?;
+        install_pending(&retried.state)?;
+        fs::write(file, bom)?;
+        assert!(retried.state.finish().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_import_rechecks_nested_bom_before_using_managed_version() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let import = |name: &str| {
+            format!(
+                "<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>"
+            )
+        };
+        let install = |name: &str, body: &str| {
+            install_fake(&repo,"g",name,"1",format!("<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version><packaging>pom</packaging>{body}</project>").as_bytes(),false)
+        };
+        install("outer", &import("inner"));
+        let inner = format!(
+            "<dependencyManagement>{}</dependencyManagement>",
+            depends_on("lib")
+        );
+        install("inner", &inner);
+        fixture_module(&root, "lib", "")?;
+        for name in ["one", "two", "three"] {
+            fixture_module(
+                &root,
+                name,
+                &format!(
+                    "{}{}",
+                    import("outer"),
+                    depends_on("lib").replace("<version>1</version>", "")
+                ),
+            )?;
+        }
+        let plan = |name: &str| plan_dependencies(&root.join(name), &repo, Some(&root));
+        assert_eq!(plan("one")?.state.artifacts.len(), 1);
+        assert_eq!(plan("two")?.cached_modules, 1);
+        install("inner", &inner.replace(">1<", ">2<"));
+        assert!(plan("three")?.state.artifacts.is_empty());
+        assert!(plan("one")?.state.artifacts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_external_record_migrates_without_cleaning_unrelated_jars() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let parent = "<parent><groupId>g</groupId><artifactId>base</artifactId><version>1</version></parent>";
+        fixture_module(&root, "web", &format!("{parent}{}", depends_on("lib")))?;
+        fixture_module(&root, "lib", "")?;
+        let xml = b"<project><groupId>g</groupId><artifactId>base</artifactId><version>1</version></project>";
+        install_fake(&repo, "g", "base", "1", xml, false);
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut first = plan()?;
+        let file = first.state.file.clone();
+        let legacy = format!(
+            "!external {:016x}\n",
+            fingerprint(&first.state.model.as_ref().unwrap().external)
+        );
+        first.state.begin()?;
+        install_pending(&first.state)?;
+        first.state.finish()?;
+        fs::write(
+            &file,
+            format!(
+                "{legacy}{}",
+                fs::read_to_string(&file)?
+                    .lines()
+                    .filter(|l| !l.starts_with("!model "))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )?;
+        let mut migrated = plan()?;
+        assert!(migrated.is_empty());
+        migrated.state.begin()?;
+        migrated.state.finish()?;
+        assert!(fs::read_to_string(&file)?.contains("!model "));
+        fs::remove_file(repo.join("g/base/1/base-1.pom"))?;
+        assert!(plan()?.is_empty());
+        fs::write(&file, legacy)?;
+        assert!(plan()?.jars[0].clean);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_model_rechecks_local_and_repository_poms() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        fixture_module(&root, "lib", "")?;
+        let parent = "<parent><groupId>g</groupId><artifactId>base</artifactId><version>1</version><relativePath/></parent>";
+        fixture_module(&root, "web", parent)?;
+        let plan = || plan_dependencies(&root.join("web"), &repo, Some(&root));
+        assert!(!plan()?.cache_hit);
+        assert!(plan()?.cache_hit);
+        let external = repo.join("g/base/1/base-1.pom");
+        fs::create_dir_all(external.parent().unwrap())?;
+        let xml = format!(
+            "<project><groupId>g</groupId><artifactId>base</artifactId><version>1</version><packaging>pom</packaging>{}</project>",
+            depends_on("lib")
+        );
+        fs::write(&external, &xml)?;
+        assert!(!plan()?.cache_hit);
+        let mut hit = plan()?;
+        assert!(hit.cache_hit);
+        assert!(
+            hit.state
+                .artifacts
+                .iter()
+                .any(|a| a.module_dir.ends_with("lib"))
+        );
+        fs::remove_file(repo.join("g/lib/1/lib-1.jar"))?;
+        hit = plan()?;
+        assert!(hit.cache_hit && hit.jars.len() == 1);
+        let time = fs::metadata(&external)?.modified()?;
+        fs::write(&external, xml.replace(">lib<", ">alt<"))?;
+        fs::File::open(&external)?.set_modified(time)?;
+        assert!(hit.state.begin().is_err());
+        assert!(!plan()?.cache_hit);
+        assert!(plan()?.state.artifacts.is_empty());
+        fixture_module(&root, "web", &depends_on("lib"))?;
+        assert!(!plan()?.cache_hit);
+        assert_eq!(plan()?.jars.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_plugin_fields_do_not_hide_parent_or_enable_codegen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for (plugin, allowed) in [
+            ("maven-jar-plugin", true),
+            ("custom-codegen", false),
+            ("maven-compiler-plugin", false),
+        ] {
+            let xml = format!(
+                "<build><plugins><plugin><artifactId>{plugin}</artifactId><executions><execution><id>one</id></execution></executions><configuration><archive/></configuration><inherited>true</inherited></plugin></plugins></build>"
+            );
+            fixture_module(tmp.path(), "parent", &xml)?;
+            let node = read_node(&tmp.path().join("parent/pom.xml"))?;
+            assert_eq!(inherited_build_safe(&node), allowed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standard_plugins_allow_reuse_but_custom_compilers_do_not() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for (options, allowed) in [
+            (
+                "<source>8</source><target>8</target><encoding>UTF-8</encoding>",
+                true,
+            ),
+            ("<compilerArgs><arg>-processor</arg></compilerArgs>", false),
+            ("<annotationProcessorPaths/>", false),
+            ("<nested><a><b/></a></nested>", false),
+        ] {
+            let body = format!(
+                "<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><version>3.11.0</version><configuration>{options}</configuration></plugin></plugins></pluginManagement></build>"
+            );
+            fixture_module(tmp.path(), "common", &body)?;
+            assert_eq!(
+                read_node(&tmp.path().join("common/pom.xml"))?
+                    .build_features()
+                    .0,
+                allowed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xml_comments_do_not_disable_reuse_and_compiler_argument_is_checked() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        // 1. 注释中的代码生成关键词与编译器参数不得误杀本地模块或外部父 POM
+        let commented = r#"
+            <!-- lombok kotlin aspectj mapstruct scala- <annotationProcessorPaths/> <compilerArgument>-processor Foo</compilerArgument> -->
+            <build><pluginManagement><plugins><plugin>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.11.0</version>
+                <configuration>
+                    <!-- <compilerArgument>-Xlint</compilerArgument> -->
+                    <source>8</source>
+                    <target>8</target>
+                </configuration>
+            </plugin></plugins></pluginManagement></build>
+        "#;
+        fixture_module(tmp.path(), "commented", commented)?;
+        let commented_node = read_node(&tmp.path().join("commented/pom.xml"))?;
+        assert_eq!(commented_node.build_features(), (true, true));
+        assert!(inherited_build_safe(&commented_node));
+
+        // 2. 外部父 POM 放行 -parameters，拒绝其他参数、重复混合参数及 annotationProcessor 属性
+        for (body, allowed) in [
+            (
+                "<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><compilerArgument>-parameters</compilerArgument></configuration></plugin></plugins></pluginManagement></build>",
+                true,
+            ),
+            (
+                "<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><compilerArgument>-Xlint:all</compilerArgument></configuration></plugin></plugins></pluginManagement></build>",
+                false,
+            ),
+            (
+                "<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><compilerArgument>-parameters</compilerArgument><compilerArgument>-processor Foo</compilerArgument></configuration></plugin></plugins></pluginManagement></build>",
+                false,
+            ),
+            (
+                "<properties><maven.compiler.annotationProcessorPaths>x</maven.compiler.annotationProcessorPaths></properties>",
+                false,
+            ),
+        ] {
+            fixture_module(tmp.path(), "parent-arg", body)?;
+            let node = read_node(&tmp.path().join("parent-arg/pom.xml"))?;
+            assert_eq!(inherited_build_safe(&node), allowed, "body={body}");
+        }
+
+        // 3. groupId 命中代码生成标记同样禁用复用与并行
+        fixture_module(
+            tmp.path(),
+            "group-codegen",
+            "<dependencies><dependency><groupId>org.projectlombok</groupId><artifactId>helper</artifactId><version>1</version></dependency></dependencies>",
+        )?;
+        assert_eq!(
+            read_node(&tmp.path().join("group-codegen/pom.xml"))?.build_features(),
+            (false, false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn abi_reuse_excludes_custom_builds() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for extra in [
+            "<build><plugins><plugin><artifactId>codegen</artifactId></plugin></plugins></build>",
+            "<build><pluginManagement><plugins/></pluginManagement></build>",
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><executions><execution><id>generate</id></execution></executions></plugin></plugins></build>",
+            "<profiles><profile><id>generated</id></profile></profiles>",
+            "<build><extensions><extension/></extensions></build>",
+            &depends_on("lombok"),
+        ] {
+            fixture_module(tmp.path(), "common", extra)?;
+            assert!(
+                !read_node(&tmp.path().join("common/pom.xml"))?
+                    .build_features()
+                    .0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abi_reuse_requires_isolated_change_and_successful_baseline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        for (module, body) in [
+            ("common", String::new()),
+            ("down", depends_on("common")),
+            ("web", depends_on("down")),
+        ] {
+            fs::create_dir_all(root.join(module).join("src/main/java"))?;
+            fs::write(root.join(module).join("src/main/java/X.java"), "class X {}")?;
+            fixture_module(&root, module, &body)?;
+        }
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut baseline = plan()?.state;
+        baseline.begin()?;
+        baseline.finish()?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            root.join("common/src/main/java/X.java"),
+            "class X { int f(){return 1;} }",
+        )?;
+        let mut next = plan()?.state;
+        assert!(next.can_check_reuse());
+        next.begin()?;
+        fs::write(repo.join("g/common/1/common-1.jar"), "invalid archive")?;
+        assert_eq!(next.reuse_after_first_install(), 0);
+        drop(next);
+        let mut retry = plan()?.state;
+        assert!(!retry.can_check_reuse());
+        retry.begin()?;
+        fixture_module(&root, "common", "")?;
+        fixture_module(&root, "down", &depends_on("common"))?;
+        retry.finish()?;
+        std::thread::sleep(Duration::from_millis(20));
+        for name in ["common", "down"] {
+            fs::write(
+                root.join(name).join("src/main/java/X.java"),
+                "class X { int f(){return 2;} }",
+            )?;
+        }
+        assert!(!plan()?.state.can_check_reuse());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要本机 javac 和 jar"]
+    fn independent_roots_require_all_interfaces_to_match() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let names = ["left", "right"];
+        let write = |value: usize, flag: usize| -> Result<()> {
+            for name in names {
+                let dir = root.join(name).join("src/main/java");
+                fs::create_dir_all(&dir)?;
+                let annotation = if name == "left" { flag } else { 0 };
+                fs::write(
+                    dir.join("Api.java"),
+                    format!(
+                        "@interface Flag {{int value();}} @Flag({annotation}) public class Api {{ int f(){{return {value};}} }}"
+                    ),
+                )?;
+            }
+            Ok(())
+        };
+        let install = || -> Result<()> {
+            for name in names {
+                let dir = root.join(name);
+                let classes = dir.join("classes");
+                fs::create_dir_all(&classes)?;
+                assert!(
+                    std::process::Command::new("javac")
+                        .args(["-proc:none", "-d"])
+                        .arg(&classes)
+                        .arg(dir.join("src/main/java/Api.java"))
+                        .status()?
+                        .success()
+                );
+                assert!(
+                    std::process::Command::new("jar")
+                        .arg("cf")
+                        .arg(repo.join(format!("g/{name}/1/{name}-1.jar")))
+                        .arg("-C")
+                        .arg(&classes)
+                        .arg(".")
+                        .status()?
+                        .success()
+                );
+            }
+            Ok(())
+        };
+        write(1, 0)?;
+        for name in names {
+            fixture_module(
+                &root,
+                name,
+                "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><source>8</source></configuration></plugin></plugins></build>",
+            )?;
+        }
+        install()?;
+        let deps = format!("{}{}", depends_on("left"), depends_on("right"))
+            .replace("</dependencies><dependencies>", "");
+        fixture_module(&root, "down", &deps)?;
+        fixture_module(&root, "right-only", &depends_on("right"))?;
+        fixture_module(
+            &root,
+            "custom",
+            &format!(
+                "{}<profiles><profile><id>x</id></profile></profiles>",
+                depends_on("right")
+            ),
+        )?;
+        fixture_module(&root, "custom-child", &depends_on("custom"))?;
+        let body = ["down", "right-only", "custom-child"]
+            .map(depends_on)
+            .join("")
+            .replace("</dependencies><dependencies>", "");
+        fixture_module(&root, "web", &body)?;
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut base = plan()?.state;
+        base.begin()?;
+        base.finish()?;
+        for (v, flag, expected) in [(2, 0, 2), (3, 1, 1)] {
+            std::thread::sleep(Duration::from_millis(20));
+            write(v, flag)?;
+            let mut next = plan()?;
+            assert_eq!(next.jars.len(), 6);
+            next.state.begin()?;
+            install()?;
+            assert_eq!(next.state.reuse_after_first_install(), expected);
+            assert!(next.state.skipped.contains(&root.join("right-only")));
+            assert_eq!(next.state.skipped.contains(&root.join("down")), flag == 0);
+            let mut command = std::process::Command::new("mvn");
+            command.args(["-pl", "all", "clean", "install"]);
+            let mut step = crate::LaunchStep {
+                label: String::new(),
+                command,
+                selection: Some((std::process::Command::new("mvn"), next.jars[2..].to_vec())),
+            };
+            assert!(step.retain_pending(&next.state));
+            let args: Vec<_> = step.command.get_args().collect();
+            assert_eq!(args[0], "-pl");
+            assert_eq!(&args[2..], ["clean", "install"]);
+            let selector = args[1].to_string_lossy();
+            assert!(!selector.contains("right-only"));
+            assert!(selector.contains("g:custom-child"));
+            assert_eq!(selector.contains("g:down"), flag == 1);
+            install_pending(&next.state)?;
+            next.state.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要本机 javac 和 jar"]
+    fn java_body_change_reuses_only_unchanged_consumers() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let src = root.join("common/src/main/java");
+        fs::create_dir_all(&src)?;
+        let java = src.join("Common.java");
+        let write = |body: &str| {
+            fs::write(
+                &java,
+                format!("@Deprecated public class Common {{ {body} }}"),
+            )
+        };
+        let install = || -> Result<()> {
+            let classes = root.join("classes");
+            fs::create_dir_all(&classes)?;
+            assert!(
+                std::process::Command::new("javac")
+                    .arg("-proc:none")
+                    .arg("-d")
+                    .arg(&classes)
+                    .arg(&java)
+                    .status()?
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("jar")
+                    .arg("cf")
+                    .arg(repo.join("g/common/1/common-1.jar"))
+                    .arg("-C")
+                    .arg(&classes)
+                    .arg(".")
+                    .status()?
+                    .success()
+            );
+            Ok(())
+        };
+        write("public static final int V=1; public String get(){return \"a\";}")?;
+        fixture_module(&root, "common", "")?;
+        install()?;
+        let mut previous = String::from("common");
+        for i in 1..100 {
+            let next = format!("lib{i}");
+            fixture_module(&root, &next, &depends_on(&previous))?;
+            previous = next;
+        }
+        fixture_module(&root, "web", &depends_on(&previous))?;
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut baseline = plan()?.state;
+        baseline.begin()?;
+        baseline.finish()?;
+        for (body, expected) in [
+            (
+                "public static final int V=1; public String get(){return \"changed\";}",
+                99,
+            ),
+            (
+                "public static final int V=2; public String get(){return \"changed\";}",
+                0,
+            ),
+            (
+                "public static final int V=2; public int get(){return 42;}",
+                0,
+            ),
+        ] {
+            std::thread::sleep(Duration::from_millis(20));
+            write(body)?;
+            let mut next = plan()?;
+            assert_eq!(next.jars.len(), 100);
+            next.state.begin()?;
+            install()?;
+            let skipped = next.state.reuse_after_first_install();
+            assert_eq!(skipped, expected);
+            if expected > 0 {
+                assert_eq!(next.state.artifacts.iter().filter(|a| a.install).count(), 1);
+            }
+            install_pending(&next.state)?;
+            next.state.finish()?;
+            assert!(plan()?.is_empty());
+        }
+        // 即使方法体兼容，资源变化或构建中出现新的下游编辑也必须回退。
+        for resource in [false, true] {
+            std::thread::sleep(Duration::from_millis(20));
+            write(if resource {
+                "public static final int V=2; public int get(){return 44;}"
+            } else {
+                "public static final int V=2; public int get(){return 43;}"
+            })?;
+            let mut next = plan()?;
+            assert!(next.state.can_check_reuse());
+            next.state.begin()?;
+            if resource {
+                fs::write(root.join("classes/config.properties"), "key=value")?;
+            }
+            install()?;
+            if !resource {
+                fs::create_dir_all(root.join("lib1/src"))?;
+                fs::write(root.join("lib1/src/Extra.java"), "class Extra {}")?;
+            }
+            assert_eq!(next.state.reuse_after_first_install(), 0);
+            if !resource {
+                fs::remove_file(root.join("lib1/src/Extra.java"))?;
+            }
+            install_pending(&next.state)?;
+            next.state.finish()?;
+        }
+        fs::remove_file(root.join("classes/config.properties"))?;
+        std::thread::sleep(Duration::from_millis(20));
+        write("public static final int V=2; public int get(){return 45;}")?;
+        let mut next = plan()?;
+        next.state.begin()?;
+        fs::write(root.join("classes/config.properties"), "key=value")?;
+        install()?;
+        assert_eq!(next.state.reuse_after_first_install(), 99);
+        let root_jar = &next
+            .state
+            .artifacts
+            .iter()
+            .find(|a| a.install)
+            .unwrap()
+            .path;
+        let stamp = fs::metadata(root_jar)?.modified()?;
+        fs::write(root_jar, vec![0; fs::metadata(root_jar)?.len() as usize])?;
+        fs::File::open(root_jar)?.set_modified(stamp)?;
+        assert!(next.state.finish().is_err());
+        assert!(!plan()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_shared_chain_is_not_installed_twice() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        fs::create_dir_all(root.join("common/src"))?;
+        let file = root.join("common/src/Common.java");
+        fs::write(&file, "class Common {}")?;
+        fixture_module(&root, "common", "")?;
+        fixture_module(&root, "down", &depends_on("common"))?;
+        let plan = |name: &str| plan_dependencies(&root.join(name), &repo, Some(&root));
+        fixture_module(&root, "private", "")?;
+        for name in ["a", "b"] {
+            let mut body = depends_on("down");
+            if name == "b" {
+                body = format!("{}{}", body, depends_on("private"))
+                    .replace("</dependencies><dependencies>", "");
+            }
+            fixture_module(&root, name, &body)?;
+            let mut baseline = plan(name)?.state;
+            baseline.begin()?;
+            baseline.finish()?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&file, "class Common { int x; }")?;
+        let mut owner = plan("a")?;
+        assert_eq!(owner.jars.len(), 2);
+        owner.state.begin()?;
+        assert!(owner.state.finish_with_receipt().is_err());
+        assert!(root.join("a/target/quicklauncher-sources.pending").exists());
+        let mut owner = plan("a")?;
+        owner.state.begin()?;
+        fixture_module(&root, "common", "")?;
+        fixture_module(&root, "down", &depends_on("common"))?;
+        let receipt = owner.state.finish_with_receipt()?;
+        let companion = repo.join("g/down/1/down-1.pom");
+        fs::remove_file(&companion)?;
+        let follow = || {
+            plan_with_receipts(
+                &root.join("b"),
+                &repo,
+                Some(&root),
+                &[&receipt],
+                Default::default(),
+            )
+        };
+        assert_eq!(follow()?.shared, 0);
+        fs::copy(root.join("down/pom.xml"), companion)?;
+        assert_eq!(plan("b")?.jars.len(), 1);
+        let mut follower = follow()?;
+        assert_eq!(follower.shared, 1);
+        assert!(follower.is_empty());
+        let private = repo.join("g/private/1/private-1.jar");
+        let saved = fs::metadata(&private)?.modified()?;
+        fs::remove_file(&private)?;
+        let partial = follow()?;
+        assert_eq!(partial.shared, 1);
+        assert_eq!(partial.jars.len(), 1);
+        assert_eq!(partial.jars[0].artifact_id, "private");
+        fs::write(&private, b"fake-jar")?;
+        fs::File::open(&private)?.set_modified(saved)?;
+        follower.state.begin()?;
+        follower.state.finish()?;
+        assert!(plan("b")?.is_empty());
+        fs::write(&file, "class Common { long changed; }")?;
+        assert_eq!(follow()?.shared, 0);
         Ok(())
     }
 
@@ -2145,6 +4697,7 @@ mod tests {
         let mut retry = plan()?;
         assert_eq!(retry.jars.len(), 3);
         retry.state.begin()?;
+        install_pending(&retry.state)?;
         retry.state.finish()?;
         assert!(plan()?.is_empty());
         fs::rename(&resource, resource.with_file_name("new.xml"))?;
@@ -2557,22 +5110,20 @@ mod tests {
 
         let mut resolver = Resolver::new(&root, &repo, &nodes);
         // 1. 从 bom-0 进入：bom-MAX_BOM_DEPTH 在 depth == MAX_BOM_DEPTH 时发生截断，不得把残缺结果写入 env_cache。
-        let b0 = Rc::clone(&nodes[&root.join("bom-0")]);
+        let b0 = Arc::clone(&nodes[&root.join("bom-0")]);
         let deep_env = resolver.effective_env(&b0, 0);
-        assert!(!deep_env.dep_mgmt.contains_key(&(
-            "g".into(),
-            "target-lib".into(),
-            "jar".into(),
-            String::new()
-        )));
+        assert!(
+            deep_env
+                .managed(&("g".into(), "target-lib".into(), "jar".into(), String::new()))
+                .is_none()
+        );
 
         // 2. 随后从浅层直接查询 bom-MAX_BOM_DEPTH：必须能完整解析出 leaf-bom 中的 target-lib 版本！
-        let shallow_node = Rc::clone(&nodes[&root.join(format!("bom-{MAX_BOM_DEPTH}"))]);
+        let shallow_node = Arc::clone(&nodes[&root.join(format!("bom-{MAX_BOM_DEPTH}"))]);
         let shallow_env = resolver.effective_env(&shallow_node, 0);
         assert_eq!(
             shallow_env
-                .dep_mgmt
-                .get(&("g".into(), "target-lib".into(), "jar".into(), String::new()))
+                .managed(&("g".into(), "target-lib".into(), "jar".into(), String::new()))
                 .and_then(|d| d.version.as_deref()),
             Some("9.9")
         );

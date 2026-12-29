@@ -1,18 +1,23 @@
-use crate::{Result, home, user_home};
+use crate::{Result, canonicalize_clean, home, user_home};
 use quick_xml::{Reader, events::Event};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::BTreeSet,
-    env, fs,
+    collections::{BTreeSet, HashMap},
+    env,
+    fs::{self, File},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Toolchain {
     pub jdk: Option<PathBuf>,
     pub maven: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maven_settings: Option<PathBuf>,
 }
 
 pub fn executable(path: &Path) -> bool {
@@ -71,8 +76,27 @@ pub fn has_jdk(dir: &Path) -> bool {
     dir.is_absolute() && executable(&java_bin(dir)) && executable(&javac_bin(dir))
 }
 
+pub fn maven_version(dir: &Path) -> String {
+    fs::read_dir(dir.join("lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("maven-core-")?
+                .strip_suffix(".jar")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "自定义".into())
+}
+
 pub fn has_maven(dir: &Path) -> bool {
     dir.is_absolute() && maven_bin(dir).is_some()
+}
+
+pub fn has_maven_settings(path: &Path) -> bool {
+    path.is_absolute() && path.is_file()
 }
 
 pub fn discover_jdks() -> BTreeSet<PathBuf> {
@@ -269,7 +293,31 @@ impl Toolchain {
         Toolchain {
             jdk: self.jdk.clone().or_else(|| defaults.jdk.clone()),
             maven: self.maven.clone().or_else(|| defaults.maven.clone()),
+            maven_settings: self
+                .maven_settings
+                .clone()
+                .or_else(|| defaults.maven_settings.clone()),
         }
+    }
+
+    /// 未手动指定 Maven 配置文件时，自动从所属 IDEA 项目的运行配置或 Maven 设置读取 `userSettingsFile`。
+    pub fn with_idea_settings(&self, module_dir: &Path, scope_root: Option<&Path>) -> Toolchain {
+        self.resolve_idea_settings(module_dir, scope_root, &mut None)
+    }
+
+    pub(crate) fn resolve_idea_settings(
+        &self,
+        module_dir: &Path,
+        scope_root: Option<&Path>,
+        invalid: &mut Option<String>,
+    ) -> Toolchain {
+        if self.maven_settings.is_some() {
+            return self.clone();
+        }
+        let mut resolved = self.clone();
+        resolved.maven_settings =
+            IdeaSettingsLookup::default().lookup(module_dir, scope_root, invalid);
+        resolved
     }
 
     pub fn paths(&self) -> Result<(PathBuf, PathBuf)> {
@@ -291,14 +339,17 @@ impl Toolchain {
         Ok((java, maven))
     }
 
-    /// 仅读取 settings.xml 中的 `<localRepository>` 路径，忽略注释与其他配置节。
     pub fn local_repository(&self) -> Result<PathBuf> {
-        let user = user_home()?;
-        let maven = self.paths().ok().map(|(_, m)| m);
-        Ok(resolve_local_repository(&user, maven.as_deref()))
+        Ok(self.build_settings()?.0)
     }
 
-    pub fn command(&self) -> Result<Command> {
+    pub(crate) fn build_settings(&self) -> Result<(PathBuf, BuildSettings)> {
+        let user = user_home()?;
+        let maven = self.paths()?.1;
+        BuildSettings::read(&user, Some(&maven), self.maven_settings.as_deref())
+    }
+
+    pub(crate) fn base_command(&self) -> Result<Command> {
         let (java, maven) = self.paths()?;
         for bin in [java_bin(&java), javac_bin(&java)] {
             if !java.is_absolute() || !executable(&bin) {
@@ -331,6 +382,17 @@ impl Toolchain {
             .env("PATH", path);
         Ok(cmd)
     }
+
+    pub fn command(&self) -> Result<Command> {
+        let mut cmd = self.base_command()?;
+        if let Some(settings) = &self.maven_settings {
+            if !has_maven_settings(settings) {
+                return Err(format!("未找到 Maven 配置文件 {}", settings.display()).into());
+            }
+            cmd.arg("-s").arg(settings);
+        }
+        Ok(cmd)
+    }
 }
 
 #[test]
@@ -342,6 +404,7 @@ fn selects_only_child_environment() {
     let tools = Toolchain {
         jdk: Some(dir.clone()),
         maven: Some(dir.clone()),
+        maven_settings: None,
     };
     assert!(tools.command().is_err());
     #[cfg(unix)]
@@ -367,6 +430,23 @@ fn selects_only_child_environment() {
                 .any(|(k, v)| k == key && v == Some(dir.as_os_str()))
         )
     }
+    assert!(cmd.get_args().next().is_none());
+
+    let missing_settings = Toolchain {
+        maven_settings: Some(tmp.path().join("missing.xml")),
+        ..tools.clone()
+    };
+    assert!(missing_settings.command().is_err());
+
+    let settings = tmp.path().join("settings_custom.xml");
+    fs::write(&settings, "<settings/>").unwrap();
+    let with_settings = Toolchain {
+        maven_settings: Some(settings.clone()),
+        ..tools
+    };
+    let cmd = with_settings.command().unwrap();
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(args, ["-s", settings.to_str().unwrap()]);
 }
 
 fn expand_settings_vars(raw: &str, user_home: &Path) -> String {
@@ -435,20 +515,411 @@ fn parse_local_repository(xml: &str, user_home: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_local_repository(user_home: &Path, maven_home: Option<&Path>) -> PathBuf {
-    let mut candidates = vec![user_home.join(".m2").join("settings.xml")];
-    if let Some(m) = maven_home {
-        candidates.push(m.join("conf").join("settings.xml"));
+// 使用同一份文件内容解析仓库与计算指纹。状态里只保留路径和指纹。
+#[derive(Debug, Default)]
+pub(crate) struct BuildSettings {
+    pub(crate) explicit: bool,
+    files: Vec<(PathBuf, Option<u64>)>,
+}
+
+impl BuildSettings {
+    pub(crate) fn read(
+        user: &Path,
+        maven: Option<&Path>,
+        selected: Option<&Path>,
+    ) -> Result<(PathBuf, Self)> {
+        let user_file = selected
+            .map(Path::to_owned)
+            .unwrap_or_else(|| user.join(".m2/settings.xml"));
+        let mut repo = None;
+        let mut files = Vec::new();
+        for path in std::iter::once(user_file).chain(maven.map(|m| m.join("conf/settings.xml"))) {
+            let bytes = read_settings(&path)?;
+            if bytes.is_none() && selected == Some(&path) {
+                return Err(format!("未找到 Maven 配置文件 {}", path.display()).into());
+            }
+            if repo.is_none()
+                && let Some(data) = &bytes
+            {
+                repo = parse_local_repository(&String::from_utf8_lossy(data), user);
+            }
+            files.push((path, bytes.map(crate::reactor::fingerprint)));
+        }
+        Ok((
+            repo.unwrap_or_else(|| user.join(".m2/repository")),
+            Self {
+                files,
+                explicit: selected.is_some(),
+            },
+        ))
     }
-    for file in candidates {
-        if let Ok(bytes) = fs::read(&file) {
-            let xml = String::from_utf8_lossy(&bytes);
-            if let Some(repo) = parse_local_repository(&xml, user_home) {
-                return repo;
+
+    pub(crate) fn key(&self) -> Option<u64> {
+        let present: Vec<_> = self.files.iter().filter(|(_, key)| key.is_some()).collect();
+        (!present.is_empty()).then(|| crate::reactor::fingerprint(present))
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        for (path, key) in &self.files {
+            if read_settings(path)?.map(crate::reactor::fingerprint) != *key {
+                return Err(format!("Maven 配置已变化，请重新启动应用：{}", path.display()).into());
             }
         }
+        Ok(())
     }
-    user_home.join(".m2").join("repository")
+}
+
+fn read_settings(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法读取 Maven 配置 {}：{e}", path.display()).into()),
+    }
+}
+
+#[cfg(test)]
+fn resolve_local_repository(user: &Path, maven: Option<&Path>, selected: Option<&Path>) -> PathBuf {
+    BuildSettings::read(user, maven, selected).unwrap().0
+}
+
+fn has_unexpanded_idea_macro(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(start) = rest.find('$') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('$') else {
+            break;
+        };
+        let name = &after[..end];
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+pub(crate) fn expand_idea_path(
+    raw: &str,
+    project: &Path,
+    user_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut remaining = trimmed.replace("$PROJECT_DIR$", "");
+    if user_home.is_some() {
+        remaining = remaining.replace("$USER_HOME$", "");
+    }
+    if has_unexpanded_idea_macro(&remaining) {
+        return None;
+    }
+    let mut expanded = trimmed.replace("$PROJECT_DIR$", &project.to_string_lossy());
+    if let Some(home) = user_home {
+        expanded = expanded.replace("$USER_HOME$", &home.to_string_lossy());
+    }
+    Some(project.join(expanded))
+}
+
+fn resolve_existing_settings(
+    raw: &str,
+    project: &Path,
+    user_home: Option<&Path>,
+    invalid: &mut Option<String>,
+) -> Option<PathBuf> {
+    let file = expand_idea_path(raw, project, user_home)
+        .and_then(|path| canonicalize_clean(&path).ok())
+        .filter(|path| has_maven_settings(path));
+    if file.is_none() {
+        invalid.get_or_insert_with(|| raw.to_owned());
+    }
+    file
+}
+
+pub(crate) struct IdeaRunConfig {
+    pub(crate) working_dir: String,
+    pub(crate) user_settings: Option<String>,
+}
+
+pub(crate) struct ParsedIdeaXml {
+    pub(crate) run_configs: Vec<IdeaRunConfig>,
+    pub(crate) project_settings: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static IDEA_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IDEA_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn parse_idea_xml(input: impl BufRead) -> Result<ParsedIdeaXml> {
+    #[cfg(test)]
+    IDEA_PARSES.set(IDEA_PARSES.get() + 1);
+    let mut xml = Reader::from_reader(input);
+    xml.config_mut().expand_empty_elements = true;
+    let mut buf = Vec::new();
+    let mut depth = 0usize;
+    let mut import_depth: Option<usize> = None;
+    let mut maven = false;
+    let mut goals = false;
+    let mut run = false;
+    let mut dir = String::new();
+    let mut run_settings = String::new();
+    let mut run_configs = Vec::new();
+    let mut project_settings = None;
+
+    loop {
+        let event = xml.read_event_into(&mut buf)?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof if depth != 0 => return Err("XML 未闭合".into()),
+            _ => (),
+        }
+        match event {
+            Event::Start(e) => {
+                let attr = |key: &str| -> Result<String> {
+                    Ok(match e.try_get_attribute(key)? {
+                        Some(a) => a
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                            .into_owned(),
+                        None => String::new(),
+                    })
+                };
+                match e.name().as_ref() {
+                    "component" => {
+                        if attr("name")?.as_str() == "MavenImportPreferences" {
+                            import_depth = Some(depth);
+                        }
+                    }
+                    "configuration" => {
+                        maven = attr("type")? == "MavenRunConfiguration";
+                        goals = false;
+                        run = false;
+                        dir.clear();
+                        run_settings.clear();
+                    }
+                    "option" if maven => match attr("name")?.as_str() {
+                        "workingDirPath" => dir = attr("value")?,
+                        "userSettingsFile" => {
+                            let val = attr("value")?;
+                            if !val.trim().is_empty() {
+                                run_settings = val;
+                            }
+                        }
+                        "goals" => goals = true,
+                        _ if goals && attr("value")? == "tomcat7:run" => run = true,
+                        _ => (),
+                    },
+                    "option"
+                        if import_depth.is_some()
+                            && attr("name")?.as_str() == "userSettingsFile" =>
+                    {
+                        let val = attr("value")?;
+                        if !val.trim().is_empty() && project_settings.is_none() {
+                            project_settings = Some(val);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            Event::End(e) => match e.name().as_ref() {
+                "component" => {
+                    if import_depth.is_some_and(|d| depth < d) {
+                        import_depth = None;
+                    }
+                }
+                "list" if maven => goals = false,
+                "configuration" => {
+                    if maven && run && !dir.is_empty() {
+                        let user_settings =
+                            (!run_settings.is_empty()).then(|| std::mem::take(&mut run_settings));
+                        run_configs.push(IdeaRunConfig {
+                            working_dir: std::mem::take(&mut dir),
+                            user_settings,
+                        });
+                    }
+                    maven = false;
+                    goals = false;
+                    run = false;
+                    run_settings.clear();
+                }
+                _ => (),
+            },
+            Event::Eof => break,
+            _ => (),
+        }
+        buf.clear();
+    }
+    Ok(ParsedIdeaXml {
+        run_configs,
+        project_settings,
+    })
+}
+
+/// XML 按规范路径复用，展开 $PROJECT_DIR$ 后的工作目录索引按项目隔离。
+#[derive(Default)]
+pub struct IdeaSettingsLookup {
+    files: HashMap<PathBuf, Option<Arc<ParsedIdeaXml>>>,
+    projects: HashMap<PathBuf, ProjectRuns>,
+}
+
+struct ProjectRuns {
+    pending: std::vec::IntoIter<PathBuf>,
+    current: Option<(Arc<ParsedIdeaXml>, usize)>,
+    by_module: HashMap<PathBuf, Vec<String>>,
+    fallback: Option<String>,
+}
+
+impl ProjectRuns {
+    fn new(project: &Path) -> Self {
+        let idea = project.join(".idea");
+        let mut paths = vec![idea.join("workspace.xml")];
+        for dir in [idea.join("runConfigurations"), project.join(".run")] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            let start = paths.len();
+            paths.extend(
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "xml")),
+            );
+            // 保留两个目录的优先级，各自按原文件名排序。
+            paths[start..].sort();
+        }
+        Self {
+            pending: paths.into_iter(),
+            current: None,
+            by_module: HashMap::new(),
+            fallback: None,
+        }
+    }
+
+    fn find(
+        &mut self,
+        files: &mut HashMap<PathBuf, Option<Arc<ParsedIdeaXml>>>,
+        project: &Path,
+        module: &Path,
+        home: Option<&Path>,
+        invalid: &mut Option<String>,
+    ) -> Option<PathBuf> {
+        // 已索引的候选在未读文件之前。失效时继续按原顺序尝试，不缓存 settings 的有效性。
+        if let Some(candidates) = self.by_module.get(module)
+            && let Some(path) = candidates
+                .iter()
+                .find_map(|raw| resolve_existing_settings(raw, project, home, invalid))
+        {
+            return Some(path);
+        }
+        loop {
+            // 单模块启动命中即停，批量查询从上次命中的下一项继续。
+            if let Some((parsed, offset)) = &mut self.current {
+                for cfg in &parsed.run_configs[*offset..] {
+                    *offset += 1;
+                    #[cfg(test)]
+                    IDEA_CANDIDATES.set(IDEA_CANDIDATES.get() + 1);
+                    let Some(raw) = &cfg.user_settings else {
+                        continue;
+                    };
+                    let Some(dir) = expand_idea_path(&cfg.working_dir, project, home)
+                        .and_then(|p| canonicalize_clean(&p).ok())
+                    else {
+                        continue;
+                    };
+                    let matched = dir == module;
+                    self.by_module.entry(dir).or_default().push(raw.clone());
+                    if matched
+                        && let Some(found) = resolve_existing_settings(raw, project, home, invalid)
+                    {
+                        return Some(found);
+                    }
+                }
+                self.current = None;
+            }
+            let Some(path) = self.pending.next() else {
+                break;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(canon) = canonicalize_clean(&path) else {
+                continue;
+            };
+            let parsed = files.entry(canon).or_insert_with_key(|file| {
+                let file = File::open(file).ok()?;
+                parse_idea_xml(BufReader::with_capacity(64 * 1024, file))
+                    .ok()
+                    .map(Arc::new)
+            });
+            let Some(parsed) = parsed.as_ref() else {
+                continue;
+            };
+            if path == project.join(".idea/workspace.xml") {
+                self.fallback = parsed.project_settings.clone();
+            }
+            self.current = Some((Arc::clone(parsed), 0));
+        }
+        self.fallback
+            .as_ref()
+            .and_then(|raw| resolve_existing_settings(raw, project, home, invalid))
+    }
+}
+
+/// 沿模块目录向上查找，运行配置优先于同项目的导入配置，内层项目优先。
+pub fn discover_idea_maven_settings(
+    module_dir: &Path,
+    scope_root: Option<&Path>,
+) -> Option<PathBuf> {
+    IdeaSettingsLookup::default().discover(module_dir, scope_root)
+}
+
+impl IdeaSettingsLookup {
+    pub fn discover(&mut self, module_dir: &Path, scope_root: Option<&Path>) -> Option<PathBuf> {
+        self.lookup(module_dir, scope_root, &mut None)
+    }
+
+    fn lookup(
+        &mut self,
+        module_dir: &Path,
+        scope_root: Option<&Path>,
+        invalid: &mut Option<String>,
+    ) -> Option<PathBuf> {
+        let module_canon =
+            canonicalize_clean(module_dir).unwrap_or_else(|_| module_dir.to_path_buf());
+        let scope_canon =
+            scope_root.map(|r| canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
+        let home = user_home()
+            .ok()
+            .map(|h| canonicalize_clean(&h).unwrap_or(h));
+        // 包含自身目录及最多 6 层祖先，与 reactor 发现 .idea/misc.xml 的深度保持一致。
+        for anc in module_canon.ancestors().take(7) {
+            if home.as_deref() == Some(anc)
+                || scope_canon.as_deref().is_some_and(|r| !anc.starts_with(r))
+            {
+                break;
+            }
+            let runs = self
+                .projects
+                .entry(anc.to_owned())
+                .or_insert_with_key(|p| ProjectRuns::new(p));
+            if let Some(found) = runs.find(
+                &mut self.files,
+                anc,
+                &module_canon,
+                home.as_deref(),
+                invalid,
+            ) {
+                return Some(found);
+            }
+        }
+        None
+    }
 }
 
 #[test]
@@ -461,7 +932,7 @@ fn resolves_local_repository_priority_and_ignores_comments() {
 
     // 默认回退到 ~/.m2/repository
     assert_eq!(
-        resolve_local_repository(&user, Some(&maven)),
+        resolve_local_repository(&user, Some(&maven), None),
         user.join(".m2/repository")
     );
 
@@ -472,7 +943,7 @@ fn resolves_local_repository_priority_and_ignores_comments() {
     )
     .unwrap();
     assert_eq!(
-        resolve_local_repository(&user, Some(&maven)),
+        resolve_local_repository(&user, Some(&maven), None),
         user.join("custom-repo")
     );
 
@@ -482,11 +953,11 @@ fn resolves_local_repository_priority_and_ignores_comments() {
     )
     .unwrap();
     assert_eq!(
-        resolve_local_repository(&user, Some(&maven)),
+        resolve_local_repository(&user, Some(&maven), None),
         user.join("custom-repo")
     );
     assert_eq!(
-        resolve_local_repository(&user, None),
+        resolve_local_repository(&user, None, None),
         user.join(".m2/repository")
     );
     assert_eq!(
@@ -512,9 +983,52 @@ fn resolves_local_repository_priority_and_ignores_comments() {
     )
     .unwrap();
     assert_eq!(
-        resolve_local_repository(&user, Some(&maven)),
+        resolve_local_repository(&user, Some(&maven), None),
         PathBuf::from("/user/repo")
     );
+
+    // 显式指定 -s 配置文件优先级高于 ~/.m2/settings.xml，缺 localRepository 时回退全局 conf/settings.xml
+    let custom = tmp.path().join("settings_custom.xml");
+    fs::write(
+        &custom,
+        r#"<settings><localRepository>/project/repo</localRepository></settings>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_local_repository(&user, Some(&maven), Some(&custom)),
+        PathBuf::from("/project/repo")
+    );
+    fs::write(&custom, "<settings></settings>").unwrap();
+    assert_eq!(
+        resolve_local_repository(&user, Some(&maven), Some(&custom)),
+        user.join("custom-repo")
+    );
+}
+
+#[test]
+fn settings_snapshot_tracks_effective_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let user = tmp.path();
+    let maven = user.join("maven");
+    let global = maven.join("conf/settings.xml");
+    let default = user.join(".m2/settings.xml");
+    let selected = user.join("custom.xml");
+    fs::create_dir_all(global.parent().unwrap())?;
+    fs::create_dir_all(default.parent().unwrap())?;
+    fs::write(&selected, "<settings/>")?;
+    let read = |file: Option<&Path>| BuildSettings::read(user, Some(&maven), file);
+    let (_, initial) = read(None)?;
+    let (_, custom) = read(Some(&selected))?;
+    fs::write(&default, "<settings/>")?;
+    assert!(initial.verify().is_err());
+    custom.verify()?;
+    fs::write(&global, "<settings/>")?;
+    assert!(custom.verify().is_err());
+    let (_, both) = read(Some(&selected))?;
+    assert_ne!(both.key(), custom.key());
+    fs::write(&global, "<settings> </settings>")?;
+    assert!(both.verify().is_err());
+    Ok(())
 }
 
 #[test]
@@ -534,7 +1048,7 @@ fn resolves_gbk_commented_windows_settings_xml() {
     );
     fs::write(maven.join("conf/settings.xml"), &gbk_xml).unwrap();
     assert_eq!(
-        resolve_local_repository(&user, Some(&maven)),
+        resolve_local_repository(&user, Some(&maven), None),
         PathBuf::from(r"D:\maven\repo")
     );
 }
@@ -546,4 +1060,306 @@ fn repository_preserves_xml_entities() {
         parse_local_repository(xml, Path::new("/home")),
         Some(PathBuf::from("/tmp/A&B/C&D&E"))
     );
+}
+
+#[test]
+fn discovers_idea_user_settings_with_run_config_precedence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_clean(tmp.path()).unwrap();
+    let conf_dir = root.join("maven/conf");
+    let proj = root.join("work/proj");
+    let web = proj.join("apps/bidder");
+    let other_web = proj.join("apps/frame");
+    fs::create_dir_all(&conf_dir).unwrap();
+    fs::create_dir_all(proj.join(".idea/runConfigurations")).unwrap();
+    fs::create_dir_all(&web).unwrap();
+    fs::create_dir_all(&other_web).unwrap();
+
+    let proj_settings = conf_dir.join("settings_proj.xml");
+    let run_settings = conf_dir.join("settings_run.xml");
+    fs::write(&proj_settings, "<settings/>").unwrap();
+    fs::write(&run_settings, "<settings/>").unwrap();
+
+    // 1. 项目级 MavenImportPreferences
+    fs::write(
+        proj.join(".idea/workspace.xml"),
+        r#"<project version="4">
+  <component name="MavenImportPreferences">
+    <option name="generalSettings">
+      <MavenGeneralSettings>
+        <option name="userSettingsFile" value="$PROJECT_DIR$/../../maven/conf/settings_proj.xml" />
+      </MavenGeneralSettings>
+    </option>
+  </component>
+</project>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        discover_idea_maven_settings(&web, Some(&proj)),
+        Some(proj_settings.clone())
+    );
+
+    // 2. 运行配置级 userSettingsFile 优先于项目级，且仅作用于匹配模块
+    fs::write(
+        proj.join(".idea/runConfigurations/bidder.xml"),
+        r#"<component name="ProjectRunConfigurationManager">
+  <configuration name="bidder" type="MavenRunConfiguration">
+    <MavenSettings>
+      <option name="myGeneralSettings">
+        <MavenGeneralSettings>
+          <option name="userSettingsFile" value="$PROJECT_DIR$/../../maven/conf/settings_run.xml" />
+        </MavenGeneralSettings>
+      </option>
+      <option name="myRunnerParameters">
+        <MavenRunnerParameters>
+          <option name="goals"><list><option value="tomcat7:run" /></list></option>
+          <option name="workingDirPath" value="$PROJECT_DIR$/apps/bidder" />
+        </MavenRunnerParameters>
+      </option>
+    </MavenSettings>
+  </configuration>
+</component>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        discover_idea_maven_settings(&web, Some(&proj)),
+        Some(run_settings.clone())
+    );
+    assert_eq!(
+        discover_idea_maven_settings(&other_web, Some(&proj)),
+        Some(proj_settings.clone())
+    );
+
+    // 3. scope_root 拦截外层 .idea
+    assert_eq!(discover_idea_maven_settings(&web, Some(&web)), None);
+
+    // 4. 缺失文件安全忽略，不返回无效路径
+    fs::remove_file(&run_settings).unwrap();
+    assert_eq!(
+        discover_idea_maven_settings(&web, Some(&proj)),
+        Some(proj_settings.clone())
+    );
+
+    // 5. 6 层深层嵌套目录（与 reactor 对齐）以及非规范符号链接 scope_root 均可正确识别
+    let deep_web = proj.join("a/b/c/d/e/deep-web");
+    fs::create_dir_all(&deep_web).unwrap();
+    assert_eq!(
+        discover_idea_maven_settings(&deep_web, Some(&proj)),
+        Some(proj_settings.clone())
+    );
+    #[cfg(unix)]
+    {
+        let alias = root.join("proj-link");
+        std::os::unix::fs::symlink(&proj, &alias).unwrap();
+        assert_eq!(
+            discover_idea_maven_settings(&deep_web, Some(&alias)),
+            Some(proj_settings)
+        );
+    }
+
+    // 6. 路径自身含合法 '$' 字符不被误杀，未展开的 $UNKNOWN_MACRO$ 仍被拒绝
+    let dollar_proj = root.join("team$1/proj");
+    let dollar_web = dollar_proj.join("web");
+    let dollar_settings = dollar_proj.join("settings$v1.xml");
+    fs::create_dir_all(dollar_proj.join(".idea")).unwrap();
+    fs::create_dir_all(&dollar_web).unwrap();
+    fs::write(&dollar_settings, "<settings/>").unwrap();
+    fs::write(
+        dollar_proj.join(".idea/workspace.xml"),
+        r#"<project><component name="MavenImportPreferences"><option name="generalSettings"><MavenGeneralSettings>
+            <option name="userSettingsFile" value="$PROJECT_DIR$/settings$v1.xml" />
+        </MavenGeneralSettings></option></component></project>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        discover_idea_maven_settings(&dollar_web, Some(&dollar_proj)),
+        Some(dollar_settings)
+    );
+    assert_eq!(
+        expand_idea_path(
+            "$UNKNOWN_MACRO$/settings.xml",
+            &dollar_proj,
+            Some(root.as_path())
+        ),
+        None
+    );
+}
+
+#[test]
+fn shared_idea_xml_is_parsed_once_per_request() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let runs = root.join(".idea/runConfigurations");
+    fs::create_dir_all(&runs)?;
+    fs::create_dir(root.join(".run"))?;
+    for name in ["default", "a", "b"] {
+        fs::write(root.join(format!("{name}.xml")), "<settings/>")?;
+    }
+    fs::write(
+        root.join(".idea/workspace.xml"),
+        r#"<component name="MavenImportPreferences"><option name="userSettingsFile" value="$PROJECT_DIR$/default.xml"/></component>"#,
+    )?;
+    fs::write(runs.join("broken.xml"), "<invalid>")?;
+    fs::write(runs.join("run.xml"), run_xml("a", "a"))?;
+    fs::write(root.join(".run/run.xml"), run_xml("b", "b"))?;
+    let mut lookup = IdeaSettingsLookup::default();
+    IDEA_PARSES.set(0);
+    for i in 0..100 {
+        let name = match i {
+            0 => "a".to_owned(),
+            1 => "b".to_owned(),
+            _ => format!("web{i}"),
+        };
+        let module = root.join(&name);
+        fs::create_dir(&module)?;
+        let expected = if i < 2 { &name } else { "default" };
+        assert_eq!(
+            lookup.discover(&module, Some(&root)),
+            Some(root.join(format!("{expected}.xml")))
+        );
+    }
+    let a = root.join("a");
+    assert_eq!(lookup.discover(&a, Some(&a)), None);
+    assert_eq!(IDEA_PARSES.get(), 4);
+    fs::write(runs.join("broken.xml"), run_xml("b", "a"))?;
+    assert_eq!(
+        lookup.discover(&root.join("b"), Some(&root)),
+        Some(root.join("b.xml"))
+    );
+    assert_eq!(IDEA_PARSES.get(), 4);
+    assert_eq!(
+        discover_idea_maven_settings(&root.join("b"), Some(&root)),
+        Some(root.join("a.xml"))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_idea_symlink_expands_macros_per_project() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let file = root.join("shared.xml");
+    fs::write(&file, run_xml("web", "settings"))?;
+    let mut lookup = IdeaSettingsLookup::default();
+    IDEA_PARSES.set(0);
+    for name in ["first", "second"] {
+        let project = root.join(name);
+        fs::create_dir_all(project.join(".idea"))?;
+        fs::create_dir(project.join("web"))?;
+        std::os::unix::fs::symlink(&file, project.join(".idea/workspace.xml"))?;
+        let settings = project.join("settings.xml");
+        fs::write(&settings, "<settings/>")?;
+        assert_eq!(
+            lookup.discover(&project.join("web"), Some(&project)),
+            Some(settings)
+        );
+    }
+    assert_eq!(IDEA_PARSES.get(), 1);
+    Ok(())
+}
+
+#[cfg(test)]
+fn run_xml(module: &str, settings: &str) -> String {
+    format!(
+        r#"<configuration type="MavenRunConfiguration">
+        <option name="workingDirPath" value="$PROJECT_DIR$/{module}"/>
+        <option name="goals"><list><option value="tomcat7:run"/></list></option>
+        <option name="userSettingsFile" value="$PROJECT_DIR$/{settings}.xml"/>
+    </configuration>"#
+    )
+}
+
+#[test]
+fn idea_candidates_scale_linearly() -> Result<()> {
+    let mut counts = Vec::new();
+    for (n, split) in [(100, false), (200, false), (100, true)] {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        fs::create_dir(root.join(".idea"))?;
+        fs::create_dir(root.join(".run"))?;
+        let mut xml = String::from("<project>");
+        for i in 0..n {
+            let name = format!("web{i:03}");
+            fs::create_dir(root.join(&name))?;
+            fs::write(root.join(format!("{name}.xml")), "<settings/>")?;
+            let run = run_xml(&name, &name);
+            if split {
+                fs::write(root.join(format!(".run/{name}.xml")), run)?;
+            } else {
+                xml.push_str(&run);
+            }
+        }
+        if !split {
+            fs::write(root.join(".idea/workspace.xml"), xml + "</project>")?;
+        }
+        let mut lookup = IdeaSettingsLookup::default();
+        IDEA_CANDIDATES.set(0);
+        IDEA_PARSES.set(0);
+        for i in 0..n {
+            let name = format!("web{i:03}");
+            assert_eq!(
+                lookup.discover(&root.join(&name), Some(&root)),
+                Some(root.join(format!("{name}.xml")))
+            );
+            if i == 0 {
+                assert_eq!(IDEA_CANDIDATES.get(), 1);
+            }
+        }
+        for i in (0..n).rev() {
+            let name = format!("web{i:03}");
+            assert_eq!(
+                lookup.discover(&root.join(&name), Some(&root)),
+                Some(root.join(format!("{name}.xml")))
+            );
+        }
+        assert_eq!(IDEA_PARSES.get(), if split { n } else { 1 });
+        counts.push(IDEA_CANDIDATES.get());
+    }
+    assert_eq!(counts, [100, 200, 100]);
+    Ok(())
+}
+
+#[test]
+fn indexed_idea_candidates_preserve_fallback_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let web = root.join("web");
+    let runs = root.join(".idea/runConfigurations");
+    fs::create_dir_all(&runs)?;
+    fs::create_dir(root.join(".run"))?;
+    fs::create_dir(&web)?;
+    fs::create_dir(root.join("other"))?;
+    for name in ["first", "second", "third", "last"] {
+        fs::write(root.join(format!("{name}.xml")), "<settings/>")?;
+    }
+    fs::write(
+        root.join(".idea/workspace.xml"),
+        format!(
+            "<project>{}{}</project>",
+            run_xml("web", "missing"),
+            run_xml("web", "first")
+        ),
+    )?;
+    fs::write(runs.join("b.xml"), run_xml("web", "third"))?;
+    fs::write(runs.join("a.xml"), run_xml("web", "second"))?;
+    fs::write(root.join(".run/run.xml"), run_xml("web", "last"))?;
+    let mut lookup = IdeaSettingsLookup::default();
+    let mut invalid = None;
+    assert_eq!(
+        lookup.lookup(&root.join("other"), Some(&root), &mut invalid),
+        None
+    );
+    assert!(invalid.is_none());
+    for name in ["first", "second", "third", "last"] {
+        let path = root.join(format!("{name}.xml"));
+        let mut invalid = None;
+        assert_eq!(
+            lookup.lookup(&web, Some(&root), &mut invalid),
+            Some(path.clone())
+        );
+        assert_eq!(invalid.as_deref(), Some("$PROJECT_DIR$/missing.xml"));
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }

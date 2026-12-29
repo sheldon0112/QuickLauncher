@@ -2,7 +2,7 @@ use crate::{Result, error};
 use std::path::{Path, PathBuf};
 
 pub fn decode_output_line(bytes: &[u8]) -> String {
-    let text = match std::str::from_utf8(bytes) {
+    let mut text = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => {
             #[cfg(windows)]
@@ -16,7 +16,8 @@ pub fn decode_output_line(bytes: &[u8]) -> String {
             }
         }
     };
-    text.trim_end_matches('\r').to_owned()
+    text.truncate(text.trim_end_matches('\r').len());
+    text
 }
 
 #[cfg(windows)]

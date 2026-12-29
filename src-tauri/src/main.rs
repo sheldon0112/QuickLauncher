@@ -3,6 +3,7 @@
 mod catalog;
 mod desktop;
 mod diagnostics;
+mod log_archive;
 mod platform;
 mod preferences;
 mod process;
@@ -40,6 +41,7 @@ struct Output {
     notified: Option<preferences::Notice>,
     exited: bool,
     epoch: u64,
+    archive: log_archive::Archive,
     lines: Vec<String>,
     ready: bool,
     building: bool,
@@ -57,6 +59,7 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             epoch: NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            archive: Default::default(),
             lines: Vec::new(),
             notified: None,
             exited: false,
@@ -88,11 +91,13 @@ impl Output {
     }
 
     fn push_line(&mut self, line: String) {
+        self.archive.hot_bytes += line.len();
         self.lines.push(line);
     }
 
     fn clear(&mut self) {
-        self.lines.clear();
+        self.archive = Default::default();
+        self.lines = Vec::new();
         self.epoch = NEXT_LOG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -117,6 +122,7 @@ struct Job {
     instance: Option<u64>,
     pending: Option<u16>,
     pipeline: Option<process::LaunchPipeline>,
+    reservation: Option<process::scheduler::Claim>,
     output: Arc<Mutex<Output>>,
 }
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
@@ -176,7 +182,7 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                 batch.push(platform::decode_output_line(&bytes));
             }
             let mut out = output.lock().unwrap();
-            for line in batch.drain(..) {
+            for mut line in batch.drain(..) {
                 if detect_serve {
                     if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
                         out.url = Some(format!(
@@ -197,8 +203,15 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                         out.failed = true;
                     }
                 }
-                out.push_line(line.chars().take(3000).collect());
+                if line.len() > 3000
+                    && let Some((end, _)) = line.char_indices().nth(3000)
+                {
+                    line.truncate(end);
+                    line.shrink_to_fit();
+                }
+                out.push_line(line);
             }
+            log_archive::spill(&output, out);
         }
     });
 }
@@ -326,6 +339,7 @@ fn load_catalog_with_cancel(
                 instance: None,
                 pending: None,
                 pipeline: None,
+                reservation: None,
                 output: Default::default(),
             });
     }
@@ -346,6 +360,8 @@ fn modules(jobs: State<'_, Jobs>) -> Vec<Module> {
 #[derive(Serialize)]
 struct Snapshot {
     log_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<Vec<Module>>,
     ports: HashMap<String, Option<u16>>,
@@ -383,6 +399,7 @@ fn read_snapshot(jobs: &Jobs, id: &str) -> Snapshot {
     read_snapshot_since(jobs, id, None, None, true)
 }
 const LOG_PAGE_SIZE: usize = 2048;
+const LOG_PAGE_BYTES: usize = 512 * 1024;
 
 fn read_snapshot_since(
     jobs: &Jobs,
@@ -393,6 +410,7 @@ fn read_snapshot_since(
 ) -> Snapshot {
     let mut data = Snapshot {
         log_more: false,
+        log_error: None,
         catalog: id.is_empty().then(Vec::new),
         ports: HashMap::new(),
         instances: HashMap::new(),
@@ -404,6 +422,7 @@ fn read_snapshot_since(
         log_end: None,
         log_reset: None,
     };
+    let mut selected = None;
     for (key, j) in jobs.lock().unwrap().iter_mut() {
         j.refresh();
         let out = j.output.lock().unwrap();
@@ -433,15 +452,29 @@ fn read_snapshot_since(
         let status = j.status_label(&out);
         data.states.insert(key.clone(), status.into());
         if include_logs && key == id {
-            let cursor = since.filter(|_| epoch == Some(out.epoch));
-            let start = cursor.unwrap_or(0).min(out.lines.len() as u64) as usize;
-            let end = (start + LOG_PAGE_SIZE).min(out.lines.len());
-            data.lines = out.lines[start..end].to_vec();
-            data.log_epoch = Some(out.epoch);
-            data.log_end = Some(end as u64);
-            data.log_reset = Some(cursor.is_none());
-            data.log_more = end < out.lines.len();
+            selected = Some(Arc::clone(&j.output));
         }
+    }
+    // 只持有所选实例的输出锁，避免复制日志时阻塞其他服务的操作。
+    if let Some(output) = selected {
+        let out = output.lock().unwrap();
+        let cursor = since.filter(|_| epoch == Some(out.epoch));
+        let total = out.archive.count + out.lines.len();
+        let start = cursor.unwrap_or(0).min(total as u64) as usize;
+        data.log_epoch = Some(out.epoch);
+        if let Some((base, page)) = out.archive.page(start) {
+            drop(out);
+            match page.read(start - base) {
+                Ok(lines) => data.lines = lines,
+                Err(e) => data.log_error = Some(format!("读取历史日志失败，可清屏后继续：{e}")),
+            }
+        } else {
+            data.lines = log_archive::limited(&out.lines[start - out.archive.count..]).to_vec();
+        }
+        let end = start + data.lines.len();
+        data.log_end = Some(end as u64);
+        data.log_reset = Some(cursor.is_none());
+        data.log_more = data.log_error.is_none() && end < total;
     }
     if let Some(list) = data.catalog.as_mut() {
         list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -469,12 +502,20 @@ pub(crate) fn run_job_action(
 ) -> Result<()> {
     let jobs = app.state::<Jobs>();
     let should_build = build_deps.unwrap_or_else(|| preferences::current(app).auto_build_deps);
-    let scope_root = if op != "stop" && should_build {
-        let path = jobs.lock().unwrap().get(id).map(|j| j.path.clone());
-        path.and_then(|p| projects::scope_for(app, &p))
+    let loaded = if op != "stop" {
+        let target = jobs
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|j| (j.path.clone(), j.module.project.clone()));
+        target.map(|(path, project)| (path, project, projects::load_for(app)))
     } else {
         None
     };
+    let scope_root = loaded.as_ref().and_then(|(path, _, res)| {
+        let root = quicklauncher::desktop_root().ok()?;
+        res.as_ref().ok()?.project_scope(&root, path)
+    });
     let (result, attempted) = process::perform_with_state(
         &jobs,
         id,
@@ -482,18 +523,13 @@ pub(crate) fn run_job_action(
         instance,
         should_build,
         scope_root.as_deref(),
-        || {
-            let project = jobs
-                .lock()
-                .unwrap()
-                .get(id)
-                .ok_or("请重新扫描项目")?
-                .module
-                .project
-                .clone();
+        move || {
+            let (_, project, res) = loaded.ok_or("请重新扫描项目")?;
             let defaults = preferences::current(app).default_tools();
-            Ok(projects::configured(app)?
-                .remove(&project)
+            Ok(res?
+                .tools()
+                .get(&project)
+                .cloned()
                 .unwrap_or_default()
                 .with_defaults(&defaults))
         },
@@ -595,6 +631,7 @@ fn main() {
             projects::remove_project,
             projects::pick_folder,
             projects::pick_idea,
+            projects::pick_maven_settings,
             projects::save_scan_settings,
             desktop::dismiss,
             desktop::quick,
@@ -677,6 +714,34 @@ fn scan_cancel_invalidates_previous_ticket() {
     );
     assert!(err.is_err());
     assert!(jobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn long_log_pages_limit_bytes_without_losing_lines() {
+    let jobs = Jobs::default();
+    let job = process::test_job("web", PathBuf::from("/tmp/web"), None);
+    for i in 0..200 {
+        job.output
+            .lock()
+            .unwrap()
+            .push_line(format!("{i}{}", "测".repeat(2900)));
+    }
+    jobs.lock().unwrap().insert("web".into(), job);
+    let mut page = read_snapshot(&jobs, "web");
+    let mut count = 0;
+    loop {
+        assert!(page.lines.iter().map(String::len).sum::<usize>() <= 512 * 1024);
+        assert!(!page.lines.is_empty());
+        for line in &page.lines {
+            assert_eq!(line, &format!("{count}{}", "测".repeat(2900)));
+            count += 1;
+        }
+        if !page.log_more {
+            break;
+        }
+        page = read_snapshot_since(&jobs, "web", page.log_epoch, page.log_end, true);
+    }
+    assert_eq!(count, 200);
 }
 
 #[test]

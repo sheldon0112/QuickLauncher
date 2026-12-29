@@ -26,6 +26,7 @@ export type Snapshot = {
   log_epoch?: number;
   log_end?: number;
   log_more?: boolean;
+  log_error?: string;
   log_reset?: boolean;
 };
 
@@ -35,10 +36,24 @@ export type LogRow = {
   level: "" | "red" | "orange";
 };
 
+// 快照每次反序列化都会创建新对象。内容不变时保留原引用，避免列表重新计算。
+export function stableRecord<T>(
+  previous: Record<string, T>,
+  next: Record<string, T>,
+  equal: (a: T, b: T) => boolean = Object.is,
+) {
+  const keys = Object.keys(next);
+  if (keys.length !== Object.keys(previous).length) return next;
+  for (const key of keys) {
+    if (!Object.hasOwn(previous, key) || !equal(previous[key], next[key])) return next;
+  }
+  return previous;
+}
+
 // 只更新已展示的模块，保留选择和排序。null 表示端口交给 Maven 确定。
 export function syncPorts(items: Module[], ports: Snapshot["ports"]) {
   for (const item of items) {
-    if (Object.hasOwn(ports, item.id)) item.port = ports[item.id];
+    if (Object.hasOwn(ports, item.id) && item.port !== ports[item.id]) item.port = ports[item.id];
   }
 }
 

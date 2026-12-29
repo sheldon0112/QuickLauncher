@@ -554,6 +554,7 @@ mod tests {
         let tools = Toolchain {
             jdk: Some(tools_dir.clone()),
             maven: Some(tools_dir),
+            maven_settings: None,
         };
         let jobs = Jobs::default();
         jobs.lock()

@@ -1,12 +1,15 @@
-use crate::{Result, error};
-use quicklauncher::toolchain::{Toolchain, discover_jdks, discover_mavens, has_jdk, has_maven};
+use crate::{Jobs, Result, error};
+use quicklauncher::toolchain::{
+    Toolchain, discover_jdks, discover_mavens, has_jdk, has_maven, maven_version,
+};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
+use tauri::Manager;
 
 #[derive(Clone, Serialize)]
 struct Choice {
@@ -15,8 +18,10 @@ struct Choice {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Options {
-    configured: std::collections::BTreeMap<String, Toolchain>,
+    configured: BTreeMap<String, Toolchain>,
+    idea_settings: BTreeMap<String, PathBuf>,
     jdk: Vec<Choice>,
     maven: Vec<Choice>,
 }
@@ -64,19 +69,26 @@ fn java_version(dir: &Path) -> String {
         .unwrap_or_else(|| "自定义".into())
 }
 
-fn maven_version(dir: &Path) -> String {
-    fs::read_dir(dir.join("lib"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find_map(|e| {
-            e.file_name()
-                .to_str()?
-                .strip_prefix("maven-core-")?
-                .strip_suffix(".jar")
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "自定义".into())
+fn module_settings(
+    jobs: &Jobs,
+    projects: &crate::projects::Projects,
+    root: &Path,
+) -> BTreeMap<String, PathBuf> {
+    let paths: Vec<_> = jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, job)| (id.clone(), job.path.clone()))
+        .collect();
+    let mut settings = BTreeMap::new();
+    let mut lookup = quicklauncher::toolchain::IdeaSettingsLookup::default();
+    for (id, path) in paths {
+        let scope = projects.project_scope(root, &path);
+        if let Some(found) = lookup.discover(&path, scope.as_deref()) {
+            settings.insert(id, found);
+        }
+    }
+    settings
 }
 
 #[tauri::command]
@@ -92,7 +104,13 @@ pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Resul
         jdks.insert(base.default_jdk);
         mavens.insert(base.default_maven);
 
-        let configured = crate::projects::configured(&app)?;
+        let projects_cfg = crate::projects::Projects::load(&crate::projects::file(&app)?)?;
+        let configured = projects_cfg.tools().clone();
+        let idea_settings = quicklauncher::desktop_root()
+            .ok()
+            .map_or_else(BTreeMap::new, |root| {
+                module_settings(&app.state::<Jobs>(), &projects_cfg, &root)
+            });
         for t in configured.values().cloned() {
             jdks.extend(t.jdk);
             mavens.extend(t.maven);
@@ -117,6 +135,7 @@ pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Resul
             jdk,
             maven,
             configured,
+            idea_settings,
         })
     })
     .await
@@ -126,6 +145,35 @@ pub async fn tool_options(app: tauri::AppHandle, refresh: Option<bool>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idea_settings_are_keyed_by_module() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let jobs = Jobs::default();
+        for name in ["a", "b", "default"] {
+            let id = format!("demo/{name}");
+            let path = root.join(&id);
+            fs::create_dir_all(path.join(".idea")).unwrap();
+            if name != "default" {
+                fs::write(path.join("settings.xml"), "<settings/>").unwrap();
+                fs::write(path.join(".idea/workspace.xml"), r#"<component name="MavenImportPreferences"><option name="userSettingsFile" value="$PROJECT_DIR$/settings.xml"/></component>"#).unwrap();
+            }
+            let mut job = crate::process::test_job(&id, path, None);
+            job.module.project = "demo".into();
+            jobs.lock().unwrap().insert(id, job);
+        }
+        let settings = module_settings(&jobs, &Default::default(), &root);
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings["demo/a"], root.join("demo/a/settings.xml"));
+        assert_eq!(settings["demo/b"], root.join("demo/b/settings.xml"));
+
+        // 新一轮 tool_options 必须重新读取已变化的文件。
+        fs::write(root.join("demo/a/.idea/workspace.xml"), "<project/>").unwrap();
+        let refreshed = module_settings(&jobs, &Default::default(), &root);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed["demo/b"], root.join("demo/b/settings.xml"));
+    }
 
     #[test]
     fn discovered_tools_caches_and_refreshes() {

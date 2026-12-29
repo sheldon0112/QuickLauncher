@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from "vue";
+import { computed, ref, onMounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { Options, Tools, Kind } from "./tools";
+import { baseName } from "./platform";
+import { type Options, type Tools, type Kind } from "./tools";
 const props = defineProps<{
   options?: Options;
   mode: "add" | "edit" | "remove";
   project: string;
   title: string;
-  count: number;
+  moduleIds: string[];
   editable: boolean;
 }>();
 const external = props.editable;
@@ -19,15 +20,31 @@ const dialog = ref<HTMLDialogElement>(),
   saving = ref(false);
 onMounted(() => dialog.value?.showModal());
 const kinds: Kind[] = ["jdk", "maven"];
-const tools = ref<Tools>({ jdk: null, maven: null });
-const changed = ref(false);
+const tools = ref<Tools>({ jdk: null, maven: null, maven_settings: null });
+const rememberedSettings = ref<string | null>(null);
+const changed = new Set<keyof Tools>();
+const automatic = computed(() => {
+  const paths = new Set(props.moduleIds.map((id) => props.options?.ideaSettings?.[id]));
+  if (paths.size > 1) return {
+    label: "自动（按应用）",
+    detail: "各应用分别使用 IDEA 配置，未指定时使用 Maven 默认配置",
+  };
+  const [path] = paths;
+  return path
+    ? { label: `自动（IDEA） — ${baseName(path)}`, detail: `IDEA 自动识别：${path}` }
+    : { label: "默认（Maven 用户/全局配置）", detail: "自动读取 ~/.m2/settings.xml 或 Maven conf/settings.xml" };
+});
 watch(
   () => props.options,
   (options) => {
-    if (!changed.value)
-      tools.value = {
-        ...(options?.configured[props.project] ?? { jdk: null, maven: null }),
-      };
+    const saved = options?.configured[props.project];
+    for (const kind of kinds) {
+      if (!changed.has(kind)) tools.value[kind] = saved?.[kind] ?? null;
+    }
+    if (!changed.has("maven_settings")) {
+      tools.value.maven_settings = saved?.maven_settings ?? null;
+      rememberedSettings.value = tools.value.maven_settings;
+    }
   },
   { immediate: true },
 );
@@ -39,8 +56,20 @@ async function browse(kind?: Kind) {
     if (dir) {
       if (kind) {
         tools.value[kind] = dir;
-        changed.value = true;
+        changed.add(kind);
       } else path.value = dir;
+    }
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+async function browseSettings() {
+  try {
+    const file = await invoke<string | null>("pick_maven_settings");
+    if (file) {
+      tools.value.maven_settings = file;
+      rememberedSettings.value = file;
+      changed.add("maven_settings");
     }
   } catch (e) {
     error.value = String(e);
@@ -55,6 +84,10 @@ async function save() {
       emit("done", props.project, "");
       return;
     }
+    if (changed.size && !props.options) {
+      error.value = "启动环境信息不可用，请刷新后重新编辑";
+      return;
+    }
     const id =
       props.mode === "edit" &&
       (!external || path.value.trim() === props.project)
@@ -62,9 +95,9 @@ async function save() {
         : await invoke<string>("add_project", {
             path: path.value.trim(),
             previous: external ? props.project : null,
-            tools: changed.value ? tools.value : null,
+            tools: changed.size ? tools.value : null,
           });
-    if (props.mode === "edit" && id === props.project && changed.value) {
+    if (props.mode === "edit" && id === props.project && changed.size) {
       await invoke("set_tools", { key: id, tools: tools.value });
     }
     emit("done", id, name.value.trim());
@@ -92,7 +125,7 @@ async function save() {
         <small>{{ project }}</small>
         <span
           >将从启动器移除该项目及其
-          {{ count }}
+          {{ moduleIds.length }}
           个应用。所有本地文件均会保留，可通过“添加项目”重新加入。</span
         >
       </template>
@@ -114,7 +147,7 @@ async function save() {
           <template v-for="kind in kinds" :key="kind">
             <label :for="kind">{{ kind === "jdk" ? "JDK" : "Maven" }}</label>
             <div>
-              <select :id="kind" v-model="tools[kind]" @change="changed = true">
+              <select :id="kind" v-model="tools[kind]" @change="changed.add(kind)">
                 <option
                   v-for="(item, i) in options[kind]"
                   :key="item.path"
@@ -145,9 +178,30 @@ async function save() {
               tools[kind] || options[kind][0]?.path
             }}</small>
           </template>
+          <label for="maven-settings">Maven 配置文件</label>
+          <div>
+            <select
+              id="maven-settings"
+              v-model="tools.maven_settings"
+              @change="changed.add('maven_settings')"
+            >
+              <option :value="null">{{ automatic.label }}</option>
+              <option
+                v-if="rememberedSettings"
+                :value="rememberedSettings"
+              >
+                自定义 — {{ baseName(rememberedSettings) }}
+              </option>
+            </select>
+            <button type="button" @click="browseSettings">选择文件…</button>
+          </div>
+          <small class="location">{{
+            tools.maven_settings || automatic.detail
+          }}</small>
           <small
-            >对本项目全部应用生效，已运行的应用需重启。切换 Maven
-            可能改变仓库及镜像设置。</small
+            >对本项目全部应用生效，已运行的应用需重启。未手动指定配置文件时自动优先读取
+            IDEA 项目的 userSettingsFile；切换 Maven
+            或配置可能改变仓库及镜像设置。</small
           >
         </template>
         <small v-if="mode === 'add' || external"

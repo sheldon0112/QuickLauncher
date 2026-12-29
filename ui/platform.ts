@@ -12,6 +12,19 @@ export function baseName(path: string): string {
   return pathSegments(path).at(-1) ?? path;
 }
 
+export function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+export function samePath(a: string, b: string): boolean {
+  const na = normalizePath(a);
+  const nb = normalizePath(b);
+  if (/^[a-zA-Z]:\//.test(na) || na.startsWith("//")) {
+    return na.toLowerCase() === nb.toLowerCase();
+  }
+  return na === nb;
+}
+
 export function joinDisplayPath(root: string, rel: string): string {
   if (!root) return "~/work/epoint_project_jy/" + rel;
   const sep = root.includes("\\") ? "\\" : "/";

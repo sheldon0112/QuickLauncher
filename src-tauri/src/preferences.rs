@@ -81,6 +81,7 @@ impl Preferences {
         Toolchain {
             jdk: self.default_jdk.clone(),
             maven: self.default_maven.clone(),
+            maven_settings: None,
         }
     }
 

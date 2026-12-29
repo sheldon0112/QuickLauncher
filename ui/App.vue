@@ -37,7 +37,7 @@ import {
   Zap,
 } from "lucide-vue-next";
 import { Plus, ChevronUp, ChevronDown, X } from "lucide-vue-next";
-import { version, type Options } from "./tools";
+import { mavenSettingsBadge, version, type Options } from "./tools";
 import ScanManager from "./ScanManager.vue";
 import ProjectDialog from "./ProjectDialog.vue";
 import RunningDialog from "./RunningDialog.vue";
@@ -46,6 +46,7 @@ import { prefs, theme, openSettings, shortcutLabel } from "./preferences";
 import logo from "../logo.svg";
 import {
   formatModuleTiming,
+  stableRecord,
   syncPorts,
   type LogRow,
   type Module as Mod,
@@ -106,6 +107,7 @@ const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
 const busy = ref(new Set<string>()),
   loading = ref(false),
   warning = ref(""),
+  logWarning = ref(""),
   large = ref(false),
   editing = ref(false),
   draft = ref("");
@@ -178,17 +180,22 @@ function rename() {
   localStorage.aliases = JSON.stringify(aliases.value);
   editing.value = false;
 }
+function resetLogHistory() {
+  if (menu.value?.kind === "log") menu.value = undefined;
+  resetCopied();
+  resetRows([]);
+  logEpoch = undefined;
+  logEnd = undefined;
+}
 function select(id: string) {
   if (current.value !== id) {
     closeFind();
-    resetCopied();
+    resetLogHistory();
     ++selection;
     ++request;
     current.value = id;
     follow.value = true;
-    resetRows([]);
-    logEpoch = undefined;
-    logEnd = undefined;
+    logWarning.value = "";
     void poll();
   }
 }
@@ -225,9 +232,9 @@ let toolsRequest = 0,
   selection = 0,
   request = 0,
   pending = 0;
-async function loadTools(refresh = false) {
+async function loadTools(refresh = false, preserve = false) {
   const ticket = ++toolsRequest;
-  options.value = undefined;
+  if (!preserve) options.value = undefined;
   try {
     const data = await invoke<Options>(
       "tool_options",
@@ -235,7 +242,10 @@ async function loadTools(refresh = false) {
     );
     if (ticket === toolsRequest) options.value = data;
   } catch (e) {
-    if (ticket === toolsRequest) warning.value = String(e);
+    if (ticket === toolsRequest) {
+      options.value = undefined;
+      warning.value = String(e);
+    }
   }
 }
 function applyScan(result: ScanResult, cached: boolean) {
@@ -260,16 +270,21 @@ async function scan(startup = false, cachedOnly = false) {
   const ticket = ++scanRequest;
   loading.value = true;
   warning.value = "";
-  void loadTools(!startup && !cachedOnly);
   try {
     if (startup || cachedOnly) {
       const cached = await invoke<ScanResult>("scan", { cached: true });
       if (ticket !== scanRequest) return;
       applyScan(cached, cachedOnly ? fromCache.value : true);
+      if (cached.modules.length || cachedOnly || !cached.settings.autoScan) {
+        void loadTools();
+      }
       if (cachedOnly || !cached.settings.autoScan) return;
     }
     const result = await invoke<ScanResult>("scan", { cached: false });
-    if (ticket === scanRequest) applyScan(result, false);
+    if (ticket !== scanRequest) return;
+    applyScan(result, false);
+    // 同一项目下的模块或 IDEA 配置也可能变化。
+    void loadTools(!startup, startup);
   } catch (e) {
     if (ticket === scanRequest) warning.value = String(e);
   } finally {
@@ -296,9 +311,10 @@ async function copyLog(text?: string) {
   if (text !== undefined ? !text : !history.value.length) return;
   const content = text ?? history.value.map((l) => l.text).join("\n");
   const ticket = selection;
+  const epoch = logEpoch;
   try {
     await invoke("copy_text", { text: content });
-    if (ticket !== selection) return;
+    if (ticket !== selection || epoch !== logEpoch) return;
     copied.value = true;
     if (copyTimer !== undefined) clearTimeout(copyTimer);
     copyTimer = window.setTimeout(() => {
@@ -306,7 +322,7 @@ async function copyLog(text?: string) {
       copyTimer = undefined;
     }, 1500);
   } catch (e) {
-    if (ticket === selection) warning.value = String(e);
+    if (ticket === selection && epoch === logEpoch) warning.value = String(e);
   }
 }
 function selectedLogText() {
@@ -499,12 +515,18 @@ async function poll() {
     });
     if (ticket !== request || id !== current.value) return;
     syncPorts(modules.value, s.ports);
-    instances.value = s.instances;
-    states.value = s.states;
-    timings.value = s.timings ?? {};
-    urls.value = s.urls ?? {};
-    now.value = Date.now();
+    instances.value = stableRecord(instances.value, s.instances);
+    states.value = stableRecord(states.value, s.states);
+    timings.value = stableRecord(timings.value, s.timings ?? {}, (a, b) =>
+      a.startedAt === b.startedAt && a.readyMs === b.readyMs);
+    urls.value = stableRecord(urls.value, s.urls ?? {});
+    if (Object.keys(timings.value).some((key) =>
+      s.states[key] === "构建中" || s.states[key] === "启动中"))
+      now.value = Date.now();
     if (!requestedLogs || !includeLogs.value) return;
+    logWarning.value = s.log_error ?? "";
+    if (s.log_reset || s.log_epoch !== logEpoch) resetLogHistory();
+    if (s.log_error) return;
     logEpoch = s.log_epoch;
     logEnd = s.log_end;
     if (s.log_reset === false) {
@@ -625,7 +647,7 @@ setInterval(() => {
       :project="dialog.key"
       :title="label(dialog.key)"
       :editable="modules.some((m) => m.project === dialog?.key && m.editable)"
-      :count="modules.filter((m) => group(m) === dialog?.key).length"
+      :module-ids="modules.filter((m) => group(m) === dialog?.key).map((m) => m.id)"
       @done="saved"
       @cancel="dialog = undefined"
     />
@@ -752,6 +774,7 @@ setInterval(() => {
       <div v-if="warning" class="warn">
         {{ warning }} <button @click="warning = ''">关闭</button>
       </div>
+      <div v-if="logWarning" class="warn">{{ logWarning }}</div>
       <template v-if="current">
         <section v-if="!large">
           <div class="heading">
@@ -805,7 +828,11 @@ setInterval(() => {
               @click="dialog = { mode: 'edit', key: project }"
             >
               JDK {{ version(options, project, "jdk") }}　·　Maven
-              {{ version(options, project, "maven") }} <Pencil />
+              {{ version(options, project, "maven")
+              }}<template v-if="mavenSettingsBadge(options, project, current)"
+                >　·　{{ mavenSettingsBadge(options, project, current) }}</template
+              >
+              <Pencil />
             </button>
           </div>
           <article

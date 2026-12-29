@@ -30,9 +30,11 @@ git diff --cached --check
 
 | 包 | 测试名 | 覆盖内容 |
 | --- | --- | --- |
+| 核心 | `alternating_independent_installs_need_two_batches`、`topology_preserves_layers_and_cycle_fallback`、`missing_install_output_keeps_retry_record` | 200 个独立模块交替缺失 JAR 和变更 POM 时只生成两条安装命令。检查分层与循环回退。缺失或空产物不得提交成功记录，修复后可重试 |
+| 桌面 | `concurrent_archive_round_trip_and_clear`、`archive_write_failure_keeps_page_and_reports_error`、`long_log_pages_limit_bytes_without_losing_lines` | 双流合计十万行逐页核对顺序及清屏，模拟只读文件回退，长中文行分页按 512 KiB 原始文本限制并保留完整行 |
 | 核心 | `only_maven_tomcat_goals` | 筛选 IDEA Maven 目标与 XML 转义 |
 | 核心 | `resolves_nested_idea_modules_bom_and_detects_missing_and_outdated`、`merges_nested_idea_misc_xml_and_handles_non_utf8_pom`、`deep_bom_truncation_does_not_poison_shallow_cache`、`respects_scope_root_and_filters_classifier_and_non_jar_type`、`module_plan_batches_safe_poms_and_falls_back_on_nested_or_duplicate_ga`、`rejects_mismatched_version_coordinates`、`resolves_local_repository_priority_and_ignores_comments` | IDEA 多级模块清单合并、非 UTF-8 POM 容错、嵌套子模块、BOM 拓扑分层与深度截断防污染、安全批量 `-pl` 与嵌套/重复坐标回退、工作目录边界与 classifier 过滤、本地仓库优先级、缺失与源码/POM 更新增量判定及噪音过滤 |
-| 核心 | `selects_only_child_environment` | 检查工具路径和子进程环境 |
+| 核心 | `selects_only_child_environment`、`discovers_idea_user_settings_with_run_config_precedence`、`module_plan_uses_idea_user_settings_and_explicit_override` | 检查工具路径、子进程环境、IDEA `userSettingsFile` 优先级（手动覆盖 > 运行配置级 > 项目级）、`-s` 命令参数构造与 `retain_pending` 重排去重 |
 | 桌面 | `removes_only_launcher_records` | 旧配置、同名前缀、保留原 POM 与扫描隐藏 |
 | 桌面 | `tool_selection_is_scoped_and_resettable` | 环境按项目保存、隔离及恢复默认 |
 | 核心 | `partial_scan`、`resolve_port`、`inherited_port_keeps_module_available` | 损坏配置与正常配置并存，忽略端口注释，解析本地属性并拒绝循环，继承属性交给 Maven |
@@ -92,6 +94,31 @@ git diff --cached --check
 - `builds_provided_with_own_and_inherited_revision` 覆盖编译期依赖和模块、父 POM 定义的版本占位符。
 - `deletion_rename_and_failed_rebuild_preserve_last_success` 验证删除 Java 文件、重命名 XML、跨两级传播清理和失败重试。安装前写入 Web 模块的 `target/quicklauncher-sources.pending`，全部安装成功才替换文件清单并移除待重试记录。跳过依赖时不更新记录。
 - 连续重启时让旧构建在收到停止信号后读取聚合 POM，应仍能看到旧内容。预检仅生成内存中的 XML，旧进程停止后才原子写入。
+- 使用带 `javac` 和 `jar` 的 JDK 执行 `cargo test --locked java_body_change -- --ignored`。100 个模拟模块中，公共模块用真实 JAR，仅改方法体时复用 99 个下游，修改常量、返回类型、资源或在构建中编辑下游时复用数为零。普通测试 `abi_reuse_requires_isolated_change_and_successful_baseline` 和 `abi_reuse_excludes_custom_builds` 覆盖无效归档、重试、多点修改及自定义构建。
+- Unix 上执行 `cargo test --locked --manifest-path src-tauri/Cargo.toml pipeline_skips_only -- --ignored`。用模拟 Maven 命令核对真实 JAR 方法体变化时跳过下游、方法签名变化时执行下游，两种情况都应推进到模拟服务。上述自动测试不计入真实 Maven 耗时。
+- `external_bom_invalidates_only_its_branch` 覆盖两个 Web 共用模块、外部父 POM 导入 BOM、独立分支、过期回执及安装期间输入变化。修改 BOM 后只允许重建直接依赖和下游。删除后再恢复不得发布旧回执。
+- `shared_import_rechecks_nested_bom_before_using_managed_version` 用三个入口验证嵌套 BOM 管理版本变化后重新选择本地依赖。`legacy_external_record_migrates_without_cleaning_unrelated_jars` 验证旧整体指纹迁移、失配兜底与 Web 专用父 POM 变化。
+- `cached_model_rechecks_local_and_repository_poms` 验证缓存命中后仍能识别丢失的 JAR、先前缺失的外部父 POM、保留大小和时间戳的外部 POM 替换，以及本地依赖关系变化。`interleaved_plugin_fields_do_not_hide_parent_or_enable_codegen` 验证交错插件字段不会导致父链解析失败，未知插件不得取得复用资格。
+- `manifest_only_ignores_main_build_time` 与 `pom_properties_ignores_timestamp_comments_only_in_maven_descriptor` 检查主清单构建时间和 `META-INF/maven/.../pom.properties` 时间戳注释变化可以通过，但类路径、分节、键值内容及普通资源文件变化必须回退。
+- `cargo test --locked independent_roots -- --ignored` 使用 JDK 编译两个含注解的公共模块，验证普通方法体变化可同时复用下游，任一注解值变化时共同消费者恢复重建，仅依赖兼容根的消费者仍复用。带 Profile 的分支及其子模块继续安装。检查剩余选择器保留 clean 和 install。`standard_plugins_allow_reuse_but_custom_compilers_do_not` 与 `xml_comments_do_not_disable_reuse_and_compiler_argument_is_checked` 核对标准编译插件、XML 注释防误杀、`<compilerArgument>` 精确校验与自定义处理器的边界。
+- `changed_inputs_cannot_publish_a_receipt` 在安装期间分别变更源码、本地 POM、仓库配套 POM 和 Maven 配置，检查提交失败且保留待重试记录。`reused_jar_requires_its_companion_pom` 在预检后移除配套 POM，应拒绝启动。`flatten_or_shade_plugin_commit_allows_rewritten_repo_pom` 与 `mixed_batch_pending_pom_does_not_block_abi_reuse` 验证 POM 改写插件提交放行以及后续批次未安装模块不阻断首批 ABI 复用。
+- `wrapper_only_does_not_split_shared_installations` 在仅有 Maven Wrapper 的工程先后启动两个服务，检查第二次没有重复安装。加入自定义 Maven 配置后应重新检查来源。`maven_context_ignores_extraneous_files_and_non_dir` 验证 `.mvn` 普通文件、`.mvn/.DS_Store` 及空 `MAVEN_ARGS` 不阻断启动也不误触发隔离。
+- `valid_json_with_missing_rows_is_an_archive_error` 将历史页改为等长的空 JSON 数组，确认返回读取错误，避免反复拉取同一页。
+- `unchanged_repository_requires_fresh_identical_target` 对比旧目标、不同内容以及新生成的相同内容。模拟命令退出成功但没有更新产物时应保留待重试记录。JDK 用例在确认可复用后替换同长度同修改时间的首批 JAR，提交必须失败。`same_timestamp_pom_and_custom_final_name_jar_are_accepted` 验证同时间戳等长父 POM 更新与自定义 `<finalName>` 目标 JAR 比对。
+- `idea_candidates_scale_linearly` 分别用 100、200 个共享 workspace 的模块及 100 份独立运行配置，检查首次命中只遍历一个候选，全部查询后反向再查一遍，累计遍历次数应为 100、200、100。`indexed_idea_candidates_preserve_fallback_order` 先查询其他模块建立索引，再依次删除匹配的 settings 文件，验证同目录候选顺序、文件名排序、跨目录优先级和首个失效路径。
+- `shared_idea_xml_is_parsed_once_per_request` 用 100 个模块共享 4 份 XML，核对单次请求只解析 4 次、范围收窄时不越界、损坏文件修复后下次请求立即生效。Unix 用例 `shared_idea_symlink_expands_macros_per_project` 验证两个项目通过符号链接共享 XML 时只解析一次，分别按各自目录展开 `$PROJECT_DIR$`。
+- `idea_settings_are_keyed_by_module` 检查同项目两个独立配置和一个默认应用。界面用例 `module-settings` 与 `same-project-refresh` 验证切换后显示当前应用配置、默认应用无徽标、项目名不变时正式扫描替换缓存配置。运行配置文件缺失时检查回退到项目配置，再移除项目配置，检查直启日志明确提示 Maven 默认配置。手动指定和扫描范围之外的文件不应触发自动回退提示。
+- `module_plan_uses_idea_user_settings_and_explicit_override` 在同一仓库切换 settings 路径、原地修改配置，检查热启动零安装、旧计划拒绝、提交失败保留重试记录。`settings_snapshot_tracks_effective_files` 检查默认文件新增和全局配置变化，指定 -s 时不跟踪被覆盖的用户文件。
+- `independent_parent_context_invalidates_hot_build` 在独立父 POM 的 .mvn 下修改 maven.config，检查旧回执不能复用、下游 clean 和提交前删除配置时拒绝成功。`module_plan_splits_duplicate_ga_jars_skips_test_compile_and_singles_aggregator_poms` 检查独立 JAR 工作目录新增 jvm.config 后拒绝旧计划。
+- `migrate_024_owner_with_default_settings` 构造旧版仓库来源与 Web 清单，验证升级及热启动均无需重新安装，仓库记录保持原样。指定自定义配置、修改或移除默认配置、来源目录不符或替换 JAR 时应清理重建。
+- 界面用例 `draft-refresh` 在编辑 JDK 或配置文件期间返回新的项目工具信息，核对保存请求的三个字段。`epoch-menu` 先打开选区菜单，同周期追加后菜单仍可用，新周期首页成功后菜单关闭，复制全部只包含新日志。
+- `aggregate_target_context_is_rechecked` 在预检后新增 `target/.mvn/maven.config`，再验证热启动、配置变化重建和提交前删除文件。`default_settings_preserve_legacy_jars_until_changed` 分别验证临时用户与全局 settings 的首次兼容、显式指定、后续修改和删除。临时 HOME 下写入仅含 `<settings/>` 的 `.m2/settings.xml`，再运行 `alternating_independent_installs_need_two_batches` 仍应分两批安装。
+- 界面用例 `refresh-failure` 在编辑工具时让正式扫描后的查询失败，验证旧配置隐藏且草稿不写回。`epoch-error` 模拟新实例首页损坏，检查旧日志无法复制，恢复后从首页读取且只复制新内容。`broken-page` 仍应保留同周期日志和游标。
+- `cross_layer_parallelism_and_custom_context` 使用两个独立模块和一个共同下游，验证合批并行、旧插件回退和 Web 配置隔离。在临时仓库用 Maven 3.9 和明确版本的标准插件复跑，先中断一次安装使三项都需要 clean，再检查双线程构建顺序以及热启动零安装。
+- `cancelled_claim_notifies_waiters_without_releasing_capacity` 在仍持有子进程时取消管线。共享者应立刻收到失败，容量等待者应等到清理完成。`cancelled_claim_rejects_new_shared_request_synchronously_and_isolates_maven_settings` 验证 `maven_settings` 不同时拒绝共享，且取消中的 `Claim` 同步拒绝新共享请求。`second_capacity_wait_preserves_completed_shared_receipts` 验证共享等待完成后二次进入容量等待仍保留已完成回执。
+- `slow_archive_does_not_block_pump_or_repopulate_clear` 在持有存储锁时写日志并清屏，检查管道不被阻塞。`unreadable_page_preserves_states_and_cursor` 截断归档后检查状态仍可用，界面用例 `broken-page` 验证保留日志和游标。
+- `completed_shared_chain_is_not_installed_twice` 复现两个服务共享公共模块和中间层，确认第二个请求复用本轮已安装的中间层，未变私有模块不影响共享，缺失的私有模块仍单独构建，配套 POM 缺失或输入变化时拒绝复用。`alternating_independent_installs_need_two_batches` 检查两个 100 模块批次的线程参数、未知版本和已有 Maven 配置回退。
+- Unix 桌面测试 `shared_build_waits_replans_and_cancels_independently` 用模拟命令阻塞安装，检查三个服务只安装一次共享 JAR、等待者独立取消、工具不一致拒绝、失败传播，以及三组独立安装达到上限后自动恢复。`skip_deps_start_respects_scope_root_for_idea_settings` 验证跳过本地依赖直启时 `scope_root` 截断外层 IDEA `userSettingsFile`。
 - 在隔离 Maven 仓库中修改上游常量，用 `javap -constants` 核对下游新值。删除类和重命名资源后，用 `jar tf` 确认旧条目消失。破坏接口后应中止，修复后重试，再次启动应无构建步骤。
 - 让同坐标不同版本的两个 JAR 依次依赖另一个可合批的上游 JAR，检查安装计划从上游开始，拆步后仍保持依赖顺序。
 - 在工作区外层 IDEA 清单中同时列出两个项目，移除当前项目的同名组件。CLI 和桌面端都应隔离平行项目。桌面端使用最深的启用扫描根，一级 Web 和聚合根保留同级组件。

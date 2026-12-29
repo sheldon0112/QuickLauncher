@@ -317,6 +317,7 @@ time.sleep(10)"#,
             Ok(Toolchain {
                 jdk: Some(dir.clone()),
                 maven: Some(dir.clone()),
+                maven_settings: None,
             })
         };
         // 预检同时检查 IPv4 和 IPv6。避开其他并行测试通过端口 0 分配的临时端口段。
@@ -416,7 +417,7 @@ time.sleep(10)"#,
         let mvn = dir.join("bin/mvn");
         fs::write(
             &mvn,
-            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && exit 0; done\ntrap 'touch stopping; sleep 1; exit 0' TERM\ntouch ready\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"install\" ] && { mkdir -p ../repo/a/lib/1; cp ../lib/pom.xml ../repo/a/lib/1/lib-1.pom; echo jar > ../repo/a/lib/1/lib-1.jar; exit 0; }; done\ntrap 'touch stopping; sleep 1; exit 0' TERM\ntouch ready\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
         fs::set_permissions(mvn, fs::Permissions::from_mode(0o755)).unwrap();
@@ -424,6 +425,7 @@ time.sleep(10)"#,
             Ok(Toolchain {
                 jdk: Some(dir.clone()),
                 maven: Some(dir.clone()),
+                maven_settings: None,
             })
         };
         let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
@@ -653,6 +655,296 @@ time.sleep(10)"#,
     }
 
     #[test]
+    #[ignore = "需要本机 javac 和 jar"]
+    fn pipeline_skips_only_compatible_downstream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let web = root.join("web");
+        let repo = root.join("repo");
+        let id = web.to_str().unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", root.join("bin").join(exe)).unwrap();
+        }
+        let mvn = root.join("bin/mvn");
+        fs::write(
+            &mvn,
+            r#"#!/bin/sh
+set -e
+case " $* " in
+  *" g:common "*) cp next.jar ../repo/g/common/1/common-1.jar ;;
+  *" g:down "*) echo rebuilt > ../repo/g/down/1/down-1.jar; touch downstream ;;
+  *" tomcat7:run "*) touch served; exec sleep 30 ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(root.clone()),
+                maven: Some(root.clone()),
+                maven_settings: None,
+            })
+        };
+        let mut deps = String::new();
+        for name in ["common", "down", "web"] {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("src/main/java")).unwrap();
+            let gav =
+                format!("<groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>");
+            let pom = format!("<project>{gav}{deps}</project>");
+            fs::write(dir.join("pom.xml"), &pom).unwrap();
+            let target = repo.join(format!("g/{name}/1"));
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join(format!("{name}-1.pom")), pom).unwrap();
+            fs::write(target.join(format!("{name}-1.jar")), "fixture").unwrap();
+            deps = format!("<dependencies><dependency>{gav}</dependency></dependencies>");
+        }
+        let jobs = Jobs::default();
+        jobs.lock()
+            .unwrap()
+            .insert(id.into(), test_job(id, web.clone(), None));
+        let java = root.join("common/src/main/java/Common.java");
+        for (index, method) in [
+            "int f(){return 1;}",
+            "int f(){return 2;}",
+            "long f(){return 2;}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fs::write(&java, format!("public class Common {{ public {method} }}")).unwrap();
+            assert!(
+                Command::new("javac")
+                    .args(["-proc:none", "-d"])
+                    .arg(&web)
+                    .arg(&java)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("jar")
+                    .current_dir(&web)
+                    .args(["cf", "next.jar", "Common.class"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            if index == 0 {
+                fs::copy(web.join("next.jar"), repo.join("g/common/1/common-1.jar")).unwrap();
+                fs::write(repo.join("g/down/1/down-1.jar"), "baseline").unwrap();
+            }
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                Some(&repo),
+                None,
+                tools,
+            )
+            .0
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !web.join("served").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?}",
+                    crate::read_snapshot(&jobs, id).lines
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            let snap = crate::read_snapshot(&jobs, id);
+            perform(&jobs, id, "stop", snap.instances.get(id).copied(), tools).unwrap();
+            assert_eq!(
+                web.join("downstream").exists(),
+                index == 2,
+                "{:?}",
+                snap.lines
+            );
+            assert_eq!(
+                snap.lines.iter().any(|l| l.contains("复用 1 个下游模块")),
+                index == 1,
+                "{:?}",
+                snap.lines
+            );
+            fs::remove_file(web.join("served")).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_build_waits_replans_and_cancels_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", root.join("bin").join(exe)).unwrap();
+        }
+        let mvn = root.join("bin/mvn");
+        fs::write(
+            &mvn,
+            r#"#!/bin/sh
+set -e
+case " $* " in
+  *" install "*)
+    echo install >> ../runs
+    while [ ! -e ../release ]; do [ -e ../runs ] || exit 1; sleep 0.03; done
+    if [ -e ../fail ]; then exit 1; fi
+    name=common
+    if [ -f name ]; then name=$(cat name); fi
+    dir=../repo/g/$name/1
+    mkdir -p "$dir"
+    cp "../$name/pom.xml" "$dir/$name-1.pom"
+    echo jar > "$dir/$name-1.jar" ;;
+  *" tomcat7:run "*) touch served; exec sleep 20 ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(root.clone()),
+                maven: Some(root.clone()),
+                maven_settings: None,
+            })
+        };
+        let jobs = Jobs::default();
+        let gav = "<groupId>g</groupId><artifactId>common</artifactId><version>1</version>";
+        fs::create_dir(root.join("common")).unwrap();
+        fs::write(
+            root.join("common/pom.xml"),
+            format!("<project>{gav}</project>"),
+        )
+        .unwrap();
+        for id in ["a", "b", "c"] {
+            let web = root.join(id);
+            fs::create_dir(&web).unwrap();
+            fs::write(web.join("pom.xml"),format!("<project><artifactId>{id}</artifactId><dependencies><dependency>{gav}</dependency></dependencies></project>")).unwrap();
+            jobs.lock()
+                .unwrap()
+                .insert(id.into(), test_job(id, web, None));
+        }
+        let start = |id| {
+            crate::process::perform_with_repo(
+                &jobs,
+                id,
+                "start",
+                None,
+                true,
+                Some(&repo),
+                Some(&root),
+                tools,
+            )
+            .0
+            .unwrap()
+        };
+        let wait = |condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?}",
+                    crate::read_snapshot(&jobs, "b").lines
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        start("a");
+        wait(&|| root.join("runs").exists());
+        let other = root.join("other");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", other.join("bin").join(exe)).unwrap();
+        }
+        let mismatch = crate::process::perform_with_repo(
+            &jobs,
+            "b",
+            "start",
+            None,
+            true,
+            Some(&repo),
+            Some(&root),
+            || {
+                Ok(Toolchain {
+                    jdk: Some(other),
+                    maven: Some(root.clone()),
+                    maven_settings: None,
+                })
+            },
+        )
+        .0;
+        assert!(mismatch.unwrap_err().contains("工具链"));
+        start("b");
+        start("c");
+        let snap = crate::read_snapshot(&jobs, "c");
+        assert_eq!(snap.states["c"], "构建中");
+        perform(&jobs, "c", "stop", snap.instances.get("c").copied(), tools).unwrap();
+        fs::write(root.join("release"), "").unwrap();
+        wait(&|| root.join("a/served").exists() && root.join("b/served").exists());
+        assert!(!root.join("c/served").exists());
+        assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "install\n");
+        crate::process::stop_all(&jobs).unwrap();
+        fs::remove_file(repo.join("g/common/1/common-1.jar")).unwrap();
+        for file in ["a/served", "b/served", "release", "runs"] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::write(root.join("fail"), "").unwrap();
+        start("a");
+        wait(&|| root.join("runs").exists());
+        start("b");
+        fs::write(root.join("release"), "").unwrap();
+        wait(&|| crate::read_snapshot(&jobs, "b").states["b"] == "异常");
+        assert!(!root.join("b/served").exists());
+        assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "install\n");
+        // 三组互不相交的依赖，前两个安装进程被闸门阻塞，第三个必须等待名额。
+        for file in ["release", "runs", "fail"] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        for id in ["a", "b", "c"] {
+            let name = format!("lib-{id}");
+            let dir = root.join(&name);
+            fs::create_dir(&dir).unwrap();
+            let coord = gav.replace("common", &name);
+            fs::write(dir.join("pom.xml"), format!("<project>{coord}</project>")).unwrap();
+            fs::write(root.join(id).join("name"), &name).unwrap();
+            fs::write(root.join(id).join("pom.xml"),format!("<project><artifactId>{id}</artifactId><dependencies><dependency>{coord}</dependency></dependencies></project>")).unwrap();
+            start(id);
+        }
+        let limit = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+        assert_eq!(
+            jobs.lock()
+                .unwrap()
+                .values()
+                .filter(|j| j.child.is_some())
+                .count(),
+            limit
+        );
+        let queued = crate::read_snapshot(&jobs, "c");
+        assert!(queued.lines.iter().any(|l| l.contains("构建名额")));
+        fs::write(root.join("release"), "").unwrap();
+        wait(&|| {
+            ["a", "b", "c"]
+                .iter()
+                .all(|id| root.join(id).join("served").exists())
+        });
+        assert_eq!(
+            fs::read_to_string(root.join("runs"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        crate::process::stop_all(&jobs).unwrap();
+    }
+
+    #[test]
     fn pipeline_aborts_on_build_failure_and_supports_skip_mode() {
         let temp = tempfile::tempdir().unwrap();
         let dir = quicklauncher::canonicalize_clean(temp.path()).unwrap();
@@ -677,6 +969,7 @@ time.sleep(10)"#,
             Ok(Toolchain {
                 jdk: Some(dir.clone()),
                 maven: Some(dir.clone()),
+                maven_settings: None,
             })
         };
         let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
@@ -712,6 +1005,29 @@ time.sleep(10)"#,
             );
             thread::sleep(Duration::from_millis(30));
         }
+
+        // 模拟 Maven 返回成功但没有生成依赖，不能进入服务阶段。
+        fs::write(
+            &mvn,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = install ] && exit 0; done\ntouch served\n",
+        )
+        .unwrap();
+        crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = crate::read_snapshot(&jobs, id);
+            if snap.states[id] == "异常" {
+                assert!(snap.lines.iter().any(|line| line.contains("lib-1.jar")));
+                assert!(!web.join("served").exists());
+                assert!(web.join("target/quicklauncher-sources.pending").exists());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::write(&mvn, "#!/bin/sh\ntouch served\nwhile :; do sleep 1; done\n").unwrap();
 
         // 2. 跳过依赖直启（build_deps = false）：不生成聚合文件，直接执行 tomcat7:run
         let agg = web.join("target/quicklauncher-deps.xml");
@@ -755,7 +1071,7 @@ time.sleep(10)"#,
         let mvn = dir.join("bin/mvn");
         fs::write(
             &mvn,
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"install\" ]; then\n    touch building\n    sleep 0.35\n    exit 0\n  fi\ndone\ntouch served\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"install\" ]; then\n    touch building\n    sleep 0.35\n    mkdir -p ../repo/a/lib/1; cp ../lib/pom.xml ../repo/a/lib/1/lib-1.pom; echo jar > ../repo/a/lib/1/lib-1.jar\n    exit 0\n  fi\ndone\ntouch served\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
         fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
@@ -763,6 +1079,7 @@ time.sleep(10)"#,
             Ok(Toolchain {
                 jdk: Some(dir.clone()),
                 maven: Some(dir.clone()),
+                maven_settings: None,
             })
         };
         let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
@@ -835,6 +1152,7 @@ time.sleep(10)"#,
         let inst = jobs.lock().unwrap()[id].instance;
         perform(&jobs, id, "stop", inst, tools).unwrap();
 
+        fs::remove_file(repo.join("a/lib/1/lib-1.jar")).unwrap();
         // 2. 连续重启时，旧构建收到停止信号后仍应能读到自己的聚合文件。
         fs::write(&mvn, "#!/bin/sh\ntrap 'cat target/quicklauncher-deps.xml > at-stop; exit 0' TERM\ntouch building\nwhile :; do sleep 1; done\n").unwrap();
         write_web_pom("");
@@ -993,6 +1311,7 @@ time.sleep(10)"#,
             Ok(Toolchain {
                 jdk: Some(dir.clone()),
                 maven: Some(dir.clone()),
+                maven_settings: None,
             })
         };
         let dep = "<groupId>a</groupId><artifactId>lib</artifactId><version>1</version>";
@@ -1009,7 +1328,9 @@ time.sleep(10)"#,
             .insert(id.into(), test_job(id, web.clone(), None));
 
         // 1. 组长退出后子进程仅短暂存活 ~120ms（模拟 Windows Job Object 退出瞬间残留）：宽限后必须成功推进启动。
-        write_mvn("sleep 0.12 &\n    exit 0");
+        write_mvn(
+            "mkdir -p ../repo/a/lib/1; cp ../lib/pom.xml ../repo/a/lib/1/lib-1.pom; echo jar > ../repo/a/lib/1/lib-1.jar; sleep 0.12 &\n    exit 0",
+        );
         crate::process::perform_with_repo(&jobs, id, "start", None, true, Some(&repo), None, tools)
             .0
             .unwrap();
@@ -1023,6 +1344,7 @@ time.sleep(10)"#,
         let inst = jobs.lock().unwrap()[id].instance;
         perform(&jobs, id, "stop", inst, tools).unwrap();
 
+        fs::remove_file(repo.join("a/lib/1/lib-1.jar")).unwrap();
         // 2. 真正的长期残留子进程（超过宽限期）：必须报告「进程组残留」、中止启动，且可停止清理。
         let _ = fs::remove_file(web.join("served"));
         write_mvn("sleep 15 &\n    exit 0");
@@ -1051,5 +1373,97 @@ time.sleep(10)"#,
         let inst = jobs.lock().unwrap()[id].instance;
         perform(&jobs, id, "stop", inst, tools).unwrap();
         assert_eq!(crate::read_snapshot(&jobs, id).states[id], "已停止");
+    }
+
+    #[test]
+    fn skip_deps_start_respects_scope_root_for_idea_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+        let web = root.join("proj/web");
+        fs::create_dir_all(root.join(".idea")).unwrap();
+        fs::create_dir_all(&web).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for exe in ["java", "javac"] {
+            std::os::unix::fs::symlink("/usr/bin/true", root.join("bin").join(exe)).unwrap();
+        }
+        let settings = root.join("settings_outer.xml");
+        fs::write(&settings, "<settings/>").unwrap();
+        fs::write(
+            root.join(".idea/workspace.xml"),
+            r#"<project><component name="MavenImportPreferences"><option name="generalSettings"><MavenGeneralSettings>
+                <option name="userSettingsFile" value="$PROJECT_DIR$/settings_outer.xml" />
+            </MavenGeneralSettings></option></component></project>"#,
+        )
+        .unwrap();
+        fs::write(
+            web.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>web</artifactId><version>1</version></project>",
+        )
+        .unwrap();
+        let mvn = root.join("bin/mvn");
+        fs::write(
+            &mvn,
+            "#!/bin/sh\nprintf '%s\n' \"$*\" > args.txt\nexec sleep 20\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mvn, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = || {
+            Ok(Toolchain {
+                jdk: Some(root.clone()),
+                maven: Some(root.clone()),
+                maven_settings: None,
+            })
+        };
+        let jobs = Jobs::default();
+        let id = "proj/web";
+        jobs.lock()
+            .unwrap()
+            .insert(id.into(), test_job(id, web.clone(), None));
+
+        // 1. 跳过依赖直启且 scope_root 限定在 web 内时，不越界读取外层 .idea/workspace.xml
+        crate::process::perform_with_state(&jobs, id, "start", None, false, Some(&web), tools)
+            .0
+            .unwrap();
+        let args_file = web.join("args.txt");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !args_file.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&args_file).unwrap().trim(),
+            "tomcat7:run"
+        );
+        crate::process::stop_all(&jobs).unwrap();
+        fs::remove_file(&args_file).unwrap();
+
+        // 2. 跳过依赖直启且 scope_root 覆盖外层 .idea 时，自动携带 -s settings_outer.xml
+        crate::process::perform_with_state(&jobs, id, "start", None, false, Some(&root), tools)
+            .0
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !args_file.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&args_file).unwrap().trim(),
+            format!("-s {} tomcat7:run", settings.display())
+        );
+        crate::process::stop_all(&jobs).unwrap();
+
+        // 3. 自动配置失效后直启仍须告知回退目标。
+        fs::remove_file(&settings).unwrap();
+        crate::process::perform_with_state(&jobs, id, "start", None, false, Some(&root), tools)
+            .0
+            .unwrap();
+        let snapshot = crate::read_snapshot(&jobs, id);
+        crate::process::stop_all(&jobs).unwrap();
+        assert!(
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.contains("settings_outer.xml") && line.contains("Maven 默认配置"))
+        );
     }
 }
