@@ -460,7 +460,9 @@ pub fn set_tools(
     let mut data = Projects::load(&file)?;
     let defaults = crate::preferences::current(&app).default_tools();
     data.set_tools_with_defaults(&key, tools, &defaults)?;
-    data.publish(&app, &file)
+    data.write(&file)?;
+    mark_tools_changed();
+    Ok(())
 }
 
 #[test]
@@ -522,8 +524,13 @@ fn tool_selection_is_scoped_and_resettable() {
 
 pub fn mark_changed() {
     REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SCAN_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+pub fn mark_tools_changed() {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 pub static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SCAN_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[test]
 fn external_without_workspace() {

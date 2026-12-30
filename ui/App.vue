@@ -2,7 +2,7 @@
 import LaunchDiagnosis from "./LaunchDiagnosis.vue";
 import UpdateControl from "./UpdateControl.vue";
 import { useVirtualizer } from "@tanstack/vue-virtual";
-import { ref, shallowReactive, computed, nextTick, watch } from "vue";
+import { ref, shallowReactive, computed, nextTick, watch, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Search,
@@ -31,7 +31,6 @@ import {
   ChevronRight,
   Activity,
   PanelTop,
-  ShoppingBag,
   Maximize2,
   Minimize2,
   Pencil,
@@ -47,7 +46,10 @@ import { useLogSearch } from "./LogSearch";
 import { prefs, theme, openSettings, shortcutLabel } from "./preferences";
 import logo from "../logo.svg";
 import {
+  canOpenBrowser,
+  formatModulePortOption,
   formatModuleTiming,
+  formatPort,
   stableRecord,
   syncPorts,
   type LogRow,
@@ -80,13 +82,32 @@ const highlighted = ref<number>();
 let centerPending = false;
 let locating: Snap["diagnosis"];
 const history = ref(shallowReactive<LogRow[]>([]));
+const overrideAllLogs = ref(false);
+const effectiveLevel = computed(() =>
+  overrideAllLogs.value ? "all" : prefs.value!.level,
+);
+const levelShortLabel = computed(() =>
+  prefs.value!.level === "error" ? "仅错误" : "警告+错误",
+);
+const levelDescription = computed(() =>
+  prefs.value!.level === "error" ? "错误日志" : "警告和错误日志",
+);
 function matchesLevel(row: LogRow) {
-  return prefs.value!.level === "all" || row.level === "red" ||
-    (prefs.value!.level === "warn" && row.level === "orange");
+  return (
+    effectiveLevel.value === "all" ||
+    row.level === "red" ||
+    (effectiveLevel.value === "warn" && row.level === "orange")
+  );
 }
 function resetRows(rows: LogRow[]) {
   history.value = shallowReactive(rows);
-  lines.value = shallowReactive(prefs.value!.level === "all" ? rows : rows.filter(matchesLevel));
+  lines.value = shallowReactive(
+    effectiveLevel.value === "all" ? rows : rows.filter(matchesLevel),
+  );
+}
+function toggleAllLogsOverride() {
+  overrideAllLogs.value = !overrideAllLogs.value;
+  restoreFilter(true);
 }
 let nextRowId = 1,
   logEpoch: number | undefined,
@@ -106,7 +127,7 @@ const aliases = ref<Record<string, string>>(
 );
 const label = (p: string) =>
   aliases.value[p] || (isAbsPath(p) ? baseName(p) : p);
-const project = ref(localStorage.project || "河北省大众拍卖平台升级项目"),
+const project = ref(localStorage.project || ""),
   current = ref(""),
   query = ref("");
 const diagnosisOpen = ref(false);
@@ -118,18 +139,25 @@ watch(diagnosisKey, () => {
 });
 const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
 const busy = ref(new Set<string>()),
+  externalBusy = ref(new Set<string>()),
+  clearing = ref(false),
+  confirmClear = ref(false),
   loading = ref(false),
   warning = ref(""),
   logWarning = ref(""),
   large = ref(false),
   editing = ref(false),
   draft = ref("");
+let clearConfirmTimer: number | undefined;
+function resetClearConfirm() {
+  confirmClear.value = false;
+  if (clearConfirmTimer !== undefined) {
+    clearTimeout(clearConfirmTimer);
+    clearConfirmTimer = undefined;
+  }
+}
 const list = computed(() =>
-  modules.value
-    .filter((m) => group(m) === project.value)
-    .sort(
-      (a, b) => Number(/frame/i.test(name(b))) - Number(/frame/i.test(name(a))),
-    ),
+  modules.value.filter((m) => group(m) === project.value),
 );
 const projects = computed(() => [...new Set(modules.value.map(group))]);
 const autoBuildDeps = computed(() => prefs.value?.autoBuildDeps ?? true);
@@ -195,6 +223,7 @@ function rename() {
 }
 function resetLogHistory() {
   closeFind();
+  resetClearConfirm();
   logWarning.value = "";
   if (menu.value?.kind === "log") menu.value = undefined;
   resetCopied();
@@ -392,8 +421,19 @@ function copyFromMenu(text?: string) {
 }
 function clearLog(id: string) {
   menu.value = undefined;
-  if (id === current.value) void run("clear", id);
+  if (id === current.value) void clearLogs(id);
 }
+function requestToolbarClear() {
+  if (clearing.value || busy.value.has(current.value) || (!history.value.length && !diagnosis.value)) return;
+  if (!history.value.length || confirmClear.value) {
+    resetClearConfirm();
+    void clearLogs(current.value);
+    return;
+  }
+  confirmClear.value = true;
+  clearConfirmTimer = window.setTimeout(resetClearConfirm, 3500);
+}
+onUnmounted(resetClearConfirm);
 function showDialog(mode: "add" | "edit" | "remove") {
   dialog.value = { mode, key: menu.value?.key || "" };
   menu.value = undefined;
@@ -448,7 +488,10 @@ async function saved(id: string, name: string) {
     rename();
   }
 }
-window.addEventListener("blur", () => (menu.value = undefined));
+window.addEventListener("blur", () => {
+  menu.value = undefined;
+  resetClearConfirm();
+});
 window.addEventListener("resize", () => (menu.value = undefined));
 // 按块测量换行后的实际高度，避免为每一行维护布局信息。
 const blockSize = 64;
@@ -517,7 +560,13 @@ function centerDiagnosis(el: Element | null) {
   centerPending = false;
   void nextTick(() => el.scrollIntoView({ block: "center" }));
 }
-watch(() => prefs.value!.level, () => restoreFilter(true));
+watch(
+  () => prefs.value!.level,
+  () => {
+    overrideAllLogs.value = false;
+    restoreFilter(true);
+  },
+);
 watch(() => [prefs.value!.wrap, prefs.value!.fontSize], () => {
   viewport.value.measure();
   if (log.value && follow.value && !term.value)
@@ -534,7 +583,7 @@ window.addEventListener("keydown", (e) => {
   if (dialog.value || !current.value) return;
   if ((isMac ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
-    openFind();
+    if (history.value.length || searching.value) openFind();
   }
   if (e.key === "Escape" && searching.value) closeFind();
 });
@@ -600,7 +649,9 @@ async function poll() {
       if (!s.lines.length) return;
       const rows = s.lines.map(toLogRow);
       if (history.value !== lines.value) history.value.push(...rows);
-      lines.value.push(...(prefs.value!.level === "all" ? rows : rows.filter(matchesLevel)));
+      lines.value.push(
+        ...(effectiveLevel.value === "all" ? rows : rows.filter(matchesLevel)),
+      );
     } else {
       resetRows(s.lines.map(toLogRow));
     }
@@ -626,15 +677,66 @@ async function poll() {
     if (pending === ticket) pending = 0;
   }
 }
-async function run(op: string, id = current.value, buildDeps?: boolean) {
-  if (busy.value.has(id)) return;
-  busy.value.add(id);
+async function openExternal(
+  op: "idea" | "folder" | "browser",
+  id = current.value,
+) {
+  if (!id) return;
+  const key = `${op}:${id}`;
+  if (externalBusy.value.has(key)) return;
+  if (op === "browser" && !canOpenBrowser(states.value[id], urls.value[id], busy.value.has(id))) {
+    return;
+  }
+  externalBusy.value.add(key);
   warning.value = "";
-  select(id);
-  // 操作只随选择切换失效，普通快照不会取消同一模块的操作反馈。
+  const ticket = selection;
+  const isCurrent = id === current.value;
+  try {
+    await invoke("action", { op, id });
+  } catch (e) {
+    if (!isCurrent) warning.value = `${baseName(id)}：${String(e)}`;
+    else if (ticket === selection) warning.value = String(e);
+  } finally {
+    externalBusy.value.delete(key);
+  }
+}
+async function clearLogs(id = current.value) {
+  if (!id || clearing.value || busy.value.has(id) || (!history.value.length && !diagnosis.value))
+    return;
+  clearing.value = true;
+  resetClearConfirm();
+  warning.value = "";
   const ticket = selection;
   ++request;
   pending = 0;
+  try {
+    await invoke("action", { op: "clear", id, instance: instances.value[id] });
+    if (ticket === selection && id === current.value) {
+      resetLogView();
+    }
+  } catch (e) {
+    if (ticket === selection) warning.value = String(e);
+  } finally {
+    clearing.value = false;
+    if (id === current.value) await poll();
+  }
+}
+async function run(
+  op: "start" | "stop" | "restart",
+  id = current.value,
+  buildDeps?: boolean,
+) {
+  if (!id || busy.value.has(id)) return;
+  busy.value.add(id);
+  warning.value = "";
+  if (op !== "stop") select(id);
+  const isCurrent = id === current.value;
+  // 操作只随选择切换失效，普通快照不会取消同一模块的操作反馈。
+  const ticket = selection;
+  if (isCurrent) {
+    ++request;
+    pending = 0;
+  }
   try {
     await invoke(
       "action",
@@ -642,14 +744,15 @@ async function run(op: string, id = current.value, buildDeps?: boolean) {
         ? { op, id, instance: instances.value[id] }
         : { op, id, instance: instances.value[id], buildDeps },
     );
-    if (ticket === selection && ["clear", "start", "restart"].includes(op)) {
+    if (ticket === selection && (op === "start" || op === "restart")) {
       resetLogView();
     }
   } catch (e) {
-    if (ticket === selection) warning.value = String(e);
+    if (!isCurrent) warning.value = `${baseName(id)}：${String(e)}`;
+    else if (ticket === selection) warning.value = String(e);
   } finally {
     busy.value.delete(id);
-    if (id === current.value) await poll();
+    await poll();
   }
 }
 window.addEventListener("check-update", () => void updates.value?.check(true));
@@ -695,7 +798,7 @@ setInterval(() => {
   <div
     class="shell"
     :data-theme="theme"
-    @pointerdown="menu = undefined"
+    @pointerdown="menu = undefined; resetClearConfirm()"
     @wheel="menu = undefined"
   >
     <RunningDialog
@@ -707,7 +810,7 @@ setInterval(() => {
       :urls="urls"
       :busy="busy"
       :now="now"
-      :label-of="label"
+      :label-of="sidebarLabel"
       @close="showRunning = false"
       @inspect="inspectRunning"
       @refresh="void poll()"
@@ -744,7 +847,7 @@ setInterval(() => {
         <button :disabled="!history.length" @click="copyFromMenu()">
           <Copy />复制全部日志
         </button>
-        <button :disabled="busy.has(menu.key)" @click="clearLog(menu.key)">
+        <button :disabled="clearing || busy.has(menu.key) || (!history.length && !diagnosis)" @click="clearLog(menu.key)">
           <Trash2 />清屏
         </button>
       </template>
@@ -807,8 +910,9 @@ setInterval(() => {
         <button
           class="running-btn"
           :class="{ active: running.length > 0 }"
-          title="查看运行中服务总览"
-          @click="showRunning = true"
+          :disabled="!running.length"
+          :title="running.length ? '查看运行中服务总览' : '当前没有运行中的服务'"
+          @click="running.length && (showRunning = true)"
         >
           <Activity />{{ running.length }} 个活动进程
         </button>
@@ -879,7 +983,8 @@ setInterval(() => {
             <button
               class="idea"
               title="在 IntelliJ IDEA 中打开"
-              @click="run('idea')"
+              :disabled="externalBusy.has('idea:' + current)"
+              @click="openExternal('idea')"
             >
               <CodeXml /> 打开 IDEA
             </button>
@@ -914,11 +1019,8 @@ setInterval(() => {
             @click="select(m.id)"
             :title="m.id"
           >
-            <div
-              class="icon"
-              :class="{ violet: !name(m).toLowerCase().includes('frame') }"
-            >
-              <PanelTop v-if="/frame/i.test(name(m))" /><ShoppingBag v-else />
+            <div class="icon">
+              <PanelTop />
             </div>
             <div class="desc">
               <b>{{ name(m) }}</b>
@@ -935,16 +1037,20 @@ setInterval(() => {
                   class="timing"
                   >· {{ formatModuleTiming(states[m.id], timings[m.id], now) }}</small
                 >
-                <code>{{ m.port ? ":" + m.port : "端口待 Maven 确定" }}</code>
+                <code>{{ formatPort(m.port) }}</code>
               </div>
             </div>
-            <button :title="revealLabel" @click="run('folder', m.id)">
+            <button
+              :title="revealLabel"
+              :disabled="externalBusy.has('folder:' + m.id)"
+              @click.stop="openExternal('folder', m.id)"
+            >
               <FolderOpen />
             </button>
             <button
               title="打开浏览器"
-              :disabled="states[m.id] !== '运行中'"
-              @click="run('browser', m.id)"
+              :disabled="!canOpenBrowser(states[m.id], urls[m.id], busy.has(m.id) || externalBusy.has('browser:' + m.id))"
+              @click.stop="openExternal('browser', m.id)"
             >
               <Globe />
             </button>
@@ -963,7 +1069,7 @@ setInterval(() => {
               v-if="active(m.id)"
               title="重启"
               :disabled="busy.has(m.id) || states[m.id] === '处理中'"
-              @click="run('restart', m.id)"
+              @click.stop="run('restart', m.id)"
             >
               <RotateCw />
             </button>
@@ -971,7 +1077,7 @@ setInterval(() => {
               class="primary"
               :class="{ stop: active(m.id) }"
               :disabled="busy.has(m.id) || states[m.id] === '处理中'"
-              @click="run(active(m.id) ? 'stop' : 'start', m.id)"
+              @click.stop="run(active(m.id) ? 'stop' : 'start', m.id)"
             >
               <Square v-if="active(m.id)" fill="currentColor" /><Play
                 v-else
@@ -988,9 +1094,18 @@ setInterval(() => {
               @change="select(($event.target as HTMLSelectElement).value)"
             >
               <option v-for="m in list" :key="m.id" :value="m.id">
-                {{ name(m) }} · {{ m.port }}
+                {{ formatModulePortOption(name(m), m.port) }}
               </option>
             </select>
+            <button
+              v-if="prefs!.level !== 'all'"
+              class="filter-pill"
+              :class="{ blue: overrideAllLogs }"
+              :title="overrideAllLogs ? `点击恢复「${levelShortLabel}」筛选` : `当前筛选：${levelShortLabel}，点击临时显示全部日志`"
+              @click="toggleAllLogsOverride"
+            >
+              {{ overrideAllLogs ? "已显示全部" : levelShortLabel }}
+            </button>
             <button
               title="启动诊断"
               :aria-expanded="diagnosisOpen"
@@ -1001,6 +1116,7 @@ setInterval(() => {
             </button>
             <button
               :title="`搜索日志 ${findShortcutLabel}`"
+              :disabled="!history.length && !searching"
               :class="{ blue: searching }"
               @click="openFind"
             >
@@ -1009,6 +1125,7 @@ setInterval(() => {
             <button
               :title="follow ? '暂停跟随' : '跟随最新日志'"
               :aria-pressed="!follow"
+              :disabled="!history.length && follow"
               :class="{ blue: !follow }"
               @click="toggleFollow"
             >
@@ -1022,9 +1139,18 @@ setInterval(() => {
             >
               <Check v-if="copied === 'log'" /><Copy v-else />
             </button>
-            <button title="清空日志" @click="run('clear')"><Trash2 /></button
-            ><button title="切换大小" @click="large = !large">
+            <button title="切换大小" @click="large = !large">
               <Minimize2 v-if="large" /><Maximize2 v-else />
+            </button>
+            <span class="tools-sep" aria-hidden="true" />
+            <button
+              :title="confirmClear ? '再次点击确认清空日志' : '清空日志'"
+              :disabled="clearing || busy.has(current) || (!history.length && !diagnosis)"
+              :class="{ 'confirm-clear': confirmClear }"
+              @pointerdown.stop
+              @click="requestToolbarClear"
+            >
+              <Trash2 />{{ confirmClear ? "确认？" : "" }}
             </button>
           </div>
           <LaunchDiagnosis
@@ -1038,7 +1164,7 @@ setInterval(() => {
             @locate="locateDiagnosis"
             :copied="copied === 'diagnosis'"
             @copy="copyLog($event, 'diagnosis')"
-            @idea="run('idea')"
+            @idea="openExternal('idea')"
             @environment="dialog = { mode: 'edit', key: project }"
             @retry="(build) => run(active(current) ? 'restart' : 'start', current, build)"
           />
@@ -1074,7 +1200,16 @@ setInterval(() => {
             @contextmenu.prevent="context($event, 'log')"
           >
             <div v-if="!lines.length" class="empty">
-              <Terminal />{{ history.length ? "没有符合筛选条件的日志" : "等待应用输出" }}
+              <template v-if="history.length">
+                <Terminal />
+                <span>当前仅显示{{ levelDescription }}，没有符合筛选条件的日志（已隐藏 {{ history.length }} 行）</span>
+                <button class="empty-action" @click="toggleAllLogsOverride">
+                  临时显示全部
+                </button>
+              </template>
+              <template v-else>
+                <Terminal />等待应用输出
+              </template>
             </div>
             <div v-else :style="spacers">
               <div

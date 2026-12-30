@@ -55,6 +55,10 @@ async function windowFor(t, scenario) {
         { id: "/Users/alice/work/demo/web", project: "/Users/alice/work/demo", editable: true, port: 9082 },
       );
     }
+    if (s === "browser-url-and-port" || s === "quick-browser-no-url") {
+      items[0].port = null;
+      items[1].port = 9081;
+    }
     const warnings = s.startsWith("diagnostics") ? [{
       key: { path: "/demo/旧目录：web", kind: "缺少 POM" },
       detail: "检查目录", ignored: false,
@@ -81,9 +85,10 @@ async function windowFor(t, scenario) {
             throw "无法读取 /demo/settings.json，原文件已保留：JSON 语法错误";
           }
           const custom = s === "diagnosis" ? { level: "error" } : s === "preferences" ? { autoUpdate: false, level: "error", fontSize: 18, wrap: false, highlight: false }
+            : s === "empty-and-filter-override" ? { level: "error" }
             : s === "manual-build-deps" ? { autoBuildDeps: false }
             : s === "quick-pref-residual" ? { scope: "running", runningAction: "logs", hideSuccess: false, clearQuery: false }
-            : (s === "quick-browser-starting" || s === "quick-browser-building") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
+            : (s === "quick-browser-starting" || s === "quick-browser-building" || s === "quick-browser-no-url") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
             : s === "quick-sorted" ? { sort: "name" } : {};
           return [{ ...defaults, ...custom, ...window.saved }, false, true];
         }
@@ -149,7 +154,7 @@ async function windowFor(t, scenario) {
             if (!opens++) throw new Error("列表失败");
             return items;
           }
-          if (s === "quick-pref-residual" || s === "quick-browser-starting" || s === "quick-browser-building") return items;
+          if (s === "quick-pref-residual" || s === "quick-browser-starting" || s === "quick-browser-building" || s === "quick-browser-no-url") return items;
           if (++opens === 2) await new Promise((r) => (window.finish = r));
           return opens === 1 ? items : items.slice(1);
         }
@@ -199,18 +204,25 @@ async function windowFor(t, scenario) {
               log_more: !paused && end === 512, log_epoch: show ? 8 : 9, log_reset: !start, log_end: end,
             };
           }
-          if (s === "running-overview") {
+  if (s === "running-overview" || s === "running-single") {
+            const single = s === "running-single";
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
               states: allStopped
                 ? { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" }
-                : { "Demo/Frame": "运行中", "Demo/Bidder": "构建中" },
-              instances: allStopped ? {} : { "Demo/Frame": 10, "Demo/Bidder": 11 },
+                : single
+                  ? { "Demo/Frame": "运行中", "Demo/Bidder": "已停止" }
+                  : { "Demo/Frame": "运行中", "Demo/Bidder": "构建中" },
+              instances: allStopped
+                ? {}
+                : single
+                  ? { "Demo/Frame": 10 }
+                  : { "Demo/Frame": 10, "Demo/Bidder": 11 },
               timings: allStopped
                 ? {}
                 : {
                     "Demo/Frame": { startedAt: Date.now() - 45000, readyMs: 24000 },
-                    "Demo/Bidder": { startedAt: Date.now() - 12000, readyMs: null },
+                    ...(single ? {} : { "Demo/Bidder": { startedAt: Date.now() - 12000, readyMs: null } }),
                   },
               urls: allStopped ? {} : { "Demo/Frame": "http://localhost:9080/frame/" },
               lines: ["运行日志"],
@@ -291,6 +303,32 @@ async function windowFor(t, scenario) {
                 "Demo/Bidder": "已停止",
               },
               lines: [],
+            };
+          }
+          if (s === "browser-url-and-port" || s === "quick-browser-no-url") {
+            return {
+              ports: { "Demo/Frame": null, "Demo/Bidder": 9081 },
+              instances: { "Demo/Frame": 1 },
+              states: { "Demo/Frame": "运行中", "Demo/Bidder": "已停止" },
+              urls: window.hasUrl ? { "Demo/Frame": "http://localhost:19080/frame/" } : {},
+              lines: ["INFO 启动完成"],
+            };
+          }
+          if (s === "non-blocking-actions") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              instances: { "Demo/Frame": 10, "Demo/Bidder": 11 },
+              states: { "Demo/Frame": "运行中", "Demo/Bidder": "运行中" },
+              urls: { "Demo/Frame": "http://localhost:9080/", "Demo/Bidder": "http://localhost:9081/" },
+              lines: a.id === "Demo/Frame" ? ["Frame 正在排查的日志"] : ["Bidder 日志"],
+            };
+          }
+          if (s === "empty-and-filter-override") {
+            return {
+              ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
+              instances: {},
+              states: { "Demo/Frame": "已停止", "Demo/Bidder": "已停止" },
+              lines: a.id === "Demo/Frame" ? [] : ["INFO 普通信息 1", "INFO 普通信息 2"],
             };
           }
           if (s === "preferences") return {
@@ -439,6 +477,22 @@ async function windowFor(t, scenario) {
           return new Promise((_, reject) => {
             window.fail = () => reject("端口冲突");
           });
+        if (cmd === "action" && s === "non-blocking-actions" && ["folder", "idea"].includes(a.op)) {
+          window.calls.push([cmd, a]);
+          return new Promise((resolve) => {
+            window.finishExternal = resolve;
+          });
+        }
+        if (cmd === "action" && s === "non-blocking-actions" && a.op === "stop" && window.failStop) {
+          window.calls.push([cmd, a]);
+          throw new Error("停止进程组超时");
+        }
+        if (cmd === "action" && s === "non-blocking-actions" && a.op === "restart" && window.holdRestart) {
+          window.calls.push([cmd, a]);
+          return new Promise((resolve) => {
+            window.finishRestart = resolve;
+          });
+        }
         if (cmd === "action" || cmd === "set_tools")
           window.calls.push([cmd, a]);
       },
@@ -890,10 +944,14 @@ test("日志支持工具栏和右键复制全部或选中内容，暂停图标�
     { text: "历史日志行" },
   ]);
 
-  // 清屏后日志为空，工具栏复制按钮禁用
+  // 清屏需二次确认，首次点击仅进入确认态，不清空日志；二次点击后清空并禁用空日志工具栏按钮
   await p.getByTitle("清空日志").click();
+  await p.getByTitle("再次点击确认清空日志").waitFor();
+  assert.equal(await output.getByText("历史日志行 80").count(), 1);
+  await p.getByTitle("再次点击确认清空日志").click();
   await output.getByText("等待应用输出").waitFor();
   assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+  assert.equal(await p.getByTitle("清空日志").isDisabled(), true);
 });
 
 test("清屏成功后即使快照失败也不能搜索或复制旧日志", async t => {
@@ -903,6 +961,7 @@ test("清屏成功后即使快照失败也不能搜索或复制旧日志", async
   await p.getByPlaceholder("搜索日志").fill("历史日志行");
   await p.evaluate(() => window.failAfterClear = true);
   await p.getByTitle("清空日志").click();
+  await p.getByTitle("再次点击确认清空日志").click();
   await p.getByText(/清屏后快照失败/).waitFor();
   assert.equal(await p.getByPlaceholder("搜索日志").count(), 0);
   assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
@@ -1004,6 +1063,11 @@ test("快捷键冲突保留草稿，恢复默认后取消不再写入", async (t
   await p.getByRole("button",{name:"通用"}).click();
   await p.getByText("保存").click();
   assert.equal(await p.getByRole("alert").innerText(), "快捷键不可用");
+  await p.getByRole("button",{name:"快捷启动"}).click();
+  await p.getByLabel("全局唤起快捷键").focus();
+  await p.getByLabel("全局唤起快捷键").blur();
+  assert.equal(await p.getByRole("alert").innerText(), "快捷键不可用");
+  await p.getByRole("button",{name:"通用"}).click();
   assert.ok(await p.getByLabel("启动时隐藏主窗口").isChecked());
   await p.getByText("恢复默认").click();
   assert.equal(await p.getByLabel("启动时隐藏主窗口").isChecked(), false);
@@ -1172,10 +1236,26 @@ test("运行中服务总览展示耗时、构建中样式、弹窗内报单条�
   await dlg.getByTitle("重启").first().click();
   await dlg.getByText(/端口 9080 已被占用：java \(PID 12345\)/).waitFor();
   await dlg.getByRole("button", { name: "全部停止" }).click();
+  await dlg.getByRole("button", { name: "确认停止全部 2 个服务？" }).waitFor();
+  await dlg.getByRole("button", { name: "取消", exact: true }).click();
+  await dlg.getByRole("button", { name: "全部停止", exact: true }).waitFor();
+  assert.equal(
+    (await p.evaluate(() => window.calls)).some(([cmd]) => cmd === "stop_all"),
+    false,
+  );
+  await dlg.getByRole("button", { name: "全部停止" }).click();
+  await dlg.getByRole("button", { name: "确认停止全部 2 个服务？" }).click();
   await dlg.getByText("已停止 2 个服务").waitFor();
   const calls = await p.evaluate(() => window.calls);
   assert.ok(calls.some(([cmd]) => cmd === "stop_all"));
   await dlg.getByText("当前没有运行中的服务").waitFor();
+
+  const single = await windowFor(t, "running-single");
+  await single.getByRole("button", { name: "1 个活动进程" }).click();
+  const singleDlg = single.locator('dialog[aria-label="运行中服务总览"]');
+  await singleDlg.getByRole("button", { name: "全部停止", exact: true }).click();
+  await singleDlg.getByText("已停止 2 个服务").waitFor();
+  assert.ok((await single.evaluate(() => window.calls)).some(([cmd]) => cmd === "stop_all"));
 });
 
 test("设置中心支持选择全局默认 JDK/Maven 并随配置保存", async (t) => {
@@ -1488,6 +1568,7 @@ test("日志工具栏常驻诊断入口，可折叠报告、查看空状态并�
   await details.waitFor();
   await hint.waitFor({ state: "detached" });
   await p.locator('button[title="清空日志"]').click();
+  await p.locator('button[title="再次点击确认清空日志"]').click();
   await details.waitFor({ state: "detached" });
   await button.click();
   await hint.waitFor();
@@ -1502,6 +1583,7 @@ test("切换模块和清屏移除旧诊断", async (t) => {
   await p.locator(".tools select").selectOption("Demo/Frame");
   await card.waitFor();
   await p.locator('button[title="清空日志"]').click();
+  await p.locator('button[title="再次点击确认清空日志"]').click();
   await card.waitFor({state: "detached"});
 });
 
@@ -1515,6 +1597,7 @@ test("清屏成功后快照失败会清除旧诊断、定位和复制入口", as
   await p.getByPlaceholder("搜索日志").fill("目标属性");
   await p.evaluate(() => window.failAfterClear = true);
   await p.locator('button[title="清空日志"]').click();
+  await p.locator('button[title="再次点击确认清空日志"]').click();
   await p.getByText(/清屏后快照失败/).waitFor();
   assert.equal(await card.count(), 0);
   assert.equal(await p.locator(".diagnostic-line").count(), 0);
@@ -1637,4 +1720,130 @@ test("跨页定位期间切换日志级别，补页完成后保留新筛选", as
   await p.waitForFunction(n => window.seq > n, before);
   assert.equal(await p.locator(".diagnostic-line").count(), 0);
   await p.getByText("没有符合筛选条件的日志").waitFor();
+});
+
+test("快捷键录错后再录有效组合会立即清除报错且忽略 AltGraph/IME/repeat 噪声", async (t) => {
+  const p = await windowFor(t, "settings-edit");
+  await p.getByRole("button", { name: "快捷启动" }).click();
+  const input = p.getByLabel("全局唤起快捷键");
+  await input.focus();
+  await input.press("k");
+  await p.getByRole("alert").filter({ hasText: /请按下 Ctrl/ }).waitFor();
+  await input.press("Control+Alt+K");
+  assert.equal(await p.getByRole("alert").count(), 0);
+  await input.evaluate((el) => {
+    for (const init of [
+      { key: "AltGraph", code: "AltRight" },
+      { key: "OS", code: "OSLeft" },
+      { key: "Process", code: "" },
+      { key: "k", code: "KeyK", repeat: true },
+    ]) {
+      el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    }
+  });
+  assert.equal(await p.getByRole("alert").count(), 0);
+  await input.press("k");
+  await p.getByRole("alert").waitFor();
+  await input.blur();
+  assert.equal(await p.getByRole("alert").count(), 0);
+});
+
+test("打开目录、IDEA、浏览器和停止其他模块不污染处理中状态也不切走当前日志", async (t) => {
+  const p = await windowFor(t, "non-blocking-actions");
+  await p.locator(".output").getByText("Frame 正在排查的日志").waitFor();
+  const firstCard = p.locator("article").first();
+  const secondCard = p.locator("article").nth(1);
+
+  await secondCard.getByTitle(revealText).click();
+  assert.equal(await p.locator(".tools select").inputValue(), "Demo/Frame");
+  assert.equal(await secondCard.locator(".primary").innerText(), "停止");
+  assert.equal(await secondCard.locator(".primary").isDisabled(), false);
+  await p.evaluate(() => window.finishExternal());
+
+  await p.getByRole("button", { name: "打开 IDEA" }).click();
+  assert.equal(await firstCard.locator(".primary").innerText(), "停止");
+  assert.equal(await firstCard.locator(".primary").isDisabled(), false);
+  await p.evaluate(() => window.finishExternal());
+
+  await secondCard.getByTitle("打开浏览器").click();
+  await secondCard.locator(".primary").click();
+  assert.equal(await p.locator(".tools select").inputValue(), "Demo/Frame");
+  await p.locator(".output").getByText("Frame 正在排查的日志").waitFor();
+
+  await p.evaluate(() => { window.failStop = true; });
+  await secondCard.locator(".primary").click();
+  await p.locator(".warn").filter({ hasText: "Bidder：Error: 停止进程组超时" }).waitFor();
+  assert.equal(await p.locator(".tools select").inputValue(), "Demo/Frame");
+
+  // 当前模块处于进程处理态时禁用工具栏清空和右键清屏
+  await p.evaluate(() => { window.holdRestart = true; });
+  await firstCard.getByTitle("重启", { exact: true }).click();
+  assert.equal(await p.getByTitle("清空日志").isDisabled(), true);
+  await p.locator(".output").click({ button: "right" });
+  assert.equal(await p.getByRole("button", { name: "清屏", exact: true }).isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await p.evaluate(() => window.finishRestart());
+
+  assert.deepEqual(
+    await p.evaluate(() => window.calls.map(([, a]) => [a.op, a.id])),
+    [
+      ["folder", "Demo/Bidder"],
+      ["idea", "Demo/Frame"],
+      ["browser", "Demo/Bidder"],
+      ["stop", "Demo/Bidder"],
+      ["stop", "Demo/Bidder"],
+      ["restart", "Demo/Frame"],
+    ],
+  );
+});
+
+test("运行中未识别 URL 时多窗口统一禁用或拦截打开网页，动态端口统一显示端口待定", async (t) => {
+  const p = await windowFor(t, "browser-url-and-port");
+  const card = p.locator("article").first();
+  await card.locator("code").filter({ hasText: "端口待定" }).waitFor();
+  assert.equal(
+    await p.locator(".tools select option").first().textContent(),
+    "Frame · 端口待定",
+  );
+  assert.equal(await card.getByTitle("打开浏览器").isDisabled(), true);
+
+  await p.evaluate(() => { window.hasUrl = true; });
+  await p.waitForFunction(() => !document.querySelector('article button[title="打开浏览器"]')?.disabled);
+
+  const q = await windowFor(t, "quick-browser-no-url");
+  await q.locator(".matches small").filter({ hasText: "端口待定" }).waitFor();
+  await q.locator("input").press("Enter");
+  assert.equal(await q.locator("footer.red").innerText(), "服务尚未就绪，暂无法打开网页");
+  assert.deepEqual(await q.evaluate(() => window.calls), []);
+});
+
+test("空态按钮禁用、移除购物袋图标，日志筛选空态支持临时显示全部并收回", async (t) => {
+  const p = await windowFor(t, "empty-and-filter-override");
+  await p.setViewportSize({ width: 900, height: 650 });
+  await p.locator(".output").getByText("等待应用输出").waitFor();
+  assert.equal(await p.locator("svg.lucide-shopping-bag").count(), 0);
+  assert.equal(await p.getByRole("button", { name: "0 个活动进程" }).isDisabled(), true);
+  assert.equal(await p.locator('[title^="搜索日志"]').isDisabled(), true);
+  assert.equal(await p.getByTitle("暂停跟随").isDisabled(), true);
+  assert.equal(await p.getByTitle("复制全部日志").isDisabled(), true);
+  assert.equal(await p.getByTitle("清空日志").isDisabled(), true);
+  await p.keyboard.press(process.platform === "darwin" ? "Meta+f" : "Control+f");
+  assert.equal(await p.getByPlaceholder("搜索日志").count(), 0);
+
+  await p.locator("article").nth(1).click();
+  await p.locator(".output").getByText(/当前仅显示错误日志.*已隐藏 2 行/).waitFor();
+  await p.getByRole("button", { name: "临时显示全部" }).click();
+  await p.locator(".output").getByText("INFO 普通信息 1").waitFor();
+  await p.getByTitle("清空日志").click();
+  await p.getByTitle("再次点击确认清空日志").waitFor();
+  // 最小验收尺寸 900×650 下，筛选胶囊与展开的二次确认按钮不得横向溢出
+  assert.equal(
+    await p.locator(".tools").evaluate((el) => el.scrollWidth <= el.clientWidth),
+    true,
+  );
+  // 点击主界面其他区域自动复位二次确认
+  await p.locator(".output").click();
+  await p.getByTitle("清空日志").waitFor();
+  await p.getByRole("button", { name: "已显示全部" }).click();
+  await p.locator(".output").getByText(/没有符合筛选条件的日志/).waitFor();
 });

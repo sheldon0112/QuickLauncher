@@ -50,7 +50,8 @@ git diff --cached --check
 | 桌面 | `overlapping_starts_ignore_scan_port`、`restart_reserves_live_and_target_ports` | A 的端口改动后 B 可使用旧扫描端口，重启时仍保护旧实例与预留目标 |
 | 桌面 | `residual_group_logs_once`、`query_failure_is_not_startup_failure` | 组长先退出、状态查询失败、重复轮询诊断去重、原实例可停止 |
 | 桌面 | `incremental_snapshot_retains_initial_lines_and_handles_clear`、`pump_micro_batch_detects_signals_and_retains_all_lines`、`copy_text_writes_multiline_utf8` | 单周期保留超过 600 行的全部初始与增量日志、每页最多 2048 行，log_end 指向已返回页尾，log_more 表示仍需补拉。includeLogs 为 false 时仅返回状态，避免暂停期间反复传输累积日志。验证清屏重置 epoch，以及多行 UTF-8 日志剪贴板写入 |
-| Vue | `tests/windows.mjs` | 延迟工具响应、重新唤起快捷窗口、A → B → A 的旧日志、状态和错误，重新扫描保留当前启动错误，切换模块后忽略旧操作错误。双窗口端口同步、快捷窗口加载恢复、保留操作失败、停止残留实例。侧栏分组独立折叠和搜索恢复，右键取消清屏及按模块清屏。十万行分页时检查 DOM 数量、跨页命中的实际位置及复制顺序，暂停后模拟 300 次状态轮询并验证游标不变，切换模块时丢弃旧尾页。超过 600 行保留初始日志、工具栏与右键复制全部/选中日志及失败反馈、暂停与恢复跟随图标切换。扫描管理单条及批量操作、恢复入口与写入失败 |
+| 桌面 | `tools_change_does_not_cancel_catalog_scan`、`resolve_module_browser_url_enforces_ready_url_and_not_busy`、`tray_labels_disambiguate_projects_and_submodules` | 修改项目工具链仅推进配置版本号而不取消进行中的后台扫描；打开浏览器共享校验统一拦截处理中、构建中、未就绪及无 URL；托盘运行中服务名称带项目名并对同名外部目录与同项目同名子模块消歧，通知正文截断首行 |
+| Vue | `tests/windows.mjs` | 延迟工具响应、重新唤起快捷窗口、A → B → A 的旧日志、状态和错误，重新扫描保留当前启动错误，切换模块后忽略旧操作错误。双窗口端口同步、快捷窗口加载恢复、保留操作失败、停止残留实例。侧栏分组独立折叠和搜索恢复，右键取消清屏及按模块清屏，工具栏清空日志与运行中总览多服务「全部停止」两步防误触确认。十万行分页时检查 DOM 数量、跨页命中的实际位置及复制顺序，暂停后模拟 300 次状态轮询并验证游标不变，切换模块时丢弃旧尾页。超过 600 行保留初始日志、工具栏与右键复制全部/选中日志及失败反馈、暂停与恢复跟随图标切换。扫描管理单条及批量操作、恢复入口与写入失败。快捷键录制清除旧错与噪声键忽略、外部动作与停服不切日志不污染处理态、多窗口打开浏览器统一判定与「端口待定」一致文案、空态禁用与日志筛选一键临时显示全部 |
 | Vue | `tests/windows.mjs` 扫描设置与缓存场景 | 目录增删、停用、关闭自动扫描、手动刷新、刷新失败回退、双窗口选择保护 |
 
 测试名变更时同步更新。使用过滤参数时检查实际执行数量。桌面进程测试使用 macOS 自带工具和 Python 3。`npm run test:ui` 包含构建，使用本机 Chrome 和模拟 IPC，不验证原生快捷键和 WebKit。

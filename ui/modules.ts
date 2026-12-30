@@ -86,6 +86,24 @@ export function formatModuleTiming(
   return "";
 }
 
+export const UNKNOWN_PORT_LABEL = "端口待定";
+
+export function formatPort(port: number | null | undefined): string {
+  return port != null ? `:${port}` : UNKNOWN_PORT_LABEL;
+}
+
+export function formatModulePortOption(name: string, port: number | null | undefined): string {
+  return `${name} · ${port ?? UNKNOWN_PORT_LABEL}`;
+}
+
+export function canOpenBrowser(
+  status: string | undefined,
+  url: string | undefined,
+  isBusy = false,
+): boolean {
+  return !isBusy && status === "运行中" && Boolean(url);
+}
+
 export type ScanNotice = {
   key: { path: string; kind: string };
   detail: string | null;

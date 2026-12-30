@@ -1,9 +1,14 @@
-use crate::{Jobs, error, platform, preferences, process, projects};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
+use crate::{Jobs, error, preferences, process, projects};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
 
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -173,18 +178,146 @@ pub fn register(app: &AppHandle, shortcut: &str) -> crate::Result<()> {
 
 struct ActiveTrayItem {
     id: String,
-    short_name: String,
+    display_name: String,
     port: Option<u16>,
     status: String,
     busy: bool,
     has_url: bool,
 }
 
+fn path_segments(raw: &str) -> Vec<&str> {
+    raw.split(['/', '\\']).filter(|s| !s.is_empty()).collect()
+}
+
+fn is_abs_display(raw: &str) -> bool {
+    Path::new(raw).is_absolute()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || (raw.len() >= 3
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.as_bytes()[1] == b':'
+            && matches!(raw.as_bytes()[2], b'/' | b'\\'))
+}
+
+fn project_base_name<'a>(project: &'a str, segs: &[&'a str]) -> &'a str {
+    if is_abs_display(project) {
+        segs.last().copied().unwrap_or(project)
+    } else {
+        project
+    }
+}
+
+fn format_tray_labels(items: &[(String, String)]) -> HashMap<String, String> {
+    let mut base_projects: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut module_names: HashMap<(&str, &str), usize> = HashMap::new();
+    let parsed: Vec<(&str, &str, Vec<&str>, &str)> = items
+        .iter()
+        .map(|(id, project)| {
+            let segs = path_segments(project);
+            let p_base = project_base_name(project, &segs);
+            let m_base = path_segments(id).last().copied().unwrap_or(id.as_str());
+            base_projects
+                .entry(p_base)
+                .or_default()
+                .insert(project.as_str());
+            *module_names.entry((project.as_str(), m_base)).or_insert(0) += 1;
+            (id.as_str(), project.as_str(), segs, m_base)
+        })
+        .collect();
+
+    parsed
+        .into_iter()
+        .map(|(id, project, segs, m_base)| {
+            let p_base = project_base_name(project, &segs);
+            let p_label = if is_abs_display(project)
+                && base_projects.get(p_base).is_some_and(|s| s.len() > 1)
+                && segs.len() >= 2
+            {
+                format!("{p_base} · {}", segs[segs.len() - 2])
+            } else {
+                p_base.to_owned()
+            };
+            let display = if id == project {
+                p_label
+            } else {
+                let m_label = if module_names
+                    .get(&(project, m_base))
+                    .is_some_and(|&count| count > 1)
+                {
+                    id.strip_prefix(project)
+                        .map(|s| s.trim_start_matches(['/', '\\']))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.replace('\\', "/"))
+                        .unwrap_or_else(|| m_base.to_owned())
+                } else {
+                    m_base.to_owned()
+                };
+                format!("{p_label} · {m_label}")
+            };
+            (id.to_owned(), display)
+        })
+        .collect()
+}
+
+fn truncate_notice_body(detail: &str) -> String {
+    let first = detail.lines().next().unwrap_or(detail).trim();
+    const MAX_CHARS: usize = 200;
+    if first.chars().count() <= MAX_CHARS {
+        first.to_owned()
+    } else {
+        let mut s: String = first.chars().take(MAX_CHARS).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn notify_tray_error(app: &AppHandle, title: &str, detail: &str) {
+    eprintln!("{title}：{detail}");
+    let body = truncate_notice_body(detail);
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("托盘错误通知发送失败：{e}");
+    }
+}
+
+fn active_service_count(app: &AppHandle) -> usize {
+    let Some(jobs) = app.try_state::<Jobs>() else {
+        return 0;
+    };
+    let mut count = 0;
+    for j in jobs.lock().unwrap().values_mut() {
+        j.refresh();
+        if j.active() {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn tray_display_name(jobs: &Jobs, module_id: &str) -> String {
+    let pairs: Vec<(String, String)> = {
+        let entries = jobs.lock().unwrap();
+        entries
+            .iter()
+            .filter(|(id, j)| j.active() || id.as_str() == module_id)
+            .map(|(id, j)| (id.clone(), j.module.project.clone()))
+            .collect()
+    };
+    format_tray_labels(&pairs)
+        .remove(module_id)
+        .unwrap_or_else(|| {
+            path_segments(module_id)
+                .last()
+                .copied()
+                .unwrap_or(module_id)
+                .to_owned()
+        })
+}
+
 fn collect_active_items(app: &AppHandle) -> Vec<ActiveTrayItem> {
     let Some(jobs) = app.try_state::<Jobs>() else {
         return Vec::new();
     };
-    let mut list = Vec::new();
+    let mut raw = Vec::new();
     let entries = jobs.lock().unwrap();
     for (id, j) in entries.iter() {
         if !j.active() {
@@ -192,20 +325,34 @@ fn collect_active_items(app: &AppHandle) -> Vec<ActiveTrayItem> {
         }
         let out = j.output.lock().unwrap();
         let status = j.status_label(&out);
-        let short_name = id
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(id.as_str())
-            .to_owned();
-        list.push(ActiveTrayItem {
-            id: id.clone(),
-            short_name,
-            port: j.module.port,
-            status: status.into(),
-            busy: j.busy,
-            has_url: out.url.is_some() && out.ready,
-        });
+        raw.push((
+            id.clone(),
+            j.module.project.clone(),
+            j.module.port,
+            status.to_owned(),
+            j.busy,
+            !j.busy && out.url.is_some() && out.ready,
+        ));
     }
+    let pairs: Vec<(String, String)> = raw
+        .iter()
+        .map(|(id, project, ..)| (id.clone(), project.clone()))
+        .collect();
+    let labels = format_tray_labels(&pairs);
+    let mut list: Vec<ActiveTrayItem> = raw
+        .into_iter()
+        .map(|(id, _, port, status, busy, has_url)| {
+            let display_name = labels.get(&id).cloned().unwrap_or_else(|| id.clone());
+            ActiveTrayItem {
+                id,
+                display_name,
+                port,
+                status,
+                busy,
+                has_url,
+            }
+        })
+        .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     list
 }
@@ -233,8 +380,11 @@ fn build_tray_menu(
                 .build(app)?;
         builder = builder.item(&header);
         for item in active.iter().take(8) {
-            let port_text = item.port.map(|p| format!(" :{p}")).unwrap_or_default();
-            let label = format!("{}{} · {}", item.short_name, port_text, item.status);
+            let port_text = item
+                .port
+                .map(|p| format!(" :{p}"))
+                .unwrap_or_else(|| " · 端口待定".into());
+            let label = format!("{}{} · {}", item.display_name, port_text, item.status);
             let open_browser =
                 MenuItemBuilder::with_id(format!("svc:browser:{}", item.id), "打开浏览器")
                     .enabled(item.has_url)
@@ -261,7 +411,12 @@ fn build_tray_menu(
             .build(app)?;
             builder = builder.item(&more);
         }
-        builder = builder.text("stop_all", "停止全部服务");
+        let stop_all_title = if active.len() > 1 {
+            format!("停止全部 {} 个服务…", active.len())
+        } else {
+            "停止全部服务".into()
+        };
+        builder = builder.text("stop_all", stop_all_title);
     }
 
     builder
@@ -285,6 +440,8 @@ pub fn sync_tray(app: &AppHandle) {
     for item in &active {
         fp.push('|');
         fp.push_str(&item.id);
+        fp.push(':');
+        fp.push_str(&item.display_name);
         fp.push(':');
         fp.push_str(&item.status);
         fp.push(':');
@@ -311,13 +468,23 @@ pub fn sync_tray(app: &AppHandle) {
     *last = fp;
 }
 
+fn run_tray_stop_all(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let jobs = app.state::<Jobs>();
+        if let Err(e) = process::stop_all(&jobs) {
+            notify_tray_error(&app, "停止全部服务失败", &e);
+        }
+        sync_tray(&app);
+    });
+}
+
 fn handle_tray_menu(app: &AppHandle, id: &str) {
     match id {
         "settings" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = open_settings(app).await {
-                    eprintln!("{e}");
+                if let Err(e) = open_settings(app.clone()).await {
+                    notify_tray_error(&app, "无法打开设置", &e);
                 }
             });
         }
@@ -325,14 +492,30 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         "quick" => show(app, "quick"),
         "exit" => app.exit(0),
         "stop_all" => {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let jobs = app.state::<Jobs>();
-                if let Err(e) = process::stop_all(&jobs) {
-                    eprintln!("托盘停止全部服务失败：{e}");
-                }
-                sync_tray(&app);
-            });
+            static ASKING_STOP_ALL: AtomicBool = AtomicBool::new(false);
+            let count = active_service_count(app);
+            if count <= 1 {
+                run_tray_stop_all(app.clone());
+                return;
+            }
+            if ASKING_STOP_ALL.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let handle = app.clone();
+            app.dialog()
+                .message(format!("确定停止全部 {count} 个正在运行的服务吗？"))
+                .title("停止全部服务")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "全部停止".into(),
+                    "取消".into(),
+                ))
+                .show(move |yes| {
+                    ASKING_STOP_ALL.store(false, Ordering::Release);
+                    if yes {
+                        run_tray_stop_all(handle);
+                    }
+                });
         }
         rest if rest.starts_with("svc:") => {
             let mut parts = rest.splitn(3, ':');
@@ -347,18 +530,11 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
             tauri::async_runtime::spawn_blocking(move || {
                 let jobs = app.state::<Jobs>();
                 if op == "browser" {
-                    let url = {
-                        let entries = jobs.lock().unwrap();
-                        entries.get(&module_id).and_then(|j| {
-                            j.child
-                                .is_some()
-                                .then(|| j.output.lock().unwrap().url.clone())
-                                .flatten()
-                        })
-                    };
-                    if let Some(url) = url {
-                        let _ = platform::open_url(&url);
+                    if let Err(e) = crate::open_module_browser(&jobs, &module_id) {
+                        let display = tray_display_name(&jobs, &module_id);
+                        notify_tray_error(&app, "打开浏览器失败", &format!("{display}：{e}"));
                     }
+                    sync_tray(&app);
                     return;
                 }
                 if op == "stop" || op == "restart" {
@@ -366,8 +542,21 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                         let entries = jobs.lock().unwrap();
                         entries.get(&module_id).and_then(|j| j.instance)
                     };
-                    if let Err(e) = crate::run_job_action(&app, &module_id, &op, instance, None) {
-                        eprintln!("托盘执行 {op} ({module_id}) 失败：{e}");
+                    if let Err(e) = crate::run_job_action_with_notify(
+                        &app,
+                        &module_id,
+                        &op,
+                        instance,
+                        None,
+                        false,
+                    ) {
+                        let display = tray_display_name(&jobs, &module_id);
+                        let title = if op == "stop" {
+                            "停止服务失败"
+                        } else {
+                            "重启服务失败"
+                        };
+                        notify_tray_error(&app, title, &format!("{display}：{e}"));
                     }
                 }
             });
@@ -495,5 +684,31 @@ mod tests {
         assert!(app.get_webview_window("quick").is_some());
         assert!(app.get_webview_window("settings").is_none());
         assert_eq!(preferences::current(app.handle()), custom);
+    }
+
+    #[test]
+    fn tray_labels_disambiguate_projects_and_submodules() {
+        let labels = format_tray_labels(&[
+            ("Demo/admin/web".into(), "Demo".into()),
+            ("Demo/public/web".into(), "Demo".into()),
+            ("C:\\work\\Alpha\\app".into(), "C:\\work\\Alpha".into()),
+            ("C:\\other\\Alpha\\app".into(), "C:\\other\\Alpha".into()),
+            ("C:\\solo\\standalone".into(), "C:\\solo\\standalone".into()),
+            ("C:\\work\\web".into(), "C:\\work\\web".into()),
+            ("C:\\other\\web".into(), "C:\\other\\web".into()),
+        ]);
+        assert_eq!(labels["Demo/admin/web"], "Demo · admin/web");
+        assert_eq!(labels["Demo/public/web"], "Demo · public/web");
+        assert_eq!(labels["C:\\work\\Alpha\\app"], "Alpha · work · app");
+        assert_eq!(labels["C:\\other\\Alpha\\app"], "Alpha · other · app");
+        assert_eq!(labels["C:\\solo\\standalone"], "standalone");
+        assert_eq!(labels["C:\\work\\web"], "web · work");
+        assert_eq!(labels["C:\\other\\web"], "web · other");
+
+        assert_eq!(truncate_notice_body("第一行错误\n第二行堆栈"), "第一行错误");
+        let long = "测".repeat(250);
+        let cut = truncate_notice_body(&long);
+        assert_eq!(cut.chars().count(), 201);
+        assert!(cut.ends_with('…'));
     }
 }

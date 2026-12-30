@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onUnmounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Globe, RotateCw, Square, Terminal, X } from "lucide-vue-next";
-import { formatModuleTiming, type Module, type Timing } from "./modules";
+import { canOpenBrowser, formatModuleTiming, formatPort, type Module, type Timing } from "./modules";
 import { baseName } from "./platform";
 
 const props = defineProps<{
@@ -24,11 +24,27 @@ const emit = defineEmits<{
 
 const dialog = ref<HTMLDialogElement>();
 const stoppingAll = ref(false);
+const confirmStopAll = ref(false);
 const acting = ref(new Set<string>());
 const error = ref("");
 const feedback = ref("");
+let confirmTimer: number | undefined;
+
+function resetStopAllConfirm() {
+  confirmStopAll.value = false;
+  if (confirmTimer !== undefined) {
+    clearTimeout(confirmTimer);
+    confirmTimer = undefined;
+  }
+}
+
+watch(
+  () => props.items.map((m) => m.id).join("\n"),
+  () => resetStopAllConfirm(),
+);
 
 onMounted(() => dialog.value?.showModal());
+onUnmounted(() => resetStopAllConfirm());
 
 function isItemBusy(id: string): boolean {
   return (
@@ -53,6 +69,19 @@ async function runItem(op: "browser" | "restart" | "stop", id: string) {
   } finally {
     acting.value.delete(id);
   }
+}
+
+function requestStopAll() {
+  if (stoppingAll.value || !props.items.length) return;
+  if (props.items.length > 1 && !confirmStopAll.value) {
+    confirmStopAll.value = true;
+    error.value = "";
+    feedback.value = "";
+    confirmTimer = window.setTimeout(resetStopAllConfirm, 4000);
+    return;
+  }
+  resetStopAllConfirm();
+  void stopAll();
 }
 
 async function stopAll() {
@@ -83,14 +112,6 @@ async function stopAll() {
     <div class="row">
       <h2>运行中服务（{{ items.length }}）</h2>
       <div class="actions">
-        <button
-          v-if="items.length"
-          class="danger"
-          :disabled="stoppingAll"
-          @click="stopAll"
-        >
-          <Square fill="currentColor" />{{ stoppingAll ? "停止中…" : "全部停止" }}
-        </button>
         <button title="关闭" :disabled="stoppingAll" @click="emit('close')">
           <X />
         </button>
@@ -102,7 +123,7 @@ async function stopAll() {
         <div class="info">
           <div class="title">
             <b>{{ labelOf(m.project) }} · {{ baseName(m.id) }}</b>
-            <code>{{ m.port ? ":" + m.port : "端口待定" }}</code>
+            <code>{{ formatPort(m.port) }}</code>
           </div>
           <div class="meta">
             <i
@@ -131,9 +152,7 @@ async function stopAll() {
           </button>
           <button
             title="打开浏览器"
-            :disabled="
-              isItemBusy(m.id) || states[m.id] !== '运行中' || !urls[m.id]
-            "
+            :disabled="!canOpenBrowser(states[m.id], urls[m.id], isItemBusy(m.id))"
             @click="runItem('browser', m.id)"
           >
             <Globe />
@@ -154,6 +173,29 @@ async function stopAll() {
             <Square fill="currentColor" />停止
           </button>
         </div>
+      </div>
+    </div>
+    <div v-if="items.length" class="dialog-foot">
+      <div class="actions">
+        <button
+          class="danger"
+          :disabled="stoppingAll"
+          @click="requestStopAll"
+        >
+          <Square fill="currentColor" />{{
+            stoppingAll
+              ? "停止中…"
+              : confirmStopAll
+                ? `确认停止全部 ${items.length} 个服务？`
+                : "全部停止"
+          }}
+        </button>
+        <button
+          v-if="confirmStopAll && !stoppingAll"
+          @click="resetStopAllConfirm"
+        >
+          取消
+        </button>
       </div>
     </div>
     <div v-if="error || feedback" class="note" role="status" :class="{ red: error }">
@@ -256,6 +298,12 @@ h2 {
   background: #d63c38;
   color: white;
   filter: brightness(1.08);
+}
+.dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-top: 12px;
 }
 .note {
   margin-top: 12px;

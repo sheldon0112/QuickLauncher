@@ -41,6 +41,16 @@ const previewFontSize = computed(() => {
   const n = Number(prefs.value?.fontSize);
   return Number.isFinite(n) ? Math.min(24, Math.max(10, n)) : 12;
 });
+const MODIFIER_KEYS = new Set(["Control", "Alt", "AltGraph", "Shift", "Meta", "OS"]);
+const MODIFIER_CODE = /^(Control|Alt|Shift|Meta|OS)(Left|Right)$/;
+const SHORTCUT_HINT = "请按下 Ctrl、Alt 或系统键，再搭配字母或空格";
+function clearShortcutHint() {
+  if (error.value === SHORTCUT_HINT) error.value = "";
+}
+function selectTab(index: number) {
+  tab.value = index;
+  clearShortcutHint();
+}
 function record(e: KeyboardEvent) {
   if (e.key === "Tab") return;
   if (e.key === "Escape") {
@@ -51,10 +61,15 @@ function record(e: KeyboardEvent) {
     return;
   }
   e.preventDefault();
-  if (["Control","Alt","Shift","Meta"].includes(e.key)) return;
+  if (e.repeat || MODIFIER_KEYS.has(e.key) || MODIFIER_CODE.test(e.code)) return;
   const key = combination(e);
-  error.value = key ? "" : "请按下 Ctrl、Alt 或系统键，再搭配字母或空格";
-  if (key) prefs.value!.shortcut = key;
+  if (key) {
+    prefs.value!.shortcut = key;
+    error.value = "";
+    return;
+  }
+  if (e.key === "Process" || e.key === "Unidentified" || e.key === "Dead") return;
+  error.value = SHORTCUT_HINT;
 }
 async function reload() {
   busy.value = true;
@@ -105,7 +120,7 @@ async function save() {
   <div v-if="prefs" class="shell settings" :data-theme="theme">
     <aside>
       <h2>设置</h2>
-      <button v-for="(item,i) in tabs" :key="item.title" :class="{ chosen: tab === i }" @click="tab = i">
+      <button v-for="(item,i) in tabs" :key="item.title" :class="{ chosen: tab === i }" @click="selectTab(i)">
         <component :is="item.icon" />{{ item.title }}
       </button>
     </aside>
@@ -155,7 +170,7 @@ async function save() {
           <button class="blue" @click="checkUpdate">在主窗口检查更新</button>
         </template>
         <template v-else-if="tab === 1">
-          <label>全局唤起快捷键<input aria-label="全局唤起快捷键" readonly :value="shortcutLabel" @keydown="record" /></label>
+          <label>全局唤起快捷键<input aria-label="全局唤起快捷键" readonly :value="shortcutLabel" @keydown="record" @blur="clearShortcutHint" /></label>
           <small>点击输入框，按修饰键和字母或空格。{{ registered ? "" : "原快捷键不可用，请重新录制。" }}</small>
           <label>展示范围<select v-model="prefs.scope"><option value="all">全部应用</option><option value="current">当前项目</option><option value="favorites">收藏项目</option><option value="running">运行中应用</option></select></label>
           <label>排序方式<select v-model="prefs.sort"><option value="current">当前项目优先</option><option value="favorites">收藏优先</option><option value="name">应用名称</option></select></label>

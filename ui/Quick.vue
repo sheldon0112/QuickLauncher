@@ -2,7 +2,7 @@
 import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Play, RotateCw, PanelTop, Square, Settings, Globe, Terminal } from "lucide-vue-next";
-import { stableRecord, syncPorts, type Module, type Snapshot } from "./modules";
+import { canOpenBrowser, formatPort, stableRecord, syncPorts, type Module, type Snapshot } from "./modules";
 import { baseName, isAbsPath, pathSegments } from "./platform";
 import { prefs, theme, shortcutLabel, openSettings } from "./preferences";
 const input = ref<HTMLInputElement>(),
@@ -27,6 +27,7 @@ const middlePath = (m: Module) => {
 };
 const failures = ref<Record<string, string>>({});
 const instances = ref<Snapshot["instances"]>({});
+const urls = ref<Record<string, string>>({});
 const active = (m: Module) => Object.hasOwn(instances.value, m.id);
 const favorites = ref<string[]>([]);
 const currentProject = ref("");
@@ -54,6 +55,7 @@ function invalidate() {
   failures.value = {};
   states.value = {};
   instances.value = {};
+  urls.value = {};
   loadError.value = "";
   busy.value = false;
 }
@@ -96,6 +98,7 @@ async function refresh(ticket: number) {
     syncPorts(items.value, s.ports);
     // 列表和端口都可能改变筛选结果，原目标消失时等待用户重新选择。
     instances.value = stableRecord(instances.value, s.instances);
+    urls.value = stableRecord(urls.value, s.urls ?? {});
     if (id) selected.value = results.value.findIndex((m) => m.id === id);
     loadError.value = "";
     ready.value = true;
@@ -146,7 +149,7 @@ async function run(m?: Module, action?: "stop" | "diagnosis") {
   )
     return;
   const op = action ?? (active(m) ? prefs.value!.runningAction : "start");
-  if (op === "browser" && states.value[m.id] !== "运行中") {
+  if (op === "browser" && !canOpenBrowser(states.value[m.id], urls.value[m.id])) {
     warning.value = "服务尚未就绪，暂无法打开网页";
     return;
   }
@@ -240,7 +243,7 @@ setInterval(() => {
         <div>
           <b>{{ label(m) }} · {{ baseName(m.id) }}</b>
           <small class="identity">
-            <span class="parent"><bdi>{{ middlePath(m) }}</bdi></span>:{{ m.port ?? "待定" }}
+            <span class="parent"><bdi>{{ middlePath(m) }}</bdi></span>{{ formatPort(m.port) }}
             <span v-if="failures[m.id]" class="red">· {{ failures[m.id] }}</span>
           </small>
         </div>

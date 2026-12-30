@@ -319,11 +319,31 @@ fn load_catalog_with_cancel(
     cached: bool,
     is_cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<(Vec<diagnostics::Notice>, projects::Settings)> {
+    load_catalog_with_revision(
+        jobs,
+        root,
+        file,
+        report,
+        cached,
+        &projects::SCAN_REVISION,
+        is_cancelled,
+    )
+}
+
+fn load_catalog_with_revision(
+    jobs: &Jobs,
+    root: &std::path::Path,
+    file: &std::path::Path,
+    report: &diagnostics::Report,
+    cached: bool,
+    scan_revision: &std::sync::atomic::AtomicU64,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<(Vec<diagnostics::Notice>, projects::Settings)> {
     use std::sync::atomic::Ordering;
-    let revision = projects::REVISION.load(Ordering::SeqCst);
+    let revision = scan_revision.load(Ordering::SeqCst);
     let config = projects::Projects::load(file).map_err(|e| format!("{}：{e}", file.display()))?;
     let mut catalog = catalog::Catalog::load_with_cancel(&config, root, file, cached, is_cancelled);
-    if is_cancelled() || revision != projects::REVISION.load(Ordering::SeqCst) {
+    if is_cancelled() || revision != scan_revision.load(Ordering::SeqCst) {
         return Err("项目配置已变化，请重新扫描".into());
     }
     if let Err(e) = catalog.save(file) {
@@ -337,7 +357,7 @@ fn load_catalog_with_cancel(
     let warnings = catalog.warnings;
     let warnings = diagnostics::notices(root, &config, warnings);
     let mut entries = jobs.lock().unwrap();
-    if is_cancelled() || revision != projects::REVISION.load(Ordering::SeqCst) {
+    if is_cancelled() || revision != scan_revision.load(Ordering::SeqCst) {
         return Err("项目配置已变化，请重新扫描".into());
     }
     entries.retain(|id, j| j.active() || candidates.contains_key(id));
@@ -556,6 +576,17 @@ pub(crate) fn run_job_action(
     instance: Option<u64>,
     build_deps: Option<bool>,
 ) -> Result<()> {
+    run_job_action_with_notify(app, id, op, instance, build_deps, true)
+}
+
+pub(crate) fn run_job_action_with_notify(
+    app: &tauri::AppHandle,
+    id: &str,
+    op: &str,
+    instance: Option<u64>,
+    build_deps: Option<bool>,
+    notify_failure: bool,
+) -> Result<()> {
     let jobs = app.state::<Jobs>();
     let should_build = build_deps.unwrap_or_else(|| preferences::current(app).auto_build_deps);
     let handle = app.clone();
@@ -574,11 +605,37 @@ pub(crate) fn run_job_action(
             Ok((tools, scope))
         },
     );
-    if op != "stop" && attempted && result.is_err() {
+    if notify_failure && op != "stop" && attempted && result.is_err() {
         preferences::notify(app, id, preferences::Notice::Failure, None);
     }
     desktop::sync_tray(app);
     result
+}
+
+pub(crate) fn open_module_browser(jobs: &Jobs, id: &str) -> Result<()> {
+    let url = resolve_module_browser_url(jobs, id)?;
+    platform::open_url(&url)
+}
+
+fn resolve_module_browser_url(jobs: &Jobs, id: &str) -> Result<String> {
+    let entries = jobs.lock().unwrap();
+    let j = entries.get(id).ok_or("请重新扫描项目")?;
+    if j.busy {
+        return Err("服务正在处理中，请稍候".into());
+    }
+    if j.child.is_none() {
+        return Err(if j.pipeline.is_some() {
+            "服务尚未就绪"
+        } else {
+            "服务未运行"
+        }
+        .into());
+    }
+    let out = j.output.lock().unwrap();
+    if !out.ready {
+        return Err("服务尚未就绪".into());
+    }
+    out.url.clone().ok_or_else(|| "未识别到 Tomcat 地址".into())
 }
 
 #[tauri::command]
@@ -594,10 +651,13 @@ async fn action(
             return run_job_action(&app, &id, &op, instance, build_deps);
         }
         let jobs = app.state::<Jobs>();
-        let (path, output, running) = {
+        if op == "browser" {
+            return open_module_browser(&jobs, &id);
+        }
+        let (path, output) = {
             let entries = jobs.lock().unwrap();
             let j = entries.get(&id).ok_or("请重新扫描项目")?;
-            (j.path.clone(), j.output.clone(), j.child.is_some())
+            (j.path.clone(), j.output.clone())
         };
         match op.as_str() {
             "idea" => {
@@ -609,15 +669,6 @@ async fn action(
                 platform::open_idea(target, configured.as_deref())
             }
             "folder" => platform::open_folder(&path),
-            "browser" => {
-                if !running {
-                    return Err("服务未运行".into());
-                }
-                let out = output.lock().unwrap();
-                let url = out.url.clone().ok_or("未识别到 Tomcat 地址")?;
-                drop(out);
-                platform::open_url(&url)
-            }
             "clear" => {
                 output.lock().unwrap().clear();
                 Ok(())
@@ -727,6 +778,84 @@ fn read_bounded_line_caps_oversized_lines() {
     assert!(read_bounded_line(&mut reader, &mut buf).unwrap());
     assert_eq!(platform::decode_output_line(&buf), "second line");
     assert!(!read_bounded_line(&mut reader, &mut buf).unwrap());
+}
+
+#[test]
+fn tools_change_does_not_cancel_catalog_scan() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = quicklauncher::canonicalize_clean(tmp.path()).unwrap();
+    let file = root.join("projects.json");
+    let jobs = Jobs::default();
+    let before_rev = projects::REVISION.load(Ordering::SeqCst);
+    let before_scan = projects::SCAN_REVISION.load(Ordering::SeqCst);
+    let mutated = AtomicBool::new(false);
+    load_catalog_with_cancel(
+        &jobs,
+        &root,
+        &file,
+        &diagnostics::Report::default(),
+        false,
+        &|| {
+            if !mutated.swap(true, Ordering::AcqRel) {
+                projects::mark_tools_changed();
+            }
+            false
+        },
+    )
+    .unwrap();
+    assert!(mutated.load(Ordering::Acquire));
+    assert!(projects::REVISION.load(Ordering::SeqCst) > before_rev);
+    assert_eq!(projects::SCAN_REVISION.load(Ordering::SeqCst), before_scan);
+
+    // 使用独立局部原子变量验证扫描修订号变更会中止发布，避免污染并行执行的全局扫描单测。
+    let local_scan_rev = AtomicU64::new(0);
+    let changed = AtomicBool::new(false);
+    let err = load_catalog_with_revision(
+        &jobs,
+        &root,
+        &file,
+        &diagnostics::Report::default(),
+        false,
+        &local_scan_rev,
+        &|| {
+            if !changed.swap(true, Ordering::AcqRel) {
+                local_scan_rev.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        },
+    );
+    assert_eq!(err.err().as_deref(), Some("项目配置已变化，请重新扫描"));
+}
+
+#[test]
+fn resolve_module_browser_url_enforces_ready_url_and_not_busy() {
+    let jobs = Jobs::default();
+    assert_eq!(
+        resolve_module_browser_url(&jobs, "missing").unwrap_err(),
+        "请重新扫描项目"
+    );
+
+    let mut job = process::test_job("Demo/Web", PathBuf::from("/tmp/web"), Some(8080));
+    job.busy = true;
+    jobs.lock().unwrap().insert("Demo/Web".into(), job);
+    assert_eq!(
+        resolve_module_browser_url(&jobs, "Demo/Web").unwrap_err(),
+        "服务正在处理中，请稍候"
+    );
+
+    jobs.lock().unwrap().get_mut("Demo/Web").unwrap().busy = false;
+    assert_eq!(
+        resolve_module_browser_url(&jobs, "Demo/Web").unwrap_err(),
+        "服务未运行"
+    );
+
+    jobs.lock().unwrap().get_mut("Demo/Web").unwrap().pipeline =
+        Some(process::LaunchPipeline::default());
+    assert_eq!(
+        resolve_module_browser_url(&jobs, "Demo/Web").unwrap_err(),
+        "服务尚未就绪"
+    );
 }
 
 #[test]
