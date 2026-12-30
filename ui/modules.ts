@@ -38,6 +38,7 @@ export type Snapshot = {
   urls?: Record<string, string>;
   lines: string[];
   log_epoch?: number;
+  log_start?: number;
   log_end?: number;
   log_more?: boolean;
   log_error?: string;
@@ -102,6 +103,30 @@ export function canOpenBrowser(
   isBusy = false,
 ): boolean {
   return !isBusy && status === "运行中" && Boolean(url);
+}
+
+export function readAliases(): Record<string, string> {
+  try {
+    const raw = JSON.parse(localStorage.aliases || "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === "string" && v) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function readFavorites(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.favorites || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((v): v is string => typeof v === "string" && v.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 export type ScanNotice = {

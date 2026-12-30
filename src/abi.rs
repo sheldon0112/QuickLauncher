@@ -8,6 +8,7 @@ use cafebabe::{
     parse_class_with_options,
 };
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Cursor, Read},
     path::Path,
@@ -64,8 +65,23 @@ fn same_attributes(left: &[AttributeInfo], right: &[AttributeInfo]) -> bool {
             a.name == b.name
                 && match (&a.data, &b.data) {
                     (Attr::Code(_), Attr::Code(_))
+                    | (Attr::BootstrapMethods(_), Attr::BootstrapMethods(_))
                     | (Attr::Synthetic, Attr::Synthetic)
                     | (Attr::Deprecated, Attr::Deprecated) => true,
+                    (
+                        Attr::EnclosingMethod {
+                            class_name: xc,
+                            method: xm,
+                        },
+                        Attr::EnclosingMethod {
+                            class_name: yc,
+                            method: ym,
+                        },
+                    ) => {
+                        xc == yc
+                            && xm.as_ref().map(|m| (&m.name, &m.descriptor))
+                                == ym.as_ref().map(|m| (&m.name, &m.descriptor))
+                    }
                     (Attr::SourceFile(x), Attr::SourceFile(y))
                     | (Attr::Signature(x), Attr::Signature(y)) => x == y,
                     (Attr::Exceptions(x), Attr::Exceptions(y)) => x == y,
@@ -224,9 +240,13 @@ pub(crate) fn compatible(before: &[u8], after: &[u8]) -> Option<()> {
     }
     let mut budget = 128 * 1024 * 1024;
     let mut changed_class = false;
+    let mut seen = HashSet::with_capacity(old.len());
     for i in 0..old.len() {
         let a = old.by_index(i).ok()?;
         let name = std::str::from_utf8(a.name_raw()).ok()?;
+        if !seen.insert(name.to_owned()) {
+            return None;
+        }
         let b = new.by_name(name).ok()?;
         if b.name_raw() != a.name_raw()
             || name.starts_with("META-INF/versions/")
@@ -368,4 +388,179 @@ fn pom_properties_ignores_timestamp_comments_only_in_maven_descriptor() {
     let res_before = jar_with(0x04, "app.properties", b"#t1\nk=v\n");
     let res_after = jar_with(0x05, "app.properties", b"#t2\nk=v\n");
     assert!(compatible(&res_before, &res_after).is_none());
+
+    // 5. ZIP 重名条目不得掩盖新 JAR 中的额外/变更类（通过替换文件名构造合法的重名 ZIP 归档）
+    let mut dup_old = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut dup_old);
+        z.start_file("Demo.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_bytes(0x04)).unwrap();
+        z.start_file("Demx.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_bytes(0x04)).unwrap();
+        z.finish().unwrap();
+    }
+    let mut dup_bytes = dup_old.into_inner();
+    let needle = b"Demx.class";
+    let mut pos = 0;
+    while let Some(found) = dup_bytes[pos..].windows(needle.len()).position(|w| w == needle) {
+        let idx = pos + found;
+        dup_bytes[idx..idx + needle.len()].copy_from_slice(b"Demo.class");
+        pos = idx + needle.len();
+    }
+    let mut extra_new = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut extra_new);
+        z.start_file("Demo.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_bytes(0x05)).unwrap();
+        z.start_file("Extra.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_bytes(0x05)).unwrap();
+        z.finish().unwrap();
+    }
+    assert!(compatible(&dup_bytes, &extra_new.into_inner()).is_none());
+
+    // 6. 含 BootstrapMethods（Java 8+ Lambda / 方法引用）的类仅改方法体时允许 ABI 复用
+    fn class_with_bootstrap_methods(ret_opcode: u8) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&52u16.to_be_bytes());
+        c.extend_from_slice(&9u16.to_be_bytes()); // constant_pool_count = 9 (indices 1..=8)
+        c.push(7); // #1 Class -> #2
+        c.extend_from_slice(&2u16.to_be_bytes());
+        for s in ["Demo", "java/lang/Object"] {
+            c.push(1);
+            c.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            c.extend_from_slice(s.as_bytes());
+            if s == "java/lang/Object" {
+                c.push(7); // #4 Class -> #3
+                c.extend_from_slice(&3u16.to_be_bytes());
+            }
+        }
+        for s in ["f", "()I", "Code", "BootstrapMethods"] {
+            c.push(1); // #5..#8
+            c.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            c.extend_from_slice(s.as_bytes());
+        }
+        c.extend_from_slice(&0x0021u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&4u16.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        c.extend_from_slice(&0u16.to_be_bytes()); // fields
+        c.extend_from_slice(&1u16.to_be_bytes()); // methods
+        c.extend_from_slice(&0x0001u16.to_be_bytes());
+        c.extend_from_slice(&5u16.to_be_bytes());
+        c.extend_from_slice(&6u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&7u16.to_be_bytes());
+        c.extend_from_slice(&14u32.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&2u32.to_be_bytes());
+        c.extend_from_slice(&[ret_opcode, 0xAC]);
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        // class attributes: 1 x BootstrapMethods (num_bootstrap_methods = 0)
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&8u16.to_be_bytes());
+        c.extend_from_slice(&2u32.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c
+    }
+    let mut bsm_old = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut bsm_old);
+        z.start_file("Demo.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_with_bootstrap_methods(0x04)).unwrap();
+        z.finish().unwrap();
+    }
+    let mut bsm_new = Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut bsm_new);
+        z.start_file("Demo.class", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&class_with_bootstrap_methods(0x05)).unwrap();
+        z.finish().unwrap();
+    }
+    assert!(compatible(&bsm_old.into_inner(), &bsm_new.into_inner()).is_some());
+
+    // 7. EnclosingMethod（局部/匿名类）宿主不变时允许复用，宿主变化时必须拒绝
+    fn class_with_enclosing(ret_opcode: u8, host_class: &str) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&52u16.to_be_bytes());
+        c.extend_from_slice(&11u16.to_be_bytes()); // #1..#10
+        c.push(7); // #1 Class -> #2
+        c.extend_from_slice(&2u16.to_be_bytes());
+        for s in ["Demo", "java/lang/Object"] {
+            c.push(1);
+            c.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            c.extend_from_slice(s.as_bytes());
+            if s == "java/lang/Object" {
+                c.push(7); // #4 Class -> #3
+                c.extend_from_slice(&3u16.to_be_bytes());
+            }
+        }
+        for s in ["f", "()I", "Code", "EnclosingMethod", host_class] {
+            c.push(1); // #5..#9
+            c.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            c.extend_from_slice(s.as_bytes());
+        }
+        c.push(7); // #10 Class -> #9
+        c.extend_from_slice(&9u16.to_be_bytes());
+        c.extend_from_slice(&0x0021u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&4u16.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&0x0001u16.to_be_bytes());
+        c.extend_from_slice(&5u16.to_be_bytes());
+        c.extend_from_slice(&6u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&7u16.to_be_bytes());
+        c.extend_from_slice(&14u32.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&2u32.to_be_bytes());
+        c.extend_from_slice(&[ret_opcode, 0xAC]);
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes());
+        c.extend_from_slice(&1u16.to_be_bytes());
+        c.extend_from_slice(&8u16.to_be_bytes()); // EnclosingMethod
+        c.extend_from_slice(&4u32.to_be_bytes());
+        c.extend_from_slice(&10u16.to_be_bytes()); // class_index
+        c.extend_from_slice(&0u16.to_be_bytes()); // method_index = 0
+        c
+    }
+    let wrap_class = |bytes: Vec<u8>| {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            z.start_file("Demo.class", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(&bytes).unwrap();
+            z.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+    assert!(
+        compatible(
+            &wrap_class(class_with_enclosing(0x04, "OuterA")),
+            &wrap_class(class_with_enclosing(0x05, "OuterA")),
+        )
+        .is_some()
+    );
+    assert!(
+        compatible(
+            &wrap_class(class_with_enclosing(0x04, "OuterA")),
+            &wrap_class(class_with_enclosing(0x05, "OuterB")),
+        )
+        .is_none()
+    );
 }

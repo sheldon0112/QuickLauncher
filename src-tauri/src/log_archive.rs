@@ -11,13 +11,19 @@ use std::{
 
 type Storage = Arc<Mutex<Option<File>>>;
 
+/// 单运行周期临时归档上限（64 MiB）及回退内存保护上限，防止无界写盘或回退后 OOM。
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FALLBACK_LINES: usize = 20_000;
+const MAX_FALLBACK_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub(super) struct Archive {
     file: Storage,
     pages: BTreeMap<usize, Page>,
     pub(super) count: usize,
+    pub(super) floor: usize,
     pub(super) hot_bytes: usize,
-    failed: bool,
+    pub(super) failed: bool,
     writer: Option<SyncSender<()>>,
 }
 
@@ -29,13 +35,64 @@ pub(super) enum Page {
 
 impl Archive {
     pub(super) fn page(&self, start: usize) -> Option<(usize, Page)> {
-        if start >= self.count {
+        if start < self.floor || start >= self.count {
             return None;
         }
         self.pages
             .range(..=start)
             .next_back()
             .map(|(&base, page)| (base, page.clone()))
+    }
+
+    pub(super) fn evict_fallback(&mut self, hot_lines: &mut Vec<String>) {
+        self.evict_fallback_with_limits(hot_lines, MAX_FALLBACK_LINES, MAX_FALLBACK_BYTES);
+    }
+
+    fn evict_fallback_with_limits(
+        &mut self,
+        hot_lines: &mut Vec<String>,
+        max_lines: usize,
+        max_bytes: usize,
+    ) {
+        if !self.failed {
+            return;
+        }
+        let mut mem_lines = hot_lines.len();
+        let mut mem_bytes = self.hot_bytes;
+        for page in self.pages.values() {
+            if let Page::Writing(lines) = page {
+                mem_lines += lines.len();
+                mem_bytes += lines.iter().map(String::len).sum::<usize>();
+            }
+        }
+        while mem_lines > max_lines || mem_bytes > max_bytes {
+            if let Some((_, page)) = self.pages.pop_first() {
+                self.floor = self
+                    .pages
+                    .first_key_value()
+                    .map(|(&k, _)| k)
+                    .unwrap_or(self.count);
+                if let Page::Writing(lines) = page {
+                    mem_lines = mem_lines.saturating_sub(lines.len());
+                    let b: usize = lines.iter().map(String::len).sum();
+                    mem_bytes = mem_bytes.saturating_sub(b);
+                }
+                continue;
+            }
+            if hot_lines.is_empty() {
+                break;
+            }
+            let drop_count = (hot_lines.len() / 4).max(1);
+            let mut dropped_bytes = 0usize;
+            for line in hot_lines.drain(..drop_count) {
+                dropped_bytes += line.len();
+            }
+            self.hot_bytes = self.hot_bytes.saturating_sub(dropped_bytes);
+            self.count += drop_count;
+            self.floor = self.count;
+            mem_lines = mem_lines.saturating_sub(drop_count);
+            mem_bytes = mem_bytes.saturating_sub(dropped_bytes);
+        }
     }
 }
 
@@ -82,6 +139,10 @@ impl Page {
 }
 
 fn append(storage: &Storage, lines: &[String]) -> io::Result<Page> {
+    append_with_limit(storage, lines, MAX_ARCHIVE_BYTES)
+}
+
+fn append_with_limit(storage: &Storage, lines: &[String], max_bytes: u64) -> io::Result<Page> {
     let bytes = serde_json::to_vec(lines)?;
     let mut guard = storage.lock().unwrap();
     if guard.is_none() {
@@ -89,6 +150,9 @@ fn append(storage: &Storage, lines: &[String]) -> io::Result<Page> {
     }
     let file = guard.as_mut().unwrap();
     let offset = file.seek(SeekFrom::End(0))?;
+    if offset.saturating_add(bytes.len() as u64) > max_bytes {
+        return Err(io::Error::other("单个运行周期日志归档已达体积上限"));
+    }
     file.write_all(&bytes)?;
     Ok(Page::Stored(
         storage.clone(),
@@ -311,5 +375,49 @@ mod tests {
         assert!(out.lines[0].contains("临时日志写入失败"));
         let (base, page) = out.archive.page(135).unwrap();
         assert_eq!(page.read(135 - base).unwrap()[0], "135");
+    }
+
+    #[test]
+    fn archive_enforces_disk_limit_and_bounds_fallback_memory() {
+        let storage = Storage::default();
+        let small = append_with_limit(&storage, &["line-1".into()], 64).unwrap();
+        assert_eq!(small.read(0).unwrap(), vec!["line-1"]);
+        assert!(append_with_limit(&storage, &["x".repeat(128)], 64).is_err());
+
+        let jobs = Jobs::default();
+        let job = test_job("web", Default::default(), None);
+        let output = job.output.clone();
+        jobs.lock().unwrap().insert("web".into(), job);
+        let floor = {
+            let mut guard = output.lock().unwrap();
+            let out = &mut *guard;
+            out.archive.failed = true;
+            out.failed = true;
+            out.exited = true;
+            out.evidence.record(10, "Caused by: OutOfMemoryError");
+            for i in 0..200 {
+                let text = format!("line-{i}");
+                out.archive.hot_bytes += text.len();
+                out.lines.push(text);
+                out.archive
+                    .evict_fallback_with_limits(&mut out.lines, 40, 1024 * 1024);
+            }
+            assert!(out.lines.len() <= 40);
+            assert!(out.archive.floor > 0);
+            assert_eq!(out.archive.count + out.lines.len(), 200);
+            out.archive.floor
+        };
+        let snap = read_snapshot(&jobs, "web");
+        assert!(snap.log_error.is_none());
+        assert_eq!(snap.log_start, Some(floor as u64));
+        assert_eq!(snap.lines.first().map(String::as_str), Some(format!("line-{floor}").as_str()));
+        assert_eq!(snap.lines.last().map(String::as_str), Some("line-199"));
+        assert_eq!(snap.log_end, Some(200));
+        // 已被淘汰的诊断行号必须置空，避免前端按绝对行号越界或错位定位
+        assert_eq!(snap.diagnosis.as_ref().unwrap().line, None);
+        // 游标早于 floor 时必须触发 log_reset 并返回 log_start，避免静默拼接缺失段
+        let stale = read_snapshot_since(&jobs, "web", snap.log_epoch, Some(5), true);
+        assert_eq!(stale.log_reset, Some(true));
+        assert_eq!(stale.log_start, Some(floor as u64));
     }
 }

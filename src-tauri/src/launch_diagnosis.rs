@@ -99,11 +99,17 @@ pub fn relevant(line: &str) -> bool {
             "cached in",
             "status code",
             "status:",
+            "Unauthorized",
+            "Forbidden",
+            "authorized",
             "数据库",
             "jdbc:",
             "DataSource",
             "artifact",
             "class file version",
+            "major.minor",
+            "invalid flag",
+            "source release",
             "共享依赖构建",
             "COMPILATION ERROR",
         ]
@@ -312,7 +318,13 @@ const RULES: &[Rule] = &[
     ),
 ];
 
-fn matches_rule(rule: &Rule, text: &str, repository: bool, has_location: bool) -> bool {
+fn matches_rule(
+    rule: &Rule,
+    text: &str,
+    repository: bool,
+    has_location: bool,
+    stage: &'static str,
+) -> bool {
     match rule.0 {
         "MVN005" => {
             repository
@@ -327,23 +339,29 @@ fn matches_rule(rule: &Rule, text: &str, repository: bool, has_location: bool) -
             text.contains(rule.1)
                 || text.contains("JAVA_HOME environment variable is not defined correctly")
         }
-        "MVN007" => text.contains(rule.1) || has_location,
+        "MVN007" => text.contains(rule.1) || (has_location && stage != "运行期间"),
         "NET003" => text.contains(rule.1) || text.contains("Connect timed out"),
         "ENV006" => {
             text.contains(rule.1)
+                || text.contains("invalid source release")
+                || text.contains("invalid flag: --release")
                 || (text.contains("release version") && text.contains("not supported"))
         }
-        "ENV005" => text.contains(rule.1) || text.contains("class file versions up to"),
+        "ENV005" => {
+            text.contains(rule.1)
+                || text.contains("class file versions up to")
+                || text.contains("Unsupported major.minor version")
+        }
         _ => text.contains(rule.1),
     }
 }
 
 fn location(text: &str) -> Option<String> {
     let (before, after) = text.split_once(".java:")?;
-    if before.contains('(') {
+    let name = before.rsplit(['/', '\\', ' ']).next()?;
+    if name.is_empty() {
         return None;
     }
-    let name = before.rsplit(['/', '\\', ' ']).next()?;
     let number = after
         .trim_start_matches('[')
         .split([',', ':', ']', ' '])
@@ -363,11 +381,22 @@ fn detail(code: &str, text: &str) -> Option<String> {
     match code {
         "ENV005" => {
             let version = |s: &str| s.split('.').next()?.parse::<u16>().ok()?.checked_sub(44);
-            let target = version(text.split_once("class file version ")?.1)?;
-            let current = version(text.split_once("class file versions up to ")?.1)?;
-            Some(format!(
-                "目标类使用 Java {target} 编译，当前运行环境最高支持 Java {current}。"
-            ))
+            if let Some((_, target_tail)) = text.split_once("class file version ")
+                && let Some((_, current_tail)) = text.split_once("class file versions up to ")
+            {
+                let target = version(target_tail)?;
+                let current = version(current_tail)?;
+                return Some(format!(
+                    "目标类使用 Java {target} 编译，当前运行环境最高支持 Java {current}。"
+                ));
+            }
+            if let Some((_, tail)) = text.split_once("Unsupported major.minor version ") {
+                let target = version(tail.trim())?;
+                return Some(format!(
+                    "目标类使用 Java {target} 编译，超出当前 JDK 支持的版本。"
+                ));
+            }
+            None
         }
         "APP004" => {
             let key = text.split_once("placeholder '")?.1.split_once('\'')?.0;
@@ -388,16 +417,29 @@ fn detail(code: &str, text: &str) -> Option<String> {
         }
         "MVN001" | "MVN002" | "MVN003" => text
             .split_whitespace()
+            .map(|s| s.trim_matches(|c: char| matches!(c, ',' | ')' | '(' | '[' | ']' | ':' | ';')))
             .find(|s| {
                 s.matches(':').count() >= 3
                     && s.chars().all(|c| c.is_alphanumeric() || ".:_-".contains(c))
+                    && s.split(':')
+                        .next()
+                        .is_some_and(|g| g.chars().any(|c| c.is_ascii_alphabetic()))
             })
-            .map(|s| s.trim_end_matches(':').to_owned()),
+            .map(str::to_owned),
         _ => None,
     }
 }
 
 pub fn preflight(message: &str, restart: bool, epoch: u64) -> Report {
+    preflight_with_stage(message, "启动预检", restart, epoch)
+}
+
+pub fn preflight_with_stage(
+    message: &str,
+    stage: &'static str,
+    restart: bool,
+    epoch: u64,
+) -> Report {
     let (code, title, tip) = if message.starts_with("未找到可执行文件") {
         if message.ends_with("mvn") || message.ends_with("mvn.cmd") {
             (
@@ -412,15 +454,20 @@ pub fn preflight(message: &str, restart: bool, epoch: u64) -> Report {
                 "检查 JDK 目录下的 java 和 javac 是否可执行。",
             )
         }
-    } else if message.starts_with("未找到 Maven 配置") || message.starts_with("无法读取 Maven 配置")
+    } else if message.starts_with("未找到 Maven 配置")
+        || message.starts_with("无法读取 Maven 配置")
+        || message.starts_with("Maven 配置文件无效")
     {
         (
             "ENV003",
             "Maven 配置文件无效",
-            "检查 settings.xml 的路径和读取权限。",
+            "检查 settings.xml 的路径、XML 格式和读取权限。",
         )
     } else if message.starts_with("端口 ")
-        && (message.contains("占用") || message.contains("Address already in use"))
+        && (message.contains("占用")
+            || message.contains("Address already in use")
+            || message.contains("10048")
+            || message.contains("10013"))
     {
         (
             "NET001",
@@ -433,7 +480,7 @@ pub fn preflight(message: &str, restart: bool, epoch: u64) -> Report {
     Report {
         code,
         title,
-        stage: "启动预检",
+        stage,
         summary: if message.contains("://") || message.contains('=') {
             "请检查启动操作返回的错误信息。".into()
         } else {
@@ -482,7 +529,10 @@ impl Pending {
             if text.contains("BUILD FAILURE") {
                 continue;
             }
-            if index.saturating_sub(last_context) > 100 || text.starts_with("Exception in thread") {
+            // 深层堆栈帧（at ...）已被预过滤，Caused by 仍属于同一异常链，不应因行距 >100 而清空上下文。
+            if (index.saturating_sub(last_context) > 100 && !text.contains("Caused by:"))
+                || text.starts_with("Exception in thread")
+            {
                 report = fallback.clone();
                 errors.clear();
                 database = false;
@@ -514,7 +564,13 @@ impl Pending {
                 continue;
             }
             for rule in RULES {
-                if !matches_rule(rule, text, repository && stage != "运行期间", at.is_some()) {
+                if !matches_rule(
+                    rule,
+                    text,
+                    repository && stage != "运行期间",
+                    at.is_some(),
+                    stage,
+                ) {
                     continue;
                 }
                 if chain.back() != Some(&rule.2) {
@@ -760,5 +816,75 @@ mod tests {
         let d = e.snapshot(true, true, true, 2).unwrap().resolve();
         assert_eq!(d.stage, "运行期间");
         assert!(d.rebuild);
+    }
+
+    #[test]
+    fn diagnosis_handles_preflight_variants_jdk8_deep_stack_and_runtime_java_locations() {
+        assert_eq!(
+            preflight("Maven 配置文件无效 /a/settings.xml：语法错", false, 1).code,
+            "ENV003"
+        );
+        assert_eq!(
+            preflight("端口 8080 不可用：os error 10048", false, 1).code,
+            "NET001"
+        );
+        assert_eq!(
+            preflight("端口 8080 不可用：os error 10013", false, 1).code,
+            "NET001"
+        );
+
+        let jdk8 = analyze(&[
+            "java.lang.UnsupportedClassVersionError: demo/Main : Unsupported major.minor version 55.0",
+        ]);
+        assert_eq!(jdk8.code, "ENV005");
+        assert!(jdk8.summary.contains("Java 11"));
+
+        assert_eq!(
+            analyze(&["javac: invalid flag: --release"]).code,
+            "ENV006"
+        );
+        assert_eq!(
+            analyze(&["Fatal error compiling: invalid source release: 17"]).code,
+            "ENV006"
+        );
+
+        // 含括号目录路径的编译报错仍应正确定位，运行期日志里的 .java:line 不得误判为编译失败
+        let win_paren = analyze(&[r"[ERROR] C:\Work (2)\app\Demo.java:[42,9] 找不到符号"]);
+        assert_eq!(win_paren.code, "MVN007");
+        assert_eq!(win_paren.summary, "Demo.java:42");
+
+        let mut runtime = Evidence::default();
+        runtime.record(10, "2026-01-01 ERROR OrderService.java:142 - 业务处理失败");
+        let rt_report = runtime.snapshot(true, true, true, 3).unwrap().resolve();
+        assert_eq!(rt_report.code, "UNKNOWN");
+
+        // 跨 >100 行栈帧的 Caused by 仍保留数据库异常上下文
+        let mut deep = Evidence::default();
+        deep.record(10, "BeanCreationException: DataSource jdbc:mysql://db");
+        deep.record(160, "Caused by: java.net.ConnectException: Connection refused");
+        let deep_report = deep.snapshot(true, true, false, 4).unwrap().resolve();
+        assert_eq!(deep_report.code, "NET002");
+        assert_eq!(deep_report.title, "数据库连接被拒绝");
+        assert_eq!(deep_report.causes.len(), 2);
+
+        // 时间戳不得被误识别为 Maven GAV 坐标；栈帧格式仍被 location 拒绝
+        let ts = analyze(&["10:23:45:123 Could not find artifact org.example:core:jar:1, in repo"]);
+        assert_eq!(ts.summary, "org.example:core:jar:1");
+        assert_eq!(location("at pkg.Demo.f(Demo.java:42)"), None);
+
+        // 含 .401/.403 或普通 status 的 INFO 日志不得进入预过滤，也不得在 >100 行后抹除真实根因
+        assert!(!relevant("2026-01-01 10:00:01.401 INFO Tomcat shutdown complete"));
+        assert!(!relevant("2026-01-01 10:00:01.403 INFO port 8403 closed"));
+        assert!(!relevant("2026-01-01 10:00:02 INFO Health check status OK"));
+        let mut oom = Evidence::default();
+        for (i, line) in [
+            (10usize, "java.lang.OutOfMemoryError: Java heap space"),
+            (150usize, "2026-01-01 10:00:01.401 INFO stopping connector"),
+        ] {
+            if relevant(line) {
+                oom.record(i, line);
+            }
+        }
+        assert_eq!(oom.snapshot(true, true, false, 7).unwrap().resolve().code, "JVM001");
     }
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isMac } from "./platform";
 import { prefs } from "./preferences";
 import { onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
@@ -32,7 +33,12 @@ async function install() {
   message.value = `正在下载并安装 v${available.value}…`;
   try {
     await invoke("install_update", { version: available.value });
-    message.value = "正在重启…";
+    if (isMac) {
+      message.value = "正在重启…";
+    } else {
+      message.value = "已启动安装程序，请按提示完成更新";
+      busy.value = false;
+    }
   } catch (error) {
     message.value = `更新失败：${error}`;
     busy.value = false;

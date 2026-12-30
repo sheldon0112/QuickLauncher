@@ -30,13 +30,25 @@ pub fn atomic_write(file: &Path, bytes: &[u8]) -> io::Result<()> {
     rename_result
 }
 
+#[cfg(any(windows, test))]
+fn is_retryable_rename_error(e: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    e.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+}
+
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         for attempt in 0..5u8 {
             match fs::rename(from, to) {
                 Ok(()) => return Ok(()),
-                Err(e) if attempt < 4 && e.kind() == io::ErrorKind::PermissionDenied => {
+                Err(e) if attempt < 4 && is_retryable_rename_error(&e) => {
                     std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
                 }
                 Err(e) => return Err(e),
@@ -109,5 +121,36 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+    }
+
+    #[test]
+    fn retryable_rename_errors_cover_windows_sharing_and_lock_violations() {
+        assert!(is_retryable_rename_error(&io::Error::from_raw_os_error(5)));
+        assert!(is_retryable_rename_error(&io::Error::from_raw_os_error(32)));
+        assert!(is_retryable_rename_error(&io::Error::from_raw_os_error(33)));
+        assert!(!is_retryable_rename_error(&io::Error::from_raw_os_error(2)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_retries_real_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("locked.json");
+        fs::write(&file, b"before").unwrap();
+        // 仅允许共享读（不允许共享删除/重命名），真实触发 ERROR_SHARING_VIOLATION (32)
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            drop(lock);
+        });
+        atomic_write(&file, b"after-lock").unwrap();
+        releaser.join().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"after-lock");
     }
 }

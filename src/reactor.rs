@@ -7,7 +7,7 @@ use serde::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     io::Read,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -629,9 +629,10 @@ fn parse_idea_maven_files(
 
 // 仅用于关联损坏 POM 的诊断。读取出错前的顶层坐标，绝不使用残缺模型构建。
 fn broken_coord(path: &Path) -> Option<(String, String, String)> {
-    let xml = fs::read_to_string(path).ok()?;
+    let raw = fs::read(path).ok()?;
+    let xml = String::from_utf8_lossy(&raw);
     let mut reader = Reader::from_str(&xml);
-    let mut depth = 0;
+    let mut depth: usize = 0;
     let (mut g, mut a, mut v) = (None, None, None);
     while let Ok(event) = reader.read_event() {
         match event {
@@ -650,7 +651,7 @@ fn broken_coord(path: &Path) -> Option<(String, String, String)> {
                 }
             }
             Event::Start(_) => depth += 1,
-            Event::End(_) => depth -= 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
             Event::Eof => break,
             _ => (),
         }
@@ -1288,8 +1289,113 @@ fn is_ignored_source_file(name: &str) -> bool {
         || name == "rebel.xml"
 }
 
+/// 跨编译器版本稳定的确定性 SipHash-2-4 实现，避免磁盘持久化指纹和跨进程锁文件名随 Rust 版本漂移。
+struct StableHasher {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    buf: [u8; 8],
+    buf_len: usize,
+    total_len: usize,
+}
+
+impl StableHasher {
+    const fn with_keys(k0: u64, k1: u64) -> Self {
+        Self {
+            v0: k0 ^ 0x736f_6d65_7073_6575,
+            v1: k1 ^ 0x646f_7261_6e64_6f6d,
+            v2: k0 ^ 0x6c79_6765_6e65_7261,
+            v3: k1 ^ 0x7465_6462_7974_6573,
+            buf: [0; 8],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    const fn new() -> Self {
+        // 固定键 "quicklauncher_v1"
+        Self::with_keys(0x7175_6963_6b6c_6175, 0x6e63_6865_725f_7631)
+    }
+
+    #[inline]
+    fn sipround(&mut self) {
+        self.v0 = self.v0.wrapping_add(self.v1);
+        self.v1 = self.v1.rotate_left(13);
+        self.v1 ^= self.v0;
+        self.v0 = self.v0.rotate_left(32);
+        self.v2 = self.v2.wrapping_add(self.v3);
+        self.v3 = self.v3.rotate_left(16);
+        self.v3 ^= self.v2;
+        self.v0 = self.v0.wrapping_add(self.v3);
+        self.v3 = self.v3.rotate_left(21);
+        self.v3 ^= self.v0;
+        self.v2 = self.v2.wrapping_add(self.v1);
+        self.v1 = self.v1.rotate_left(17);
+        self.v1 ^= self.v2;
+        self.v2 = self.v2.rotate_left(32);
+    }
+
+    #[inline]
+    fn compress(&mut self, m: u64) {
+        self.v3 ^= m;
+        self.sipround();
+        self.sipround();
+        self.v0 ^= m;
+    }
+}
+
+impl Hasher for StableHasher {
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len());
+        if self.buf_len > 0 {
+            let take = (8 - self.buf_len).min(bytes.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&bytes[..take]);
+            self.buf_len += take;
+            bytes = &bytes[take..];
+            if self.buf_len == 8 {
+                let m = u64::from_le_bytes(self.buf);
+                self.compress(m);
+                self.buf_len = 0;
+            }
+        }
+        while bytes.len() >= 8 {
+            let m = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            self.compress(m);
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.buf_len = bytes.len();
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = Self {
+            v0: self.v0,
+            v1: self.v1,
+            v2: self.v2,
+            v3: self.v3,
+            buf: self.buf,
+            buf_len: self.buf_len,
+            total_len: self.total_len,
+        };
+        let mut tail = ((h.total_len as u64) & 0xff) << 56;
+        for i in 0..h.buf_len {
+            tail |= (h.buf[i] as u64) << (i * 8);
+        }
+        h.compress(tail);
+        h.v2 ^= 0xff;
+        h.sipround();
+        h.sipround();
+        h.sipround();
+        h.sipround();
+        h.v0 ^ h.v1 ^ h.v2 ^ h.v3
+    }
+}
+
 pub(crate) fn fingerprint(value: impl Hash) -> u64 {
-    let mut hash = DefaultHasher::new();
+    let mut hash = StableHasher::new();
     value.hash(&mut hash);
     hash.finish()
 }
@@ -1993,6 +2099,50 @@ fn is_covered_by_src_without_test(trimmed: &str) -> bool {
     rest != "test" && !rest.starts_with("test/")
 }
 
+fn resolve_custom_source_dir(node: &PomNode, raw: &str) -> Option<PathBuf> {
+    let text = resolve_props(raw, &node.pom.properties, node);
+    if text.is_empty() {
+        return None;
+    }
+    let rel_from_basedir = text
+        .strip_prefix("${project.basedir}")
+        .or_else(|| text.strip_prefix("${basedir}"));
+    let candidate = if let Some(suffix) = rel_from_basedir {
+        if suffix.contains('$') || (!suffix.is_empty() && !suffix.starts_with(['/', '\\'])) {
+            return None;
+        }
+        let suffix = suffix.trim_start_matches(['/', '\\']);
+        if suffix.is_empty()
+            || Path::new(suffix)
+                .components()
+                .all(|c| matches!(c, Component::CurDir))
+        {
+            // 避免把整个模块根目录（含 src/test）纳入源码扫描
+            return None;
+        }
+        if is_covered_by_src_without_test(suffix) {
+            return None;
+        }
+        node.dir.join(suffix)
+    } else {
+        if text.contains('$') || is_covered_by_src_without_test(&text) {
+            return None;
+        }
+        let path = PathBuf::from(&text);
+        if path.is_absolute() {
+            if let Ok(rel) = path.strip_prefix(&node.dir)
+                && is_covered_by_src_without_test(&rel.to_string_lossy())
+            {
+                return None;
+            }
+            path
+        } else {
+            node.dir.join(path)
+        }
+    };
+    Some(candidate)
+}
+
 fn collect_sources(node: &PomNode) -> Result<Sources> {
     let mut sources = Sources::default();
     let src_dir = node.dir.join("src");
@@ -2000,22 +2150,16 @@ fn collect_sources(node: &PomNode) -> Result<Sources> {
         sources.scan(&src_dir, Some("test"))?;
     }
     let mut extra_dirs = Vec::new();
-    if let Some(ref sd) = node.pom.build.source_directory {
-        let trimmed = sd.trim();
-        if !trimmed.is_empty() && !trimmed.contains('$') && !is_covered_by_src_without_test(trimmed)
-        {
-            extra_dirs.push(node.dir.join(trimmed));
-        }
+    if let Some(ref sd) = node.pom.build.source_directory
+        && let Some(dir) = resolve_custom_source_dir(node, sd)
+    {
+        extra_dirs.push(dir);
     }
     for res in &node.pom.build.resources.resource {
-        if let Some(ref rd) = res.directory {
-            let trimmed = rd.trim();
-            if !trimmed.is_empty()
-                && !trimmed.contains('$')
-                && !is_covered_by_src_without_test(trimmed)
-            {
-                extra_dirs.push(node.dir.join(trimmed));
-            }
+        if let Some(ref rd) = res.directory
+            && let Some(dir) = resolve_custom_source_dir(node, rd)
+        {
+            extra_dirs.push(dir);
         }
     }
     for dir in extra_dirs {
@@ -2189,7 +2333,7 @@ struct ProjectModels {
 static MODELS: Mutex<VecDeque<(u64, ProjectModels)>> = Mutex::new(VecDeque::new());
 
 fn model_key(resolver: &Resolver<'_>) -> u64 {
-    let mut hash = DefaultHasher::new();
+    let mut hash = StableHasher::new();
     resolver.local_repo.hash(&mut hash);
     for (dir, n) in resolver.nodes {
         // 同坐标的候选由 Web 邻近度决定，只有实际选择相同时才允许共享。
@@ -2468,6 +2612,7 @@ pub(crate) fn plan_with_receipts(
         .sources
         .push_str(&format!("!context {baseline_context}\n"));
     let mut prior_models = BTreeMap::new();
+    let mut prior_sources = BTreeMap::new();
     if custom {
         coverage.clear();
     }
@@ -2484,6 +2629,10 @@ pub(crate) fn plan_with_receipts(
             .and_then(|s| s.split_once('\t'))
         {
             prior_models.insert(path, stamp);
+        } else if let Some((path, hash)) =
+            line.strip_prefix("!src ").and_then(|s| s.split_once('\t'))
+        {
+            prior_sources.insert(path, hash);
         } else if let Some((path, stamp)) = line.strip_prefix('@').and_then(|s| s.split_once('\t'))
         {
             stamps.insert(path, stamp);
@@ -2614,6 +2763,13 @@ pub(crate) fn plan_with_receipts(
             plan.state
                 .sources
                 .push_str(&format!("!model {dir:?}\t{stamp}\n"));
+            let files_hash = format!("{:016x}", fingerprint(&sources.files));
+            let source_hash_changed = prior_sources
+                .get(format!("{dir:?}").as_str())
+                .is_some_and(|old| **old != files_hash);
+            plan.state
+                .sources
+                .push_str(&format!("!src {dir:?}\t{files_hash}\n"));
             let source = sources.identity(&dir, context, external);
             let mut artifact = Artifact::inspect(
                 local_repo,
@@ -2674,7 +2830,7 @@ pub(crate) fn plan_with_receipts(
             let matches_source = |prior: &str| {
                 prior == source || previous_source == Some(prior) || legacy_source == Some(prior)
             };
-            let edited = sources.latest > installed
+            let edited = (sources.latest > installed || source_hash_changed)
                 && !owner.is_some_and(|(prior, _)| matches_source(prior));
             let foreign = match owner {
                 Some((owner, installed_stamp)) => {
@@ -2694,8 +2850,15 @@ pub(crate) fn plan_with_receipts(
                             .is_some_and(|(_, v)| external.is_none() || v != stamp)
                         || (!matches_source(owner) && (sources.latest <= installed || custom))
                 }
-                // 兼容无来源记录的旧仓库。基线建立后，来源不明的替换不能直接复用。
-                None => replaced || custom || plan.state.settings.explicit || context_changed,
+                // 兼容无来源记录的旧仓库。基线建立后，来源不明的替换或旧时间戳源码修改必须 clean，
+                // 避免 maven-compiler/resources 插件因 target/classes 更新时间更晚而跳过重编。
+                None => {
+                    replaced
+                        || custom
+                        || plan.state.settings.explicit
+                        || context_changed
+                        || (source_hash_changed && sources.latest <= installed)
+                }
             };
             let clean = external_changed
                 || !old.is_empty()
@@ -6291,6 +6454,255 @@ mod tests {
             assert_eq!(linked_plan.jars.len(), 1);
             assert_eq!(linked_plan.jars[0].artifact_id, "app-lib");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stable_hasher_matches_siphash_2_4_vector_and_is_deterministic() {
+        // RFC / SipHash-2-4 官方 15 字节标准测试向量
+        let mut h = StableHasher::with_keys(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+        let input: Vec<u8> = (0u8..15).collect();
+        h.write(&input);
+        assert_eq!(h.finish(), 0xa129_ca61_49be_45e5);
+        // 分片写入与整块写入结果必须一致
+        let mut chunked = StableHasher::with_keys(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+        chunked.write(&input[..3]);
+        chunked.write(&input[3..9]);
+        chunked.write(&input[9..]);
+        assert_eq!(chunked.finish(), 0xa129_ca61_49be_45e5);
+        assert_eq!(
+            fingerprint("org/example/demo/1.0/demo-1.0.jar"),
+            fingerprint("org/example/demo/1.0/demo-1.0.jar")
+        );
+    }
+
+    #[test]
+    fn broken_coord_handles_extra_closing_tag_without_underflow() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stray_lead = tmp.path().join("lead.xml");
+        fs::write(&stray_lead, "</stray><project/>")?;
+        assert_eq!(broken_coord(&stray_lead), None);
+
+        let stray_tail = tmp.path().join("tail.xml");
+        fs::write(
+            &stray_tail,
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project></stray>",
+        )?;
+        assert_eq!(
+            broken_coord(&stray_tail),
+            Some(("g".into(), "a".into(), "1".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collect_sources_resolves_basedir_properties_and_detects_unowned_old_mtime_edits()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("m2");
+        let web = root.join("web");
+        let core = root.join("core");
+        fs::create_dir_all(&web)?;
+        fs::create_dir_all(core.join("custom-src"))?;
+        fs::create_dir_all(core.join("extra-res"))?;
+        fs::write(
+            core.join("pom.xml"),
+            r#"<project>
+                <groupId>g</groupId><artifactId>core</artifactId><version>1.0</version>
+                <properties><extra.res>extra-res</extra.res></properties>
+                <build>
+                    <sourceDirectory>${project.basedir}/custom-src</sourceDirectory>
+                    <resources><resource><directory>${basedir}/${extra.res}</directory></resource></resources>
+                </build>
+            </project>"#,
+        )?;
+        fs::write(
+            web.join("pom.xml"),
+            r#"<project>
+                <groupId>g</groupId><artifactId>web</artifactId><version>1.0</version>
+                <dependencies><dependency><groupId>g</groupId><artifactId>core</artifactId><version>1.0</version></dependency></dependencies>
+            </project>"#,
+        )?;
+        let src_file = core.join("custom-src/A.java");
+        let res_file = core.join("extra-res/a.xml");
+        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let newer_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_001_000);
+        fs::write(&src_file, "class A {}")?;
+        fs::write(&res_file, "<a/>")?;
+        fs::File::options()
+            .write(true)
+            .open(&src_file)?
+            .set_modified(old_time)?;
+        fs::File::options()
+            .write(true)
+            .open(&res_file)?
+            .set_modified(old_time)?;
+
+        // 预先在仓库放置无来源记录的旧 JAR（模拟外部 mvn install），且时间戳晚于源码
+        let rdir = repo.join("g/core/1.0");
+        fs::create_dir_all(&rdir)?;
+        let repo_jar = rdir.join("core-1.0.jar");
+        let repo_pom = rdir.join("core-1.0.pom");
+        fs::write(&repo_jar, b"jar")?;
+        fs::write(&repo_pom, fs::read(core.join("pom.xml"))?)?;
+        fs::File::options()
+            .write(true)
+            .open(&repo_jar)?
+            .set_modified(newer_time)?;
+
+        // 首次热启动建立基线（零构建）
+        let mut first = plan_dependencies(&web, &repo, None)?;
+        assert!(first.is_empty());
+        first.state.begin()?;
+        first.state.finish()?;
+
+        // 模拟 git checkout：修改 custom-src 文件，且修改后时间戳仍早于 repo_jar
+        fs::write(&src_file, "class A { int x = 1; }")?;
+        fs::File::options()
+            .write(true)
+            .open(&src_file)?
+            .set_modified(old_time + std::time::Duration::from_secs(10))?;
+        let second = plan_dependencies(&web, &repo, None)?;
+        assert_eq!(second.jars.len(), 1);
+        assert_eq!(second.jars[0].artifact_id, "core");
+        assert!(
+            second.jars[0].clean,
+            "旧时间戳源码变更必须安排 clean，防止 maven-compiler 跳过重编"
+        );
+
+        // 同样验证 ${basedir}/${extra.res} 资源目录旧时间戳变更可识别并触发 clean
+        fs::write(&src_file, "class A {}")?;
+        fs::File::options()
+            .write(true)
+            .open(&src_file)?
+            .set_modified(old_time)?;
+        fs::write(&res_file, "<a v='2'/>")?;
+        fs::File::options()
+            .write(true)
+            .open(&res_file)?
+            .set_modified(old_time + std::time::Duration::from_secs(20))?;
+        let third = plan_dependencies(&web, &repo, None)?;
+        assert_eq!(third.jars.len(), 1);
+        assert_eq!(third.jars[0].artifact_id, "core");
+        assert!(
+            third.jars[0].clean,
+            "旧时间戳资源变更必须安排 clean，防止 maven-resources 跳过覆写"
+        );
+
+        // ${project.basedir}/. 指向模块根目录时不得误将 src/test 纳入源码扫描
+        let raw_bytes = fs::read(core.join("pom.xml"))?;
+        let pom = parse_pom(&raw_bytes)?;
+        let node = PomNode {
+            dir: core.clone(),
+            raw_bytes,
+            pom,
+            eff_group: None,
+            eff_version: None,
+        };
+        assert!(resolve_custom_source_dir(&node, "${project.basedir}/.").is_none());
+        assert!(resolve_custom_source_dir(&node, "${project.basedir}extra").is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要本机 javac 和 jar"]
+    fn java8_lambda_and_anonymous_class_body_change_reuses_downstream() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = canonicalize_clean(tmp.path())?;
+        let repo = root.join("repo");
+        let web = root.join("web");
+        let src = root.join("common/src/main/java");
+        fs::create_dir_all(&src)?;
+        let java = src.join("LambdaApi.java");
+        let write_src = |val: &str, extra_lambda: bool| -> Result<()> {
+            let extra = if extra_lambda {
+                "java.util.function.Supplier<Integer> s2 = () -> 42; s2.get();"
+            } else {
+                ""
+            };
+            fs::write(
+                &java,
+                format!(
+                    r#"public class LambdaApi {{
+                        public String run() {{
+                            java.util.function.Supplier<String> s = () -> "{val}";
+                            Runnable r = new Runnable() {{
+                                public void run() {{
+                                    String x = "{val}";
+                                    if (x.isEmpty()) throw new RuntimeException();
+                                }}
+                            }};
+                            r.run();
+                            {extra}
+                            return s.get();
+                        }}
+                    }}"#
+                ),
+            )?;
+            Ok(())
+        };
+        let compile_jar = || -> Result<()> {
+            let classes = root.join("common/classes");
+            if classes.exists() {
+                fs::remove_dir_all(&classes)?;
+            }
+            fs::create_dir_all(&classes)?;
+            assert!(
+                std::process::Command::new("javac")
+                    .args(["-proc:none", "-d"])
+                    .arg(&classes)
+                    .arg(&java)
+                    .status()?
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("jar")
+                    .arg("cf")
+                    .arg(repo.join("g/common/1/common-1.jar"))
+                    .arg("-C")
+                    .arg(&classes)
+                    .arg(".")
+                    .status()?
+                    .success()
+            );
+            Ok(())
+        };
+        write_src("v1", false)?;
+        fixture_module(&root, "common", "")?;
+        compile_jar()?;
+        fixture_module(&root, "service", &depends_on("common"))?;
+        fixture_module(&root, "web", &depends_on("service"))?;
+
+        let plan = || plan_dependencies(&web, &repo, Some(&root));
+        let mut base = plan()?.state;
+        base.begin()?;
+        base.finish()?;
+
+        // 1. 仅修改 Lambda 和匿名内部类方法体：真实 javac 字节码含 BootstrapMethods + EnclosingMethod，必须复用下游 service
+        std::thread::sleep(Duration::from_millis(20));
+        write_src("v2", false)?;
+        let mut body_edit = plan()?;
+        assert_eq!(body_edit.jars.len(), 2);
+        body_edit.state.begin()?;
+        compile_jar()?;
+        assert_eq!(
+            body_edit.state.reuse_after_first_install(),
+            1,
+            "真实 javac 编译的 Java 8 Lambda + 匿名内部类仅改方法体时必须复用下游"
+        );
+        body_edit.state.finish()?;
+
+        // 2. 新增一个 Lambda（改变合成 lambda$ 方法表）：必须保守拒绝复用，重建下游
+        std::thread::sleep(Duration::from_millis(20));
+        write_src("v3", true)?;
+        let mut added_lambda = plan()?;
+        assert_eq!(added_lambda.jars.len(), 2);
+        added_lambda.state.begin()?;
+        compile_jar()?;
+        assert_eq!(added_lambda.state.reuse_after_first_install(), 0);
+        install_pending(&added_lambda.state)?;
+        added_lambda.state.finish()?;
         Ok(())
     }
 }

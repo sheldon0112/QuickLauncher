@@ -125,12 +125,22 @@ fn stop_with(child: &mut Child, mut send: impl FnMut(&Child, i32) -> Result<bool
     Err("未能确认进程组退出".into())
 }
 
+fn lsof_bin() -> &'static str {
+    if std::path::Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else if std::path::Path::new("/usr/bin/lsof").is_file() {
+        "/usr/bin/lsof"
+    } else {
+        "lsof"
+    }
+}
+
 fn owns_listeners(port: u16, child: &Child) -> bool {
     let group = child.id() as i32;
     if group <= 1 || unsafe { libc::getpgid(group) } != group {
         return false;
     }
-    let Ok(out) = Command::new("/usr/sbin/lsof")
+    let Ok(out) = Command::new(lsof_bin())
         .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
         .output()
     else {
@@ -145,7 +155,7 @@ fn owns_listeners(port: u16, child: &Child) -> bool {
 }
 
 pub(crate) fn port_occupants(port: u16) -> Vec<super::PortOccupant> {
-    let Ok(out) = Command::new("/usr/sbin/lsof")
+    let Ok(out) = Command::new(lsof_bin())
         .args(["-nP", "-F", "pc", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
         .output()
     else {

@@ -43,6 +43,10 @@ async function windowFor(t, scenario) {
     };
     let seq = 0,
       opens = 0;
+    if (s === "corrupt-storage" || s === "quick-corrupt-storage") {
+      localStorage.aliases = "{broken json";
+      localStorage.favorites = "not-an-array";
+    }
     if (s === "groups") {
       localStorage.favorites = JSON.stringify(["Demo"]);
       items.push({ id: "Other/Web", project: "Other", port: 9082 });
@@ -89,7 +93,10 @@ async function windowFor(t, scenario) {
             : s === "manual-build-deps" ? { autoBuildDeps: false }
             : s === "quick-pref-residual" ? { scope: "running", runningAction: "logs", hideSuccess: false, clearQuery: false }
             : (s === "quick-browser-starting" || s === "quick-browser-building" || s === "quick-browser-no-url") ? { runningAction: "browser", hideBlur: false, hideSuccess: true }
-            : s === "quick-sorted" ? { sort: "name" } : {};
+            : s === "quick-sorted" ? { sort: "name" }
+            : s === "settings-case-select" ? { defaultJdk: "c:\\java\\jdk-17\\", defaultMaven: null }
+            : s === "settings-fallback-spaces" ? { defaultJdk: "C:\\Program Files", defaultMaven: null }
+            : {};
           return [{ ...defaults, ...custom, ...window.saved }, false, true];
         }
         if (["open_settings","save_preferences","show_logs","quick","request_update_check"].includes(cmd)) {
@@ -102,10 +109,11 @@ async function windowFor(t, scenario) {
           window.checks = (window.checks || 0) + 1;
           if (s === "latest" && window.checks === 1) await new Promise((r) => (window.finish = r));
           if (s === "offline") throw "网络不可用";
-          return ["0.2.0", s === "update" ? "0.3.0" : null];
+          return ["0.2.0", (s === "update" || s === "update-ok") ? "0.3.0" : null];
         }
         if (cmd === "install_update") {
           window.calls.push([cmd, a]);
+          if (s === "update-ok") return null;
           throw "请先停止所有服务";
         }
         if (cmd === "scan") {
@@ -204,7 +212,32 @@ async function windowFor(t, scenario) {
               log_more: !paused && end === 512, log_epoch: show ? 8 : 9, log_reset: !start, log_end: end,
             };
           }
-  if (s === "running-overview" || s === "running-single") {
+  if (s === "diagnosis-evicted-base") {
+            return {
+              states: { "Demo/Frame": "异常" },
+              ports: { "Demo/Frame": 9080 },
+              instances: {},
+              lines: ["line-100", "line-101", "ERROR 目标诊断行"],
+              log_epoch: 3,
+              log_start: 100,
+              log_end: 103,
+              log_reset: true,
+              log_more: false,
+              diagnosis: {
+                code: "JVM001",
+                title: "JVM 内存不足",
+                stage: "运行期间",
+                summary: "",
+                suggestions: ["检查内存"],
+                causes: [],
+                epoch: 3,
+                line: 102,
+                restart: false,
+                rebuild: false,
+              },
+            };
+          }
+  if (s === "running-overview" || s === "running-single" || s === "running-pending-stop") {
             const single = s === "running-single";
             return {
               ports: { "Demo/Frame": 9080, "Demo/Bidder": 9081 },
@@ -445,6 +478,29 @@ async function windowFor(t, scenario) {
               maven: [{ path: "/work/maven", version: "3.6.3" }],
             };
           }
+          if (s === "settings-fallback-spaces") throw new Error("工具不可用");
+          if (s === "settings-case-select") {
+            return {
+              configured: {},
+              ideaSettings: {},
+              jdk: [
+                { path: "C:\\Java\\jdk-8", version: "8" },
+                { path: "C:\\Java\\jdk-17", version: "17" },
+              ],
+              maven: [{ path: "C:\\Work\\Maven", version: "3.9.6" }],
+            };
+          }
+          if (s === "project-case-select") {
+            return {
+              configured: { Demo: { jdk: "c:\\java\\jdk-21\\", maven: null } },
+              ideaSettings: {},
+              jdk: [
+                { path: "C:\\Java\\jdk-8", version: "8" },
+                { path: "C:\\Java\\jdk-21", version: "21" },
+              ],
+              maven: [{ path: "C:\\Work\\Maven", version: "3.9.6" }],
+            };
+          }
           if (s === "win-default-maven-settings") {
             return {
               configured: {},
@@ -467,6 +523,12 @@ async function windowFor(t, scenario) {
           window.calls.push([cmd, a]);
           if (s === "copy-error") throw new Error("写入剪贴板失败");
           return null;
+        }
+        if (cmd === "action" && s === "running-pending-stop" && a.op === "stop") {
+          window.calls.push([cmd, a]);
+          return new Promise((resolve) => {
+            window.finishStop = resolve;
+          });
         }
         if (cmd === "action" && s === "running-overview" && a.op === "restart")
           throw new Error("端口 9080 已被占用：java (PID 12345)");
@@ -1449,12 +1511,19 @@ test("正式扫描后工具刷新失败不允许继续使用旧配置", async (t
   assert.deepEqual(await p.evaluate(() => window.calls), []);
 });
 
-test("新实例首页失败清除旧日志并从首页恢复", async (t) => {
+test("新实例首页失败清除旧日志并允许清屏恢复与从首页重试", async (t) => {
   const p = await windowFor(t, "epoch-error");
   await p.getByText("读取历史日志失败").waitFor();
   assert.equal(await p.locator(".output").getByText("上一实例日志").count(), 0);
   assert.ok(await p.getByTitle("复制全部日志").isDisabled());
-  await p.evaluate(() => { window.recover = true; });
+  // 首页失败时尽管当前 0 行日志，工具栏清空日志与右键清屏必须保持可用以供恢复
+  assert.equal(await p.getByTitle("清空日志").isDisabled(), false);
+  await p.locator(".output").click({ button: "right" });
+  assert.equal(await p.getByRole("button", { name: "清屏", exact: true }).isDisabled(), false);
+  await p.keyboard.press("Escape");
+  await p.getByTitle("清空日志").click();
+  await p.waitForFunction(() => window.calls.some(([c, a]) => c === "action" && a.op === "clear"));
+  await p.evaluate(() => { window.calls.length = 0; window.recover = true; });
   await p.locator(".output").getByText("新实例日志").waitFor();
   assert.equal(await p.evaluate(() => window.retry.since ?? 0), 0);
   await p.getByTitle("复制全部日志").click();
@@ -1846,4 +1915,153 @@ test("空态按钮禁用、移除购物袋图标，日志筛选空态支持临�
   await p.getByTitle("清空日志").waitFor();
   await p.getByRole("button", { name: "已显示全部" }).click();
   await p.locator(".output").getByText(/没有符合筛选条件的日志/).waitFor();
+});
+
+test("损坏的 localStorage 不导致主窗口或快捷窗口崩溃", async (t) => {
+  const p = await windowFor(t, "corrupt-storage");
+  await p.getByRole("heading", { name: "Demo" }).waitFor();
+  const q = await windowFor(t, "quick-corrupt-storage");
+  await q.locator(".matches button").first().waitFor();
+});
+
+test("中文输入法组合态不误触侧栏切换、快捷启动和日志搜索，弹窗关闭还原焦点", async (t) => {
+  // 1. 侧栏搜索 & 行内重命名 IME 防误触 + 焦点还原
+  const p = await windowFor(t, "groups");
+  const search = p.getByPlaceholder("搜索项目或应用");
+  await search.fill("Other");
+  await search.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
+  });
+  assert.equal(await p.locator("h1").innerText(), "Demo");
+
+  // 2. ProjectDialog / ScanManager / 行内重命名关闭还原焦点
+  const addBtn = p.getByRole("button", { name: "添加项目" });
+  await addBtn.focus();
+  await addBtn.click();
+  await p.locator("dialog[open]").waitFor();
+  await p.getByRole("button", { name: "取消" }).click();
+  await p.waitForFunction(() => document.activeElement?.textContent?.includes("添加项目"));
+
+  const scanBtn = p.locator("button.manage");
+  await scanBtn.focus();
+  await scanBtn.click();
+  await p.locator("dialog[open]").waitFor();
+  await p.locator("dialog[open] button[title='关闭']").click();
+  await p.waitForFunction(() => document.activeElement?.classList.contains("manage"));
+
+  const renameBtn = p.getByTitle("设置项目别名");
+  await renameBtn.focus();
+  await renameBtn.click();
+  const renameInput = p.getByPlaceholder("留空恢复目录名");
+  await renameInput.waitFor();
+  await p.waitForFunction(() => document.activeElement?.getAttribute("placeholder") === "留空恢复目录名");
+  await renameInput.press("Escape");
+  await p.waitForFunction(() => document.activeElement?.getAttribute("title") === "设置项目别名");
+
+  // 3. show-logs 关闭已打开的 RunningDialog 和 ScanManager
+  const r = await windowFor(t, "running-overview");
+  await r.locator(".running-btn").click();
+  await r.locator("dialog[open]").waitFor();
+  await r.evaluate(() => window.dispatchEvent(new CustomEvent("show-logs", { detail: "Demo/Frame" })));
+  assert.equal(await r.locator("dialog[open]").count(), 0);
+  await r.locator("button.manage").click();
+  await r.locator("dialog[open]").waitFor();
+  await r.evaluate(() => window.dispatchEvent(new CustomEvent("show-logs", { detail: "Demo/Frame" })));
+  assert.equal(await r.locator("dialog[open]").count(), 0);
+
+  // 3b. 日志搜索 IME 组合态防误触 + 点击关闭按钮与 Esc 还原焦点到搜索按钮
+  const findBtn = r.locator('[title^="搜索日志"]');
+  await findBtn.click();
+  const findInput = r.getByPlaceholder("搜索日志");
+  await findInput.fill("运行日志");
+  await findInput.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", isComposing: true, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+  });
+  assert.equal(await findInput.count(), 1);
+  await r.getByTitle("关闭搜索").click();
+  await r.waitForFunction(() => document.activeElement?.getAttribute("title")?.startsWith("搜索日志"));
+
+  // 4. 快捷窗口 IME 组合态下 Enter / ArrowDown / Escape 均不误触发
+  const q = await windowFor(t, "quick-normal");
+  const qInput = q.locator("input");
+  await q.locator(".matches button").first().waitFor();
+  await qInput.evaluate((el) => {
+    for (const key of ["Enter", "ArrowDown", "Escape"]) {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true }));
+    }
+  });
+  assert.deepEqual(await q.evaluate(() => window.calls), []);
+  assert.equal(await q.locator(".matches button.hit").innerText().then((s) => s.includes("Frame")), true);
+
+  // 5. 设置窗口复选框聚焦时按 Esc 可正常关闭
+  const s = await windowFor(t, "settings-load");
+  const cb = s.locator('input[type="checkbox"]').first();
+  await cb.focus();
+  await s.keyboard.press("Escape");
+  await s.waitForFunction(() => window.dismissed === true || window.calls?.some(([c]) => c === "dismiss"));
+});
+
+test("Windows 大小写路径下拉不空白、回退输入框保留空格且右键编辑还原侧栏焦点", async (t) => {
+  // 1. Settings <select> 大小写/尾斜杠等价匹配时仍选中有效项，不出现空白下拉
+  const sc = await windowFor(t, "settings-case-select");
+  const jdkSelect = sc.locator("#default-jdk");
+  await jdkSelect.waitFor();
+  assert.equal(await jdkSelect.inputValue(), "C:\\Java\\jdk-17");
+
+  // 2. Settings 回退 <input> 允许正常输入中间空格，仅在保存时 trim
+  const sf = await windowFor(t, "settings-fallback-spaces");
+  const jdkInput = sf.locator("#default-jdk");
+  await jdkInput.waitFor();
+  await jdkInput.fill("C:\\Program Files\\Java\\jdk-21 ");
+  assert.equal(await jdkInput.inputValue(), "C:\\Program Files\\Java\\jdk-21 ");
+  await sf.getByRole("button", { name: "保存" }).click();
+  await sf.waitForFunction(() => window.dismissed === true);
+  assert.equal(
+    await sf.evaluate(() => window.calls.find(([c]) => c === "save_preferences")?.[1]?.value?.defaultJdk),
+    "C:\\Program Files\\Java\\jdk-21",
+  );
+
+  // 3. ProjectDialog 大小写路径下拉选中正常，右键菜单编辑关闭后焦点回到侧栏项目按钮
+  const pc = await windowFor(t, "project-case-select");
+  const sidebarProj = pc.locator("nav button[title='Demo']");
+  await sidebarProj.click({ button: "right" });
+  await pc.locator(".project-menu button", { hasText: "编辑项目" }).click();
+  const dlg = pc.locator("dialog[open]");
+  await dlg.waitFor();
+  assert.equal(await dlg.locator("#jdk").inputValue(), "C:\\Java\\jdk-21");
+  await dlg.getByRole("button", { name: "取消" }).click();
+  await pc.waitForFunction(() => document.activeElement?.getAttribute("title") === "Demo");
+});
+
+test("RunningDialog 单项停服进行中禁用全部停止与关闭，淘汰日志基址下诊断精准定位，Windows 更新成功不锁死", async (t) => {
+  // 1. RunningDialog 单项 stop 在途时，全部停止、关闭与日志跳转必须同时禁用防并发
+  const rp = await windowFor(t, "running-pending-stop");
+  await rp.locator(".running-btn").click();
+  const dlg = rp.locator("dialog[open]");
+  await dlg.waitFor();
+  await dlg.locator(".stop-btn").first().click();
+  assert.equal(await dlg.getByRole("button", { name: "全部停止" }).isDisabled(), true);
+  assert.equal(await dlg.locator("button[title='关闭']").isDisabled(), true);
+  assert.equal(await dlg.locator("button[title='定位并查看日志']").first().isDisabled(), true);
+  await rp.evaluate(() => window.finishStop());
+  await rp.waitForFunction(() => !document.querySelector("dialog[open] button[title='关闭']")?.disabled);
+
+  // 2. 内存回退淘汰产生非零 log_start 时，诊断定位按绝对行号减 log_start 精准高亮目标行
+  const ev = await windowFor(t, "diagnosis-evicted-base");
+  await ev.getByRole("button", { name: "定位日志" }).click();
+  const highlighted = ev.locator(".diagnostic-line");
+  await highlighted.waitFor();
+  assert.equal(await highlighted.innerText(), "ERROR 目标诊断行");
+
+  // 3. 非 macOS 平台更新安装返回成功后复位 busy 并提示按安装程序完成更新
+  if (process.platform !== "darwin") {
+    const up = await windowFor(t, "update-ok");
+    const installBtn = up.getByRole("button", { name: "下载、安装并重启" });
+    await installBtn.waitFor();
+    await installBtn.click();
+    await up.locator(".update").filter({ hasText: "已启动安装程序，请按提示完成更新" }).waitFor();
+    assert.equal(await up.getByTitle("关闭更新提示").isDisabled(), false);
+  }
 });

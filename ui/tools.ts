@@ -11,7 +11,7 @@ export type Options = Record<Kind, { path: string; version: string }[]> & {
 export function version(options: Options, key: string, kind: Kind) {
   const path = options.configured[key]?.[kind];
   const entry = path
-    ? options[kind].find((o) => o.path === path)
+    ? options[kind].find((o) => samePath(o.path, path))
     : options[kind][0];
   return entry?.version ?? "未找到";
 }

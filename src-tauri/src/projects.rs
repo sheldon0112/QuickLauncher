@@ -108,7 +108,9 @@ pub(crate) struct Projects {
     idea_path: Option<PathBuf>,
     #[serde(default)]
     pub ignored: BTreeSet<Key>,
+    #[serde(default)]
     added: BTreeSet<PathBuf>,
+    #[serde(default)]
     hidden: BTreeSet<String>,
     #[serde(default)]
     tools: BTreeMap<String, Toolchain>,
@@ -251,14 +253,15 @@ impl Projects {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(error(e)),
         };
+        let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
         // 兼容旧版只保存手动目录数组的配置。
-        if let Ok(added) = serde_json::from_slice(&bytes) {
+        if let Ok(added) = serde_json::from_slice(clean) {
             return Ok(Self {
                 added,
                 ..Default::default()
             });
         }
-        serde_json::from_slice(&bytes).map_err(error)
+        serde_json::from_slice(clean).map_err(error)
     }
     pub(crate) fn write(&self, file: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(error)?;
@@ -279,6 +282,15 @@ impl Projects {
             self.tools.insert(key.into(), saved);
         }
     }
+    fn unhide(&mut self, root: &Path, project: &str, path: &Path) {
+        self.hidden.remove(project);
+        self.hidden
+            .retain(|k| !(Path::new(k).is_absolute() && path.starts_with(k)));
+        if let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.iter().next()) {
+            self.hidden.remove(name.to_string_lossy().as_ref());
+        }
+    }
+
     fn remove(&mut self, root: &Path, key: &str) {
         self.tools.remove(key);
         let added = std::mem::take(&mut self.added);
@@ -373,7 +385,7 @@ pub fn add_project(
         let defaults = crate::preferences::current(&app).default_tools();
         data.set_tools_with_defaults(&project, t, &defaults)?;
     }
-    data.hidden.remove(&project);
+    data.unhide(&root, &project, &path);
     data.added.insert(path);
     data.publish(&app, &file)?;
     if let Some(old) = previous.filter(|id| id != &key) {
@@ -440,6 +452,40 @@ fn removes_only_launcher_records() {
     let abs_str = abs.to_str().unwrap();
     assert_eq!(group(abs_str), abs_str);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unhide_clears_ancestor_hidden_entries_and_loads_minimal_bom_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = quicklauncher::canonicalize_clean(dir.path()).unwrap();
+    let custom_ws = root.join("custom_ws");
+    let proj = custom_ws.join("projA");
+    let web = proj.join("web");
+    fs::create_dir_all(&web).unwrap();
+    fs::write(
+        web.join("pom.xml"),
+        "<project><artifactId>web</artifactId><packaging>war</packaging></project>",
+    )
+    .unwrap();
+    let mut data = Projects::default();
+    data.hidden.insert(proj.to_string_lossy().into_owned());
+    assert!(!data.visible(&root, &web));
+    let project_key = data.project(&root, &web);
+    data.unhide(&root, &project_key, &web);
+    data.added.insert(web.clone());
+    assert!(data.visible(&root, &web));
+    let mut paths = BTreeSet::new();
+    let mut warnings = Vec::new();
+    data.merge(&root, &mut paths, &mut warnings);
+    assert!(paths.contains(&web));
+
+    // UTF-8 BOM 且省略 added/hidden 字段的精简对象也能正常加载
+    let file = root.join("projects.json");
+    let mut raw = vec![0xEF, 0xBB, 0xBF];
+    raw.extend_from_slice(br#"{"roots":[]}"#);
+    fs::write(&file, raw).unwrap();
+    let loaded = Projects::load(&file).unwrap();
+    assert!(loaded.added.is_empty() && loaded.hidden.is_empty());
 }
 
 pub(crate) fn load_for(app: &AppHandle) -> Result<Projects> {

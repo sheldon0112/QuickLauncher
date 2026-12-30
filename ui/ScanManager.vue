@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-vue-next";
 import type { ScanNotice, ScanSettings } from "./modules";
-import { isMac, revealLabel } from "./platform";
+import { createFocusRestorer, isMac, revealLabel, samePath } from "./platform";
 
 const notices = defineModel<ScanNotice[]>({ required: true });
 const props = defineProps<{
@@ -50,7 +50,7 @@ async function addRoot() {
   try {
     const path = await invoke<string | null>("pick_folder", { kind: "scan" });
     if (!path) return;
-    if (draft.value.roots.some((r) => r.path === path)) {
+    if (draft.value.roots.some((r) => samePath(r.path, path))) {
       error.value = "该目录已在列表中";
       return;
     }
@@ -86,6 +86,7 @@ const ignored = ref(false);
 const busy = ref(false);
 const error = ref("");
 const feedback = ref("");
+const focus = createFocusRestorer();
 const count = computed(() => notices.value.filter((n) => !n.ignored).length);
 const rows = computed(() =>
   notices.value.filter((n) => n.ignored === ignored.value),
@@ -97,9 +98,17 @@ function tab(value: boolean) {
   error.value = feedback.value = "";
 }
 function open() {
+  focus.capture();
   tab(false);
   dialog.value?.showModal();
 }
+function closeDialog() {
+  if (!busy.value && dialog.value?.open) dialog.value.close();
+}
+function onDialogClose() {
+  focus.restore();
+}
+defineExpose({ close: closeDialog });
 async function act(
   op: "ignore" | "restore" | "copy" | "reveal",
   items: ScanNotice[],
@@ -134,6 +143,7 @@ async function act(
     aria-label="扫描管理"
     @keydown.stop
     @cancel="busy && $event.preventDefault()"
+    @close="onDialogClose"
   >
     <div class="row">
       <h2>扫描管理</h2>
@@ -239,7 +249,7 @@ async function act(
       </div>
       <div class="row bottom">
         <button
-          v-if="defaultRoot && !draft.roots.some((r) => r.path === defaultRoot)"
+          v-if="defaultRoot && !draft.roots.some((r) => samePath(r.path, defaultRoot))"
           :disabled="busy"
           @click="draft.roots.push({ path: defaultRoot, enabled: true })"
         >

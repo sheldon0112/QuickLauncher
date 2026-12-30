@@ -50,6 +50,8 @@ import {
   formatModulePortOption,
   formatModuleTiming,
   formatPort,
+  readAliases,
+  readFavorites,
   stableRecord,
   syncPorts,
   type LogRow,
@@ -64,9 +66,9 @@ import {
   findShortcutLabel,
   isAbsPath,
   isMac,
+  isPathInside,
   joinDisplayPath,
   pathSegments,
-
   revealLabel,
 } from "./platform";
 const modules = ref<Mod[]>([]),
@@ -111,6 +113,7 @@ function toggleAllLogsOverride() {
 }
 let nextRowId = 1,
   logEpoch: number | undefined,
+  logBase = 0,
   logEnd: number | undefined;
 function toLogRow(text: string): LogRow {
   const level = /ERROR|Exception|FAILURE/.test(text)
@@ -122,9 +125,7 @@ function toLogRow(text: string): LogRow {
 }
 const group = (m: Mod) => m.project,
   name = (m: Mod) => baseName(m.id);
-const aliases = ref<Record<string, string>>(
-  JSON.parse(localStorage.aliases || "{}"),
-);
+const aliases = ref<Record<string, string>>(readAliases());
 const label = (p: string) =>
   aliases.value[p] || (isAbsPath(p) ? baseName(p) : p);
 const project = ref(localStorage.project || ""),
@@ -137,7 +138,12 @@ const diagnosisKey = computed(() =>
 watch(diagnosisKey, () => {
   diagnosisOpen.value = !!diagnosis.value;
 });
-const favorites = ref<string[]>(JSON.parse(localStorage.favorites || "[]"));
+const favorites = ref<string[]>(readFavorites());
+const renameInput = ref<HTMLInputElement>(),
+  renameBtn = ref<HTMLButtonElement>(),
+  findBtn = ref<HTMLButtonElement>(),
+  findBar = ref<HTMLDivElement>(),
+  scanManager = ref<InstanceType<typeof ScanManager>>();
 const busy = ref(new Set<string>()),
   externalBusy = ref(new Set<string>()),
   clearing = ref(false),
@@ -216,10 +222,25 @@ function star() {
     : [...favorites.value, p];
   localStorage.favorites = JSON.stringify(favorites.value);
 }
+function startRename() {
+  draft.value = label(project.value);
+  editing.value = true;
+  void nextTick(() => {
+    renameInput.value?.focus();
+    renameInput.value?.select();
+  });
+}
+function cancelRename() {
+  editing.value = false;
+  void nextTick(() => renameBtn.value?.focus());
+}
 function rename() {
-  aliases.value[project.value] = draft.value.trim();
+  const next = draft.value.trim();
+  if (next) aliases.value[project.value] = next;
+  else delete aliases.value[project.value];
   localStorage.aliases = JSON.stringify(aliases.value);
   editing.value = false;
+  void nextTick(() => renameBtn.value?.focus());
 }
 function resetLogHistory() {
   closeFind();
@@ -231,6 +252,7 @@ function resetLogHistory() {
   highlighted.value = undefined;
   resetRows([]);
   logEpoch = undefined;
+  logBase = 0;
   logEnd = undefined;
 }
 function resetLogView() {
@@ -396,8 +418,13 @@ const menu = ref<{
   x: number;
   y: number;
   selected?: string;
+  trigger?: HTMLElement | null;
 }>();
-const dialog = ref<{ mode: "add" | "edit" | "remove"; key: string }>();
+const dialog = ref<{
+  mode: "add" | "edit" | "remove";
+  key: string;
+  returnFocus?: HTMLElement | null;
+}>();
 function context(
   e: MouseEvent,
   kind: "project" | "log" | "update",
@@ -413,6 +440,7 @@ function context(
     x: Math.min(e.clientX, innerWidth - 184),
     y: Math.min(e.clientY, innerHeight - height),
     selected,
+    trigger: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
   };
 }
 function copyFromMenu(text?: string) {
@@ -423,8 +451,16 @@ function clearLog(id: string) {
   menu.value = undefined;
   if (id === current.value) void clearLogs(id);
 }
+function canClear(id = current.value) {
+  return Boolean(
+    id &&
+      !clearing.value &&
+      !busy.value.has(id) &&
+      (history.value.length || diagnosis.value || logWarning.value),
+  );
+}
 function requestToolbarClear() {
-  if (clearing.value || busy.value.has(current.value) || (!history.value.length && !diagnosis.value)) return;
+  if (!canClear()) return;
   if (!history.value.length || confirmClear.value) {
     resetClearConfirm();
     void clearLogs(current.value);
@@ -435,7 +471,11 @@ function requestToolbarClear() {
 }
 onUnmounted(resetClearConfirm);
 function showDialog(mode: "add" | "edit" | "remove") {
-  dialog.value = { mode, key: menu.value?.key || "" };
+  dialog.value = {
+    mode,
+    key: menu.value?.key || "",
+    returnFocus: menu.value?.trigger ?? null,
+  };
   menu.value = undefined;
 }
 function forget(key: string) {
@@ -457,7 +497,8 @@ async function saved(id: string, name: string) {
   }
   if (mode === "edit" && id === key) {
     void loadTools();
-    aliases.value[key] = name;
+    if (name) aliases.value[key] = name;
+    else delete aliases.value[key];
     localStorage.aliases = JSON.stringify(aliases.value);
     return;
   }
@@ -466,16 +507,7 @@ async function saved(id: string, name: string) {
   query.value = "";
   const inScanRoot =
     !isAbsPath(id) ||
-    settings.value.roots.some((r) => {
-      if (!r.enabled) return false;
-      if (r.path.endsWith("/") || r.path.endsWith("\\"))
-        return id.startsWith(r.path);
-      return (
-        id === r.path ||
-        id.startsWith(r.path + "/") ||
-        id.startsWith(r.path + "\\")
-      );
-    });
+    settings.value.roots.some((r) => r.enabled && isPathInside(id, r.path));
   // 工作区内重新添加可能解除 hidden 并恢复同项目其他 IDEA 模块，需要全量刷新；外部项目仅增量合并缓存。
   await scan(false, !inScanRoot);
   const m = modules.value.find((m) => m.id === id);
@@ -484,15 +516,18 @@ async function saved(id: string, name: string) {
   select(id);
   if (wasFavorite && !favorites.value.includes(project.value)) star();
   if (name) {
-    draft.value = name;
-    rename();
+    aliases.value[project.value] = name;
+    localStorage.aliases = JSON.stringify(aliases.value);
   }
 }
 window.addEventListener("blur", () => {
   menu.value = undefined;
   resetClearConfirm();
 });
-window.addEventListener("resize", () => (menu.value = undefined));
+window.addEventListener("resize", () => {
+  menu.value = undefined;
+  if (prefs.value?.wrap) viewport.value.measure();
+});
 // 按块测量换行后的实际高度，避免为每一行维护布局信息。
 const blockSize = 64;
 const viewport = useVirtualizer(computed(() => {
@@ -517,8 +552,26 @@ const spacers = computed(() => ({
   paddingTop: (blocks.value[0]?.start ?? 0) + "px",
   paddingBottom: Math.max(0, viewport.value.getTotalSize() - (blocks.value.at(-1)?.end ?? 0)) + "px",
 }));
-const { searching, term, findInput, hit, results, parts, centerMatch, move, openFind, closeFind } =
-  useLogSearch(lines, revealLogRow);
+const { searching, term, findInput, hit, results, parts, centerMatch, move, openFind, closeFind: closeLogFind } =
+  useLogSearch(lines, revealLogRow, log);
+function closeFind(restoreFocus: false | "force" | "if-inside" = false) {
+  const shouldRestore =
+    restoreFocus === "force" ||
+    (restoreFocus === "if-inside" &&
+      Boolean(findBar.value?.contains(document.activeElement)));
+  closeLogFind();
+  if (shouldRestore) void nextTick(() => findBtn.value?.focus());
+}
+function onFindEnter(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  e.preventDefault();
+  move(e.shiftKey ? -1 : 1);
+}
+function onFindArrow(e: KeyboardEvent, delta: number) {
+  if (e.isComposing) return;
+  e.preventDefault();
+  move(delta);
+}
 function revealLogRow(row: number) {
   const offset = viewport.value.getOffsetForIndex(Math.floor(row / blockSize), "center");
   if (offset) viewport.value.scrollToOffset(offset[0]);
@@ -535,11 +588,15 @@ function restoreFilter(levelChanged = false) {
     resetRows(history.value);
   }
 }
+function diagnosisRowIndex(line: number): number {
+  return line - logBase;
+}
 function locateDiagnosis() {
   const d = diagnosis.value;
   if (d?.line == null) return;
   closeFind();
-  if (logEpoch !== d.epoch || !history.value[d.line]) {
+  const row = diagnosisRowIndex(d.line);
+  if (logEpoch !== d.epoch || row < 0 || !history.value[row]) {
     locating = d;
     follow.value = true;
     void poll();
@@ -548,11 +605,19 @@ function locateDiagnosis() {
   locating = undefined;
   follow.value = false;
   lines.value = history.value;
-  highlighted.value = history.value[d.line].id;
+  highlighted.value = history.value[row].id;
   centerPending = true;
-  const row = d.line;
   void nextTick(() => {
-    if (centerPending) revealLogRow(row);
+    if (!centerPending) return;
+    revealLogRow(row);
+    void nextTick(() => {
+      if (!centerPending) return;
+      const el = log.value?.querySelector(".diagnostic-line");
+      if (el) {
+        centerPending = false;
+        el.scrollIntoView({ block: "center" });
+      }
+    });
   });
 }
 function centerDiagnosis(el: Element | null) {
@@ -576,6 +641,7 @@ const includeLogs = computed(() =>
   follow.value && !(searching.value && term.value && history.value.length),
 );
 window.addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
   if (menu.value) {
     menu.value = undefined;
     return;
@@ -585,10 +651,10 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (history.value.length || searching.value) openFind();
   }
-  if (e.key === "Escape" && searching.value) closeFind();
+  if (e.key === "Escape" && searching.value) closeFind("if-inside");
 });
 function updateFollow() {
-  if (searching.value || highlighted.value !== undefined) return;
+  if ((searching.value && term.value) || highlighted.value !== undefined) return;
   const el = log.value;
   if (!el || el.scrollHeight <= el.clientHeight) return;
   const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
@@ -653,9 +719,16 @@ async function poll() {
         ...(effectiveLevel.value === "all" ? rows : rows.filter(matchesLevel)),
       );
     } else {
+      logBase = s.log_start ?? 0;
       resetRows(s.lines.map(toLogRow));
     }
-    if (locating && s.diagnosis?.line != null && logEpoch === s.diagnosis.epoch && history.value[s.diagnosis.line]) {
+    if (
+      locating &&
+      s.diagnosis?.line != null &&
+      logEpoch === s.diagnosis.epoch &&
+      diagnosisRowIndex(s.diagnosis.line) >= 0 &&
+      history.value[diagnosisRowIndex(s.diagnosis.line)]
+    ) {
       locateDiagnosis();
       return;
     }
@@ -701,8 +774,7 @@ async function openExternal(
   }
 }
 async function clearLogs(id = current.value) {
-  if (!id || clearing.value || busy.value.has(id) || (!history.value.length && !diagnosis.value))
-    return;
+  if (!canClear(id)) return;
   clearing.value = true;
   resetClearConfirm();
   warning.value = "";
@@ -761,6 +833,8 @@ window.addEventListener("show-logs", (event) => {
   const id = typeof detail === "string" ? detail : detail.id;
   const target = modules.value.find(m => m.id === id);
   dialog.value = undefined;
+  showRunning.value = false;
+  scanManager.value?.close();
   menu.value = undefined;
   editing.value = false;
   if (!target) {
@@ -823,6 +897,7 @@ setInterval(() => {
       :title="label(dialog.key)"
       :editable="modules.some((m) => m.project === dialog?.key && m.editable)"
       :module-ids="modules.filter((m) => group(m) === dialog?.key).map((m) => m.id)"
+      :return-focus="dialog.returnFocus"
       @done="saved"
       @cancel="dialog = undefined"
     />
@@ -847,7 +922,7 @@ setInterval(() => {
         <button :disabled="!history.length" @click="copyFromMenu()">
           <Copy />复制全部日志
         </button>
-        <button :disabled="clearing || busy.has(menu.key) || (!history.length && !diagnosis)" @click="clearLog(menu.key)">
+        <button :disabled="!canClear(menu.key)" @click="clearLog(menu.key)">
           <Trash2 />清屏
         </button>
       </template>
@@ -865,7 +940,7 @@ setInterval(() => {
           v-model="query"
           placeholder="搜索项目或应用"
           type="search"
-          @keydown.enter="visible[0] && choose(visible[0])"
+          @keydown.enter="!$event.isComposing && visible[0] && choose(visible[0])"
       /></label>
       <button
         class="add-project"
@@ -926,6 +1001,7 @@ setInterval(() => {
       <div class="bar">
         <Boxes /> 本地项目 <ChevronRight /> {{ modules.length }} 个应用
         <ScanManager
+          ref="scanManager"
           v-model="diagnostics"
           :loading="loading"
           :settings="settings"
@@ -957,17 +1033,17 @@ setInterval(() => {
             <h1 v-if="!editing" :title="project">{{ label(project) }}</h1>
             <form v-else @submit.prevent="rename">
               <input
+                ref="renameInput"
                 v-model="draft"
                 placeholder="留空恢复目录名"
-                @keydown.esc="editing = false"
+                @keydown.enter="$event.isComposing && $event.preventDefault()"
+                @keydown.esc.stop="!$event.isComposing && cancelRename()"
               /><button>保存</button>
             </form>
             <button
+              ref="renameBtn"
               title="设置项目别名"
-              @click="
-                draft = label(project);
-                editing = true;
-              "
+              @click="startRename"
             >
               <Pencil />
             </button>
@@ -1115,6 +1191,7 @@ setInterval(() => {
               <Stethoscope />诊断
             </button>
             <button
+              ref="findBtn"
               :title="`搜索日志 ${findShortcutLabel}`"
               :disabled="!history.length && !searching"
               :class="{ blue: searching }"
@@ -1145,7 +1222,7 @@ setInterval(() => {
             <span class="tools-sep" aria-hidden="true" />
             <button
               :title="confirmClear ? '再次点击确认清空日志' : '清空日志'"
-              :disabled="clearing || busy.has(current) || (!history.length && !diagnosis)"
+              :disabled="!canClear()"
               :class="{ 'confirm-clear': confirmClear }"
               @pointerdown.stop
               @click="requestToolbarClear"
@@ -1171,16 +1248,14 @@ setInterval(() => {
           <div v-else-if="diagnosisOpen" class="diagnosis-hint" role="status">
             暂无失败诊断。启动失败或进程意外退出时，将自动显示原因和处理建议。
           </div>
-          <div v-if="searching" class="findbar">
+          <div v-if="searching" ref="findBar" class="findbar">
             <input
               ref="findInput"
               v-model="term"
               placeholder="搜索日志"
-              @keydown.enter.prevent="
-                !$event.isComposing && move($event.shiftKey ? -1 : 1)
-              "
-              @keydown.up.prevent="move(-1)"
-              @keydown.down.prevent="move(1)"
+              @keydown.enter="onFindEnter"
+              @keydown.up="onFindArrow($event, -1)"
+              @keydown.down="onFindArrow($event, 1)"
             />
             <span>{{ hit }} / {{ results.count }}</span>
             <button title="上一个" :disabled="!results.count" @click="move(-1)">
@@ -1189,7 +1264,7 @@ setInterval(() => {
             <button title="下一个" :disabled="!results.count" @click="move(1)">
               <ChevronDown />
             </button>
-            <button title="关闭搜索" @click="closeFind"><X /></button>
+            <button title="关闭搜索" @click="closeFind('force')"><X /></button>
           </div>
           <div
             class="output"

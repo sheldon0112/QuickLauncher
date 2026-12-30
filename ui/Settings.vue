@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { SlidersHorizontal, Search, Terminal, Bell, RotateCcw } from "lucide-vue-next";
+import { samePath } from "./platform";
 import { autoStart, combination, loadPreferences, prefs, prefsError, registered, shortcutLabel, theme } from "./preferences";
 import type { Kind, Options } from "./tools";
 
@@ -52,6 +53,7 @@ function selectTab(index: number) {
   clearShortcutHint();
 }
 function record(e: KeyboardEvent) {
+  if (e.isComposing) return;
   if (e.key === "Tab") return;
   if (e.key === "Escape") {
     e.preventDefault();
@@ -97,17 +99,26 @@ async function checkUpdate() {
   catch (e) { error.value = String(e); }
 }
 window.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || e.defaultPrevented) return;
-  const tag = (document.activeElement as HTMLElement | null)?.tagName;
-  if (prefs.value && (tag === "INPUT" || tag === "SELECT")) return;
+  if (e.isComposing || e.key !== "Escape" || e.defaultPrevented) return;
+  const active = document.activeElement as HTMLInputElement | null;
+  const tag = active?.tagName;
+  if (prefs.value && ((tag === "INPUT" && active?.type !== "checkbox") || tag === "SELECT")) return;
   close();
 });
 function close() {
   if (!busy.value) void invoke("dismiss");
 }
+function matchedToolPath(kind: Kind, value: string | null | undefined): string {
+  if (!value) return "";
+  return toolOptions.value?.[kind].find((item) => samePath(item.path, value))?.path ?? value;
+}
 async function save() {
   busy.value = true;
   try {
+    if (prefs.value) {
+      prefs.value.defaultJdk = prefs.value.defaultJdk?.trim() || null;
+      prefs.value.defaultMaven = prefs.value.defaultMaven?.trim() || null;
+    }
     await invoke("save_preferences", { value: prefs.value, autoStart: autoStart.value });
     if (themeEdited) localStorage.theme = theme.value;
     await invoke("dismiss");
@@ -140,7 +151,7 @@ async function save() {
                 <select
                   v-if="toolOptions"
                   :id="`default-${t.kind}`"
-                  :value="prefs[t.field] ?? ''"
+                  :value="matchedToolPath(t.kind, prefs[t.field])"
                   @change="prefs[t.field] = ($event.target as HTMLSelectElement).value || null"
                 >
                   <option value="">跟随系统默认</option>
@@ -148,7 +159,7 @@ async function save() {
                     {{ item.version }} — {{ item.path }}
                   </option>
                   <option
-                    v-if="prefs[t.field] && !toolOptions[t.kind].some((item) => item.path === prefs![t.field])"
+                    v-if="prefs[t.field] && !toolOptions[t.kind].some((item) => samePath(item.path, prefs![t.field]!))"
                     :value="prefs[t.field]!"
                   >
                     自定义 — {{ prefs[t.field] }}

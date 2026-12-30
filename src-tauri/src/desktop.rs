@@ -331,7 +331,7 @@ fn collect_active_items(app: &AppHandle) -> Vec<ActiveTrayItem> {
             j.module.port,
             status.to_owned(),
             j.busy,
-            !j.busy && out.url.is_some() && out.ready,
+            !j.busy && status == "运行中" && out.url.is_some(),
         ));
     }
     let pairs: Vec<(String, String)> = raw
@@ -355,6 +355,17 @@ fn collect_active_items(app: &AppHandle) -> Vec<ActiveTrayItem> {
         .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     list
+}
+
+fn escape_tray_menu_text(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        text.replace('&', "&&")
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_owned()
+    }
 }
 
 fn build_tray_menu(
@@ -384,7 +395,10 @@ fn build_tray_menu(
                 .port
                 .map(|p| format!(" :{p}"))
                 .unwrap_or_else(|| " · 端口待定".into());
-            let label = format!("{}{} · {}", item.display_name, port_text, item.status);
+            let label = escape_tray_menu_text(&format!(
+                "{}{} · {}",
+                item.display_name, port_text, item.status
+            ));
             let open_browser =
                 MenuItemBuilder::with_id(format!("svc:browser:{}", item.id), "打开浏览器")
                     .enabled(item.has_url)
@@ -456,16 +470,18 @@ pub fn sync_tray(app: &AppHandle) {
     if *last == fp {
         return;
     }
-    if let Ok(menu) = build_tray_menu(app, &quick_title, &active) {
-        let _ = tray.set_menu(Some(menu));
-    }
+    let updated = build_tray_menu(app, &quick_title, &active)
+        .and_then(|menu| tray.set_menu(Some(menu)))
+        .is_ok();
     let tooltip = if active.is_empty() {
         "QuickLauncher".to_owned()
     } else {
         format!("QuickLauncher · {} 个服务运行中", active.len())
     };
     let _ = tray.set_tooltip(Some(&tooltip));
-    *last = fp;
+    if updated {
+        *last = fp;
+    }
 }
 
 fn run_tray_stop_all(app: AppHandle) {
@@ -710,5 +726,10 @@ mod tests {
         let cut = truncate_notice_body(&long);
         assert_eq!(cut.chars().count(), 201);
         assert!(cut.ends_with('…'));
+
+        #[cfg(windows)]
+        assert_eq!(escape_tray_menu_text("A&B · web"), "A&&B · web");
+        #[cfg(not(windows))]
+        assert_eq!(escape_tray_menu_text("A&B · web"), "A&B · web");
     }
 }

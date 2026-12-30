@@ -178,9 +178,22 @@ pub fn discover_mavens() -> BTreeSet<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
+        for key in ["MAVEN_HOME", "M2_HOME"] {
+            if let Some(m) = env::var_os(key) {
+                mavens.insert(PathBuf::from(m));
+            }
+        }
+        if let Some(u) = &user {
+            mavens.insert(u.join("work/maven"));
+        }
         mavens.extend([
+            PathBuf::from("/Applications/IntelliJ IDEA.app/Contents/plugins/maven/lib/maven3"),
             PathBuf::from(
                 "/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3",
+            ),
+            PathBuf::from("/Applications/IntelliJ IDEA CE.app/Contents/plugins/maven/lib/maven3"),
+            PathBuf::from(
+                "/Applications/IntelliJ IDEA CE.app/Contents/plugins/maven-plugin/lib/maven3",
             ),
             PathBuf::from("/opt/homebrew/opt/maven/libexec"),
             PathBuf::from("/usr/local/opt/maven/libexec"),
@@ -224,6 +237,7 @@ pub fn discover_mavens() -> BTreeSet<PathBuf> {
                 .flatten()
             {
                 mavens.insert(entry.path().join(r"plugins\maven\lib\maven3"));
+                mavens.insert(entry.path().join(r"plugins\maven-plugin\lib\maven3"));
             }
         }
         if let Some(local) = env::var_os("LOCALAPPDATA") {
@@ -236,6 +250,7 @@ pub fn discover_mavens() -> BTreeSet<PathBuf> {
                     .contains("intellij idea")
                 {
                     mavens.insert(entry.path().join(r"plugins\maven\lib\maven3"));
+                    mavens.insert(entry.path().join(r"plugins\maven-plugin\lib\maven3"));
                 }
             }
         }
@@ -288,6 +303,44 @@ fn default_windows_maven() -> Result<PathBuf> {
         .unwrap_or(work_maven))
 }
 
+#[cfg(not(windows))]
+fn default_unix_jdk() -> PathBuf {
+    let legacy = PathBuf::from("/Library/Java/JavaVirtualMachines/jdk1.8.0_201.jdk/Contents/Home");
+    if has_jdk(&legacy) {
+        return legacy;
+    }
+    if let Some(java_home) = env::var_os("JAVA_HOME") {
+        let p = PathBuf::from(java_home);
+        if has_jdk(&p) {
+            return p;
+        }
+    }
+    discover_jdks()
+        .into_iter()
+        .find(|p| has_jdk(p))
+        .unwrap_or(legacy)
+}
+
+#[cfg(not(windows))]
+fn default_unix_maven() -> Result<PathBuf> {
+    let work_maven = home()?.join("maven");
+    if has_maven(&work_maven) {
+        return Ok(work_maven);
+    }
+    for key in ["MAVEN_HOME", "M2_HOME"] {
+        if let Some(val) = env::var_os(key) {
+            let p = PathBuf::from(val);
+            if has_maven(&p) {
+                return Ok(p);
+            }
+        }
+    }
+    Ok(discover_mavens()
+        .into_iter()
+        .find(|p| has_maven(p))
+        .unwrap_or(work_maven))
+}
+
 impl Toolchain {
     pub fn with_defaults(&self, defaults: &Toolchain) -> Toolchain {
         Toolchain {
@@ -324,9 +377,7 @@ impl Toolchain {
         #[cfg(windows)]
         let java = self.jdk.clone().unwrap_or_else(default_windows_jdk);
         #[cfg(not(windows))]
-        let java = self.jdk.clone().unwrap_or_else(|| {
-            "/Library/Java/JavaVirtualMachines/jdk1.8.0_201.jdk/Contents/Home".into()
-        });
+        let java = self.jdk.clone().unwrap_or_else(default_unix_jdk);
 
         #[cfg(windows)]
         let maven = match &self.maven {
@@ -334,7 +385,10 @@ impl Toolchain {
             None => default_windows_maven()?,
         };
         #[cfg(not(windows))]
-        let maven = self.maven.clone().unwrap_or(home()?.join("maven"));
+        let maven = match &self.maven {
+            Some(m) => m.clone(),
+            None => default_unix_maven()?,
+        };
 
         Ok((java, maven))
     }
@@ -414,7 +468,9 @@ impl ResolvedToolchain {
 
     pub(crate) fn command(&self) -> Command {
         let mut cmd = Command::new(&self.mvn_bin);
-        cmd.env("JAVA_HOME", &self.jdk)
+        // 清除外部 JAVACMD，避免 mvn/mvn.cmd 优先使用外部 Java 绕过已选 JDK 与构建指纹。
+        cmd.env_remove("JAVACMD")
+            .env("JAVA_HOME", &self.jdk)
             .env("MAVEN_HOME", &self.maven)
             .env("M2_HOME", &self.maven)
             .env("PATH", &self.path_env);
@@ -903,9 +959,16 @@ impl BuildSettings {
         if selected.is_some() && !has_maven_settings(&user_file) {
             return Err(format!("未找到 Maven 配置文件 {}", user_file.display()).into());
         }
-        let global = maven
-            .map(|m| m.join("conf/settings.xml"))
-            .filter(|p| p != &user_file);
+        let user_canon = canonicalize_clean(&user_file).ok();
+        let global = maven.map(|m| m.join("conf/settings.xml")).filter(|p| {
+            if p == &user_file {
+                return false;
+            }
+            match (&user_canon, canonicalize_clean(p).ok()) {
+                (Some(a), Some(b)) => a != &b,
+                _ => true,
+            }
+        });
         for path in std::iter::once(user_file).chain(global) {
             let bytes = read_settings(&path)?;
             if bytes.is_none() && selected == Some(&path) {

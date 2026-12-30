@@ -3,6 +3,7 @@ import type { LogRow } from "./modules";
 export function useLogSearch(
   lines: Ref<LogRow[]>,
   reveal: (row: number) => void,
+  container?: Ref<HTMLElement | undefined>,
 ) {
   const searching = ref(false),
     term = ref(""),
@@ -43,6 +44,14 @@ export function useLogSearch(
     }
     pending = true;
     reveal(low - 1);
+    void nextTick(() => {
+      if (!pending) return;
+      const el = container?.value?.querySelector("mark.current");
+      if (el) {
+        pending = false;
+        el.scrollIntoView({ block: "center" });
+      }
+    });
   }
   function centerMatch(el: Element | null) {
     if (!el || !pending) return;
@@ -51,6 +60,10 @@ export function useLogSearch(
   }
   watch([term, lines, () => lines.value.length], () => {
     hit.value = results.value.count ? 1 : 0;
+    if (!results.value.count) {
+      pending = false;
+      return;
+    }
     move(0);
   });
   function openFind() {
@@ -61,6 +74,7 @@ export function useLogSearch(
     });
   }
   function closeFind() {
+    pending = false;
     searching.value = false;
     term.value = "";
   }

@@ -2,7 +2,7 @@
 import { computed, ref, nextTick, watch, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, Play, RotateCw, PanelTop, Square, Settings, Globe, Terminal } from "lucide-vue-next";
-import { canOpenBrowser, formatPort, stableRecord, syncPorts, type Module, type Snapshot } from "./modules";
+import { canOpenBrowser, formatPort, readAliases, readFavorites, stableRecord, syncPorts, type Module, type Snapshot } from "./modules";
 import { baseName, isAbsPath, pathSegments } from "./platform";
 import { prefs, theme, shortcutLabel, openSettings } from "./preferences";
 const input = ref<HTMLInputElement>(),
@@ -129,8 +129,8 @@ async function load(ticket: number) {
 function open() {
   invalidate();
   currentProject.value = localStorage.project || "";
-  favorites.value = JSON.parse(localStorage.favorites || "[]");
-  aliases.value = JSON.parse(localStorage.aliases || "{}");
+  favorites.value = readFavorites();
+  aliases.value = readAliases();
   if (prefs.value!.clearQuery) query.value = "";
   selected.value = 0;
   warning.value = "";
@@ -177,6 +177,24 @@ function move(n: number) {
   if (selected.value < 0) selected.value = n > 0 ? 0 : len - 1;
   else selected.value = (selected.value + n + len) % len;
 }
+function onShellKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  if (e.key === "Escape") {
+    void dismiss();
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    move(1);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    move(-1);
+  }
+}
+function onSearchEnter(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  void run(results.value[selected.value], e.shiftKey ? "stop" : undefined);
+}
 watch(query, () => {
   selected.value = 0;
   warning.value = "";
@@ -212,9 +230,7 @@ setInterval(() => {
   <div
     class="quick shell"
     :data-theme="theme"
-    @keydown.esc="dismiss"
-    @keydown.down.prevent="move(1)"
-    @keydown.up.prevent="move(-1)"
+    @keydown="onShellKeydown"
   >
     <div class="search-bar"
       ><Search /><input
@@ -222,11 +238,7 @@ setInterval(() => {
         v-model="query"
         aria-label="搜索项目、应用或端口"
         placeholder="搜索项目、应用或端口"
-        @keydown.enter.prevent="
-          !$event.isComposing &&
-          !$event.repeat &&
-          run(results[selected], $event.shiftKey ? 'stop' : undefined)
-        "
+        @keydown.enter="onSearchEnter"
       /><kbd>{{ shortcutLabel }}</kbd><button title="设置" @click.prevent="openSettings"><Settings /></button></div
     >
     <div class="matches">

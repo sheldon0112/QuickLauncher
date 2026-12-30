@@ -96,6 +96,9 @@ impl Output {
     fn push_line(&mut self, line: String) {
         self.archive.hot_bytes += line.len();
         self.lines.push(line);
+        if self.archive.failed {
+            self.archive.evict_fallback(&mut self.lines);
+        }
     }
 
     fn clear(&mut self) {
@@ -115,6 +118,7 @@ impl Output {
         self.building = false;
         self.url = None;
         self.started_at = None;
+        self.started_instant = None;
         self.ready_ms = None;
         self.push_line("已停止服务".into());
     }
@@ -197,12 +201,11 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                     let index = out.archive.count + out.lines.len();
                     out.evidence.record(index, &line);
                 }
-                if detect_serve {
-                    if let Some((_, url)) = line.split_once("Running war on http://localhost:") {
-                        out.url = Some(format!(
-                            "http://localhost:{}/",
-                            url.trim().trim_end_matches('/')
-                        ));
+                if detect_serve && !out.stopping {
+                    if let Some((_, url)) = line.split_once("Running war on http://localhost:")
+                        && let Some(clean_url) = platform::extract_localhost_url(url)
+                    {
+                        out.url = Some(clean_url);
                     }
                     if line.contains("Starting ProtocolHandler") && !out.ready {
                         // 就绪前的可恢复异常不能解释日后的异常退出。
@@ -215,8 +218,14 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                                 out.started_instant.map(|t| t.elapsed().as_millis() as u64);
                         }
                     }
-                    if (line.contains("BUILD FAILURE") || line.contains("startup failed"))
-                        && !out.stopping
+                    if line.contains("BUILD FAILURE")
+                        || line.contains("startup failed")
+                        || line.contains(
+                            "Failed to initialize end point associated with ProtocolHandler",
+                        )
+                        || line.contains(
+                            "Failed to start end point associated with ProtocolHandler",
+                        )
                     {
                         out.evidence.preflight = None;
                         out.failed = true;
@@ -258,6 +267,10 @@ impl ScanCancel {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn is_cancelled(&self, ticket: u64) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed) != ticket
     }
@@ -270,8 +283,13 @@ async fn scan(app: tauri::AppHandle, cached: Option<bool>) -> Result<Scan> {
         let jobs = app.state::<Jobs>();
         let cached = cached.unwrap_or(false);
         let cancel_state = app.state::<ScanCancel>();
-        let ticket = (!cached).then(|| cancel_state.begin());
-        let is_cancelled = || ticket.is_some_and(|t| cancel_state.is_cancelled(t));
+        // 缓存扫描不取消在途全量扫描，但若期间触发了更新的全量扫描或配置变更则主动放弃覆盖写回。
+        let ticket = if cached {
+            cancel_state.current()
+        } else {
+            cancel_state.begin()
+        };
+        let is_cancelled = || cancel_state.is_cancelled(ticket);
         let (warnings, settings) = load_catalog_with_cancel(
             &jobs,
             &root,
@@ -418,6 +436,8 @@ struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     log_epoch: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    log_start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     log_end: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_reset: Option<bool>,
@@ -464,6 +484,7 @@ fn read_snapshot_since(
         urls: HashMap::new(),
         lines: vec![],
         log_epoch: None,
+        log_start: None,
         log_end: None,
         log_reset: None,
     };
@@ -534,9 +555,16 @@ fn read_snapshot_since(
         {
             data.diagnosis = None;
         }
+        if let Some(d) = data.diagnosis.as_mut()
+            && d.line.is_some_and(|l| l < out.archive.floor)
+        {
+            d.line = None;
+        }
         let cursor = since.filter(|_| epoch == Some(out.epoch));
+        let floor = out.archive.floor as u64;
+        let reset = cursor.is_none() || cursor.is_some_and(|c| c < floor);
         let total = out.archive.count + out.lines.len();
-        let start = cursor.unwrap_or(0).min(total as u64) as usize;
+        let start = cursor.unwrap_or(0).max(floor).min(total as u64) as usize;
         data.log_epoch = Some(out.epoch);
         if let Some((base, page)) = out.archive.page(start) {
             drop(out);
@@ -548,8 +576,9 @@ fn read_snapshot_since(
             data.lines = log_archive::limited(&out.lines[start - out.archive.count..]).to_vec();
         }
         let end = start + data.lines.len();
+        data.log_start = Some(start as u64);
         data.log_end = Some(end as u64);
-        data.log_reset = Some(cursor.is_none());
+        data.log_reset = Some(reset);
         data.log_more = data.log_error.is_none() && end < total;
     }
     if let Some(list) = data.catalog.as_mut() {
@@ -632,7 +661,7 @@ fn resolve_module_browser_url(jobs: &Jobs, id: &str) -> Result<String> {
         .into());
     }
     let out = j.output.lock().unwrap();
-    if !out.ready {
+    if !out.ready || out.failed || out.stop_failed || out.process_issue.is_some() {
         return Err("服务尚未就绪".into());
     }
     out.url.clone().ok_or_else(|| "未识别到 Tomcat 地址".into())
@@ -1122,4 +1151,34 @@ fn diagnosis_tracks_archived_rows_paused_snapshot_and_same_named_modules() {
     output.lock().unwrap().clear();
     assert!(read_snapshot(&jobs, "one/web").diagnosis.is_none());
     assert!(read_snapshot(&jobs, "").failures.is_empty());
+}
+
+#[test]
+fn pump_detects_tomcat_protocol_handler_bind_failure_without_exit() {
+    let jobs = Jobs::default();
+    let job = process::test_job("demo/web", Default::default(), None);
+    let output = job.output.clone();
+    jobs.lock().unwrap().insert("demo/web".into(), job);
+    let payload = concat!(
+        "严重: Failed to initialize end point associated with ProtocolHandler [\"http-bio-60202\"]\n",
+        "java.net.BindException: Address already in use: JVM_Bind <null>:60202\n",
+        "信息: Starting Servlet Engine: Apache Tomcat/7.0.47\n"
+    );
+    pump(std::io::Cursor::new(payload), output.clone(), true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let out = output.lock().unwrap();
+        if out.failed && out.lines.len() == 3 {
+            assert!(!out.ready);
+            break;
+        }
+        drop(out);
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let snap = read_snapshot(&jobs, "demo/web");
+    let d = snap.diagnosis.expect("应立即识别 Tomcat 端口绑定失败");
+    assert_eq!(d.code, "NET001");
+    assert_eq!(d.title, "端口被占用");
+    assert_eq!(d.line, Some(1));
 }

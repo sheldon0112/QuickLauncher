@@ -201,16 +201,14 @@ pub(crate) fn check_port(port: u16, owner: Option<&ManagedProcess>) -> Result<()
         return res;
     }
     if let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
-        if is_port_conflict_error(&e)
-            && let Some(child) = owner
-            && child.owns_port_listeners(port)
-        {
-            return Ok(());
+        let owned = is_port_conflict_error(&e)
+            && owner.is_some_and(|child| child.owns_port_listeners(port));
+        if !owned {
+            return Err(format_port_conflict(port, &e));
         }
-        return Err(format_port_conflict(port, &e));
     }
     if let Err(e) = TcpListener::bind(("::1", port))
-        && e.kind() == io::ErrorKind::AddrInUse
+        && is_port_conflict_error(&e)
     {
         if let Some(child) = owner
             && child.owns_port_listeners(port)
@@ -375,7 +373,7 @@ fn perform_request(
                     }
                     entries.get_mut(id).unwrap().pending = target;
                 }
-                check_port(p, child.as_ref().filter(|_| port == target))?;
+                check_port(p, child.as_ref())?;
             }
             // 预检只构造计划，保留旧管线正在使用的聚合 POM。
             let planning = std::time::Instant::now();
@@ -621,6 +619,17 @@ fn start_pipeline(
     );
 }
 
+fn record_stage_failure(out: &mut Output, stage: &'static str, message: &str) {
+    let classified =
+        crate::launch_diagnosis::preflight_with_stage(message, stage, false, out.epoch);
+    if classified.code != "QL000" {
+        out.evidence.preflight = Some(classified);
+    } else {
+        let index = out.archive.count + out.lines.len();
+        out.evidence.record(index, message);
+    }
+}
+
 fn fail_wait(j: &mut Job, message: &str) {
     j.pipeline = None;
     j.instance = None;
@@ -628,8 +637,7 @@ fn fail_wait(j: &mut Job, message: &str) {
     out.failed = true;
     out.building = false;
     out.exited = true;
-    let index = out.archive.count + out.lines.len();
-    out.evidence.record(index, message);
+    record_stage_failure(&mut out, "依赖构建", message);
     out.push_line(format!("[QuickLauncher] {message}"));
 }
 
@@ -838,8 +846,10 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     }
                 });
                 if attached.is_none() {
-                    if let Some(mut p) = proc {
-                        let _ = p.stop();
+                    if let Some(mut p) = proc
+                        && let Err(e) = p.stop()
+                    {
+                        eprintln!("[QuickLauncher] 中止过渡阶段进程失败：{e}");
                     }
                     return;
                 }
@@ -857,8 +867,8 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     out.failed = true;
                     out.exited = true;
                     out.evidence.begin(!is_serve);
-                    let index = out.archive.count + out.lines.len();
-                    out.evidence.record(index, &e);
+                    let stage = if is_serve { "Tomcat 启动" } else { "依赖构建" };
+                    record_stage_failure(&mut out, stage, &e);
                     out.push_line(format!("[QuickLauncher] 启动后续阶段失败：{e}"));
                 });
                 return;
@@ -889,6 +899,12 @@ pub fn install_if_idle(jobs: &Jobs, install: impl FnOnce() -> Result<()>) -> Res
         *closing = true;
     }
     let result = install();
+    // Windows 下 NSIS 安装程序在独立进程中执行，若未立即结束当前应用或用户取消安装，需释放 CLOSING 防止永久锁死。
+    #[cfg(windows)]
+    {
+        *CLOSING.write().unwrap() = false;
+    }
+    #[cfg(not(windows))]
     if result.is_err() {
         *CLOSING.write().unwrap() = false;
     }
@@ -947,24 +963,36 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
     let results: Vec<(String, Option<ManagedProcess>, Result<()>)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(targets.len());
         for (id, mut child, output) in targets {
-            handles.push(scope.spawn(move || {
-                output.lock().unwrap().stopping = true;
-                match child.stop() {
-                    Ok(()) => {
-                        output.lock().unwrap().mark_stopped();
-                        (id, None, Ok(()))
+            let id_for_panic = id.clone();
+            handles.push((
+                id_for_panic,
+                scope.spawn(move || {
+                    output.lock().unwrap().stopping = true;
+                    match child.stop() {
+                        Ok(()) => {
+                            output.lock().unwrap().mark_stopped();
+                            (id, None, Ok(()))
+                        }
+                        Err(e) => {
+                            let mut out = output.lock().unwrap();
+                            out.stopping = false;
+                            out.building = false;
+                            out.stop_failed = true;
+                            out.evidence.preflight = None;
+                            out.push_line(format!("停止失败：{e}"));
+                            (id, Some(child), Err(e))
+                        }
                     }
-                    Err(e) => {
-                        let mut out = output.lock().unwrap();
-                        out.stopping = false;
-                        out.stop_failed = true;
-                        out.push_line(format!("停止失败：{e}"));
-                        (id, Some(child), Err(e))
-                    }
-                }
-            }));
+                }),
+            ));
         }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        handles
+            .into_iter()
+            .map(|(id, h)| match h.join() {
+                Ok(res) => res,
+                Err(_) => (id, None, Err("停止线程异常中止".into())),
+            })
+            .collect()
     });
     let mut errors = Vec::new();
     {
@@ -980,6 +1008,9 @@ pub fn stop_all(jobs: &Jobs) -> Result<usize> {
                     }
                     Err(e) => {
                         j.child = child;
+                        if j.child.is_none() {
+                            j.instance = None;
+                        }
                         j.cancel_pipeline();
                         errors.push(format!("{id}：{e}"));
                     }
@@ -1129,5 +1160,39 @@ mod tests {
         let mut out = entries["demo/web"].output.lock().unwrap();
         assert!(!out.failed && !out.exited);
         assert_eq!(out.notice(), None);
+    }
+
+    #[test]
+    fn record_stage_failure_classifies_preflight_errors_and_preserves_shared_build_line() {
+        let mut out = Output::default();
+        out.failed = true;
+        out.exited = true;
+        record_stage_failure(&mut out, "Tomcat 启动", "端口 8080 已被占用：java (PID 42)");
+        let port_report = out
+            .evidence
+            .snapshot(true, true, false, out.epoch)
+            .unwrap()
+            .resolve();
+        assert_eq!((port_report.code, port_report.stage), ("NET001", "Tomcat 启动"));
+
+        let mut out_cfg = Output::default();
+        record_stage_failure(&mut out_cfg, "依赖构建", "Maven 配置文件无效 /a/settings.xml：错误");
+        let cfg_report = out_cfg
+            .evidence
+            .snapshot(true, true, false, out_cfg.epoch)
+            .unwrap()
+            .resolve();
+        assert_eq!((cfg_report.code, cfg_report.stage), ("ENV003", "依赖构建"));
+
+        let mut out_shared = Output::default();
+        out_shared.evidence.begin(true);
+        record_stage_failure(&mut out_shared, "依赖构建", "共享依赖构建失败或已停止");
+        let shared_report = out_shared
+            .evidence
+            .snapshot(true, true, false, out_shared.epoch)
+            .unwrap()
+            .resolve();
+        assert_eq!(shared_report.code, "QL001");
+        assert_eq!(shared_report.line, Some(0));
     }
 }

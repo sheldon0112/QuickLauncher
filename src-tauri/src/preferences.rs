@@ -76,6 +76,16 @@ fn normalize_jdk_path(path: PathBuf) -> PathBuf {
     path
 }
 
+fn trim_optional_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    let p = path?;
+    if let Some(s) = p.to_str() {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    } else {
+        (!p.as_os_str().is_empty()).then_some(p)
+    }
+}
+
 impl Preferences {
     pub fn default_tools(&self) -> Toolchain {
         Toolchain {
@@ -86,14 +96,8 @@ impl Preferences {
     }
 
     fn normalize(&mut self) {
-        self.default_jdk = match self.default_jdk.take() {
-            Some(p) if !p.as_os_str().is_empty() => Some(normalize_jdk_path(p)),
-            _ => None,
-        };
-        self.default_maven = match self.default_maven.take() {
-            Some(p) if !p.as_os_str().is_empty() => Some(p),
-            _ => None,
-        };
+        self.default_jdk = trim_optional_path(self.default_jdk.take()).map(normalize_jdk_path);
+        self.default_maven = trim_optional_path(self.default_maven.take());
     }
 
     fn validate_tools(&self) -> Result<()> {
@@ -171,7 +175,8 @@ pub fn load(path: &Path) -> Result<Preferences> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
         Err(e) => return Err(error(e)),
     };
-    let mut value: Preferences = serde_json::from_slice(&bytes).map_err(error)?;
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let mut value: Preferences = serde_json::from_slice(clean).map_err(error)?;
     value.normalize();
     value.validate()?;
     Ok(value)
@@ -198,13 +203,15 @@ pub fn preferences(
     if defaults {
         return Ok((Preferences::default(), false, true));
     }
-    let value = current(&app);
-    let enabled = if window.label() == "settings" {
+    let (value, enabled) = if window.label() == "settings" {
         let file = projects::file(&app)?.with_file_name("settings.json");
-        load(&file).map_err(|e| format!("无法读取 {}，原文件已保留：{e}", file.display()))?;
-        app.autolaunch().is_enabled().map_err(error)?
+        // 设置窗口直接返回磁盘上的最新配置，避免修复损坏文件后点击重试仍沿用内存默认值并在保存时覆写。
+        let disk =
+            load(&file).map_err(|e| format!("无法读取 {}，原文件已保留：{e}", file.display()))?;
+        let enabled = app.autolaunch().is_enabled().map_err(error)?;
+        (disk, enabled)
     } else {
-        false
+        (current(&app), false)
     };
     let registered = app.global_shortcut().is_registered(value.shortcut.as_str());
     Ok((value, enabled, registered))
@@ -242,7 +249,8 @@ pub fn save_preferences(
     let prev = app.autolaunch().is_enabled().map_err(error)?;
     let changed = old.shortcut != value.shortcut;
     let registered = app.global_shortcut().is_registered(old.shortcut.as_str());
-    if changed {
+    let need_register = changed || !registered;
+    if need_register {
         desktop::register(&app, &value.shortcut)
             .map_err(|e| format!("快捷键不可用，请更换组合：{e}"))?;
     }
@@ -263,11 +271,14 @@ pub fn save_preferences(
     })();
     if let Err(e) = result {
         let mut rollback_errors = Vec::new();
-        if changed && let Err(err) = app.global_shortcut().unregister(value.shortcut.as_str()) {
+        if need_register && let Err(err) = app.global_shortcut().unregister(value.shortcut.as_str())
+        {
             rollback_errors.push(format!("注销新快捷键失败：{err}"));
         }
         if switched && let Err(err) = desktop::register(&app, &old.shortcut) {
             rollback_errors.push(format!("恢复原快捷键失败：{err}"));
+        }
+        if !rollback_errors.is_empty() {
             desktop::sync_tray(&app);
         }
         if autostart_changed && let Err(err) = autostart(&app, prev) {
@@ -356,8 +367,16 @@ pub fn monitor(app: AppHandle) {
 impl crate::Output {
     pub fn notice(&mut self) -> Option<Notice> {
         let crashed = self.exited || self.process_issue == Some(crate::process::RESIDUAL_ISSUE);
+        // 首次就绪前已触发失败（如 Context startup failed 早于 Starting ProtocolHandler）优先报启动失败；
+        // 已发出就绪通知后运行中再命中失败关键词不误报启动失败，也不吞掉后续异常退出通知。
         let next = if self.ready {
-            if crashed { Notice::Exit } else { Notice::Ready }
+            if crashed {
+                Notice::Exit
+            } else if self.failed && self.notified.is_none() {
+                Notice::Failure
+            } else {
+                Notice::Ready
+            }
         } else if crashed || self.failed {
             Notice::Failure
         } else {
@@ -524,5 +543,35 @@ mod tests {
         };
         set(managed.handle(), custom.clone());
         assert_eq!(current(managed.handle()), custom);
+    }
+
+    #[test]
+    fn output_notice_prefers_failure_over_ready_and_load_strips_utf8_bom() {
+        let mut out = crate::Output::default();
+        out.failed = true;
+        out.ready = true;
+        assert_eq!(out.notice(), Some(Notice::Failure));
+        assert_eq!(out.notice(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"fontSize":18,"silent":true}"#);
+        fs::write(&path, raw).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.font_size, 18);
+        assert!(loaded.silent);
+
+        let mut spaced = Preferences {
+            default_jdk: Some(PathBuf::from("   ")),
+            default_maven: Some(PathBuf::from("  C:\\Program Files\\Maven  ")),
+            ..Default::default()
+        };
+        spaced.normalize();
+        assert_eq!(spaced.default_jdk, None);
+        assert_eq!(
+            spaced.default_maven,
+            Some(PathBuf::from("C:\\Program Files\\Maven"))
+        );
     }
 }

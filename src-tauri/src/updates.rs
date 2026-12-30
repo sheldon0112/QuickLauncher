@@ -18,16 +18,26 @@ pub fn installing() -> bool {
 
 #[cfg(any(windows, test))]
 fn is_dev_build_path(exe: &std::path::Path) -> bool {
-    let text = exe.to_string_lossy().to_ascii_lowercase();
-    text.contains(r"\target\debug\") || text.contains(r"\target\release\")
+    let text = exe.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    text.contains(r"\target\") && (text.contains(r"\debug\") || text.contains(r"\release\"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_macos_install_path(exe: &std::path::Path) -> bool {
+    let text = exe.to_string_lossy().replace('\\', "/");
+    text.ends_with("QuickLauncher.app/Contents/MacOS/quicklauncher-desktop")
+        && !text.starts_with("/Volumes/")
+        && !text.contains("/AppTranslocation/")
+        && !(text.contains("/target/")
+            && (text.contains("/release/bundle/") || text.contains("/debug/")))
 }
 
 fn ensure_installed_binary() -> Result<()> {
     let exe = std::env::current_exe().map_err(error)?;
     #[cfg(target_os = "macos")]
     {
-        if !exe.ends_with("QuickLauncher.app/Contents/MacOS/quicklauncher-desktop") {
-            return Err("请从已安装的 QuickLauncher.app 更新".into());
+        if !is_valid_macos_install_path(&exe) {
+            return Err("请从已安装的 QuickLauncher.app 更新（勿直接在 DMG、临时目录或构建产物中运行）".into());
         }
     }
     #[cfg(windows)]
@@ -173,8 +183,26 @@ mod tests {
         assert!(is_dev_build_path(std::path::Path::new(
             r"C:\repo\src-tauri\target\debug\quicklauncher-desktop.exe"
         )));
+        assert!(is_dev_build_path(std::path::Path::new(
+            r"C:\repo\src-tauri\target\x86_64-pc-windows-msvc\release\quicklauncher-desktop.exe"
+        )));
         assert!(!is_dev_build_path(std::path::Path::new(
             r"C:\Users\alice\AppData\Local\QuickLauncher\QuickLauncher.exe"
+        )));
+        assert!(is_valid_macos_install_path(std::path::Path::new(
+            "/Applications/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop"
+        )));
+        assert!(!is_valid_macos_install_path(std::path::Path::new(
+            "/Volumes/QuickLauncher/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop"
+        )));
+        assert!(!is_valid_macos_install_path(std::path::Path::new(
+            "/private/var/folders/xx/AppTranslocation/abc/d/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop"
+        )));
+        assert!(!is_valid_macos_install_path(std::path::Path::new(
+            "/work/src-tauri/target/release/bundle/macos/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop"
+        )));
+        assert!(!is_valid_macos_install_path(std::path::Path::new(
+            "/work/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/QuickLauncher.app/Contents/MacOS/quicklauncher-desktop"
         )));
     }
     #[test]

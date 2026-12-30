@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, watch } from "vue";
+import { computed, ref, onMounted, onUnmounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { baseName } from "./platform";
+import { baseName, createFocusRestorer, samePath } from "./platform";
 import { type Options, type Tools, type Kind } from "./tools";
 const props = defineProps<{
   options?: Options;
@@ -10,6 +10,7 @@ const props = defineProps<{
   title: string;
   moduleIds: string[];
   editable: boolean;
+  returnFocus?: HTMLElement | null;
 }>();
 const external = props.editable;
 const emit = defineEmits<{ done: [id: string, name: string]; cancel: [] }>();
@@ -17,8 +18,14 @@ const dialog = ref<HTMLDialogElement>(),
   path = ref(external ? props.project : ""),
   name = ref(props.title),
   error = ref(""),
-  saving = ref(false);
-onMounted(() => dialog.value?.showModal());
+  saving = ref(false),
+  picking = ref(false);
+const focus = createFocusRestorer();
+onMounted(() => {
+  focus.capture(props.returnFocus);
+  dialog.value?.showModal();
+});
+onUnmounted(() => focus.restore());
 const kinds: Kind[] = ["jdk", "maven"];
 const tools = ref<Tools>({ jdk: null, maven: null, maven_settings: null });
 const rememberedSettings = ref<string | null>(null);
@@ -34,12 +41,21 @@ const automatic = computed(() => {
     ? { label: `自动（IDEA） — ${baseName(path)}`, detail: `IDEA 自动识别：${path}` }
     : { label: "默认（Maven 用户/全局配置）", detail: "自动读取 ~/.m2/settings.xml 或 Maven conf/settings.xml" };
 });
+function normalizeToolChoice(options: Options | undefined, kind: Kind, value: string | null | undefined): string | null {
+  if (!value) return null;
+  // 与下拉非默认项路径等价时对齐到选项精确值，避免 Windows 大小写/斜杠差异令 <select> 显示空白。
+  return options?.[kind].slice(1).find((item) => samePath(item.path, value))?.path ?? value;
+}
 watch(
   () => props.options,
   (options) => {
     const saved = options?.configured[props.project];
     for (const kind of kinds) {
-      if (!changed.has(kind)) tools.value[kind] = saved?.[kind] ?? null;
+      if (!changed.has(kind)) {
+        tools.value[kind] = normalizeToolChoice(options, kind, saved?.[kind]);
+      } else {
+        tools.value[kind] = normalizeToolChoice(options, kind, tools.value[kind]);
+      }
     }
     if (!changed.has("maven_settings")) {
       tools.value.maven_settings = saved?.maven_settings ?? null;
@@ -49,21 +65,27 @@ watch(
   { immediate: true },
 );
 async function browse(kind?: Kind) {
+  if (picking.value || saving.value) return;
+  picking.value = true;
   try {
     const dir = await invoke<string | null>("pick_folder", {
       kind: kind ?? null,
     });
     if (dir) {
       if (kind) {
-        tools.value[kind] = dir;
+        tools.value[kind] = normalizeToolChoice(props.options, kind, dir);
         changed.add(kind);
       } else path.value = dir;
     }
   } catch (e) {
     error.value = String(e);
+  } finally {
+    picking.value = false;
   }
 }
 async function browseSettings() {
+  if (picking.value || saving.value) return;
+  picking.value = true;
   try {
     const file = await invoke<string | null>("pick_maven_settings");
     if (file) {
@@ -73,10 +95,12 @@ async function browseSettings() {
     }
   } catch (e) {
     error.value = String(e);
+  } finally {
+    picking.value = false;
   }
 }
 async function save() {
-  if (saving.value) return;
+  if (saving.value || picking.value) return;
   saving.value = true;
   try {
     if (props.mode === "remove") {
@@ -88,16 +112,17 @@ async function save() {
       error.value = "启动环境信息不可用，请刷新后重新编辑";
       return;
     }
-    const id =
+    const skipAdd =
       props.mode === "edit" &&
-      (!external || path.value.trim() === props.project)
-        ? props.project
-        : await invoke<string>("add_project", {
-            path: path.value.trim(),
-            previous: external ? props.project : null,
-            tools: changed.size ? tools.value : null,
-          });
-    if (props.mode === "edit" && id === props.project && changed.size) {
+      (!external || path.value.trim() === props.project);
+    const id = skipAdd
+      ? props.project
+      : await invoke<string>("add_project", {
+          path: path.value.trim(),
+          previous: external ? props.project : null,
+          tools: changed.size ? tools.value : null,
+        });
+    if (skipAdd && changed.size) {
       await invoke("set_tools", { key: id, tools: tools.value });
     }
     emit("done", id, name.value.trim());
@@ -109,7 +134,7 @@ async function save() {
 }
 </script>
 <template>
-  <dialog ref="dialog" @cancel.prevent="!saving && emit('cancel')">
+  <dialog ref="dialog" @keydown.stop @cancel.prevent="!(saving || picking) && emit('cancel')">
     <form @submit.prevent="save">
       <h2>
         {{
@@ -137,12 +162,17 @@ async function save() {
               v-model="path"
               placeholder="包含 pom.xml 的绝对路径"
               required
-            /><button type="button" @click="browse()">选择目录…</button>
+              @keydown.enter="$event.isComposing && $event.preventDefault()"
+            /><button type="button" :disabled="saving || picking" @click="browse()">选择目录…</button>
           </div>
         </template>
         <small v-else>项目目录　{{ project }}</small>
         <label>项目显示名称（选填）</label>
-        <input v-model="name" placeholder="默认使用项目目录名" />
+        <input
+          v-model="name"
+          placeholder="默认使用项目目录名"
+          @keydown.enter="$event.isComposing && $event.preventDefault()"
+        />
         <template v-if="mode === 'edit' && options">
           <template v-for="kind in kinds" :key="kind">
             <label :for="kind">{{ kind === "jdk" ? "JDK" : "Maven" }}</label>
@@ -161,18 +191,18 @@ async function save() {
                     tools[kind] &&
                     !options[kind]
                       .slice(1)
-                      .some((item) => item.path === tools[kind])
+                      .some((item) => samePath(item.path, tools[kind]!))
                   "
                   :value="tools[kind]"
                 >
                   {{
-                    options[kind][0]?.path === tools[kind]
+                    options[kind][0]?.path && samePath(options[kind][0].path, tools[kind]!)
                       ? "与全局默认一致 — "
                       : "自定义 — "
                   }}{{ tools[kind] }}
                 </option>
               </select>
-              <button type="button" @click="browse(kind)">选择目录…</button>
+              <button type="button" :disabled="saving || picking" @click="browse(kind)">选择目录…</button>
             </div>
             <small class="location">{{
               tools[kind] || options[kind][0]?.path
@@ -193,7 +223,7 @@ async function save() {
                 自定义 — {{ baseName(rememberedSettings) }}
               </option>
             </select>
-            <button type="button" @click="browseSettings">选择文件…</button>
+            <button type="button" :disabled="saving || picking" @click="browseSettings">选择文件…</button>
           </div>
           <small class="location">{{
             tools.maven_settings || automatic.detail
@@ -211,7 +241,7 @@ async function save() {
       </template>
       <span v-if="error" class="red">{{ error }}</span>
       <div class="actions">
-        <button type="button" :disabled="saving" @click="emit('cancel')">
+        <button type="button" :disabled="saving || picking" @click="emit('cancel')">
           取消
         </button>
         <button
@@ -219,6 +249,7 @@ async function save() {
           :class="{ danger: mode === 'remove' }"
           :disabled="
             saving ||
+            picking ||
             ((mode === 'add' || (external && mode === 'edit')) && !path.trim())
           "
         >

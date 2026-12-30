@@ -86,6 +86,17 @@ pub fn resolve_idea_path(input: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn windows_explorer_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("explorer.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("explorer.exe")
+}
+
 pub fn open_folder(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -102,7 +113,7 @@ pub fn open_folder(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
+        std::process::Command::new(windows_explorer_exe())
             .arg(path)
             .spawn()
             .map_err(error)?;
@@ -146,11 +157,16 @@ pub fn reveal_path(target: &Path) -> Result<()> {
         if canonical.parent().is_none() {
             return open_folder(&canonical);
         }
-        let text = canonical.to_string_lossy().replace('/', "\\");
+        let raw_text = canonical.to_string_lossy().replace('/', "\\");
+        let text = if raw_text.len() > 3 {
+            raw_text.trim_end_matches('\\')
+        } else {
+            raw_text.as_str()
+        };
         if text.contains('"') {
             return Err("路径包含非法字符，无法定位".into());
         }
-        std::process::Command::new("explorer.exe")
+        std::process::Command::new(windows_explorer_exe())
             .raw_arg(format!("/select,\"{text}\""))
             .spawn()
             .map_err(error)?;
@@ -167,10 +183,51 @@ pub fn reveal_path(target: &Path) -> Result<()> {
     }
 }
 
-pub fn open_url(url: &str) -> Result<()> {
-    if !url.starts_with("http://localhost:") {
-        return Err("仅支持打开本机 Tomcat 地址".into());
+/// 严格校验并归一化本机 Tomcat HTTP 地址，拦截 `@` userinfo 混淆、非数字端口与控制字符。
+pub(crate) fn normalize_localhost_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://localhost:")?;
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
     }
+    let port: u16 = rest[..digits].parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let tail = &rest[digits..];
+    if tail.is_empty() {
+        return Some(format!("http://localhost:{port}/"));
+    }
+    if !tail.starts_with('/') || tail.starts_with("//") {
+        return None;
+    }
+    if tail.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '@' | '\\' | '"' | '<' | '>' | '`' | '|' | '^' | '{' | '}')
+    }) {
+        return None;
+    }
+    let clean = tail.trim_end_matches('/');
+    if clean.is_empty() {
+        Some(format!("http://localhost:{port}/"))
+    } else {
+        Some(format!("http://localhost:{port}{clean}/"))
+    }
+}
+
+/// 从不可信日志行 `Running war on http://localhost:` 之后的片段安全提取本机 URL。
+pub(crate) fn extract_localhost_url(after_prefix: &str) -> Option<String> {
+    let token: String = after_prefix
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    normalize_localhost_url(&format!("http://localhost:{token}"))
+}
+
+pub fn open_url(url: &str) -> Result<()> {
+    let valid = normalize_localhost_url(url).ok_or("仅支持打开本机 Tomcat 地址")?;
+    let url = valid.as_str();
     #[cfg(target_os = "macos")]
     {
         let ok = std::process::Command::new("/usr/bin/open")
@@ -226,24 +283,36 @@ pub fn open_url(url: &str) -> Result<()> {
 pub fn open_idea(project_dir: &Path, configured: Option<&Path>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = if let Some(custom) = configured {
+        if let Some(custom) = configured {
             let resolved = resolve_idea_path(custom)?;
             if resolved.is_dir() {
-                let mut c = std::process::Command::new("/usr/bin/open");
-                c.arg("-a").arg(resolved).arg(project_dir);
-                c
+                let ok = std::process::Command::new("/usr/bin/open")
+                    .arg("-a")
+                    .arg(resolved)
+                    .arg(project_dir)
+                    .status()
+                    .map_err(error)?
+                    .success();
+                if !ok {
+                    return Err("打开 IntelliJ IDEA 失败".into());
+                }
             } else {
-                let mut c = std::process::Command::new(resolved);
-                c.arg(project_dir);
-                c
+                // 直接配置可执行文件时异步拉起，避免阻塞 IPC 线程直至 IDE 关闭。
+                std::process::Command::new(resolved)
+                    .arg(project_dir)
+                    .spawn()
+                    .map_err(error)?;
             }
         } else {
-            let mut c = std::process::Command::new("/usr/bin/open");
-            c.args(["-a", "IntelliJ IDEA"]).arg(project_dir);
-            c
-        };
-        if !cmd.status().map_err(error)?.success() {
-            return Err("打开 IntelliJ IDEA 失败".into());
+            let ok = std::process::Command::new("/usr/bin/open")
+                .args(["-a", "IntelliJ IDEA"])
+                .arg(project_dir)
+                .status()
+                .map_err(error)?
+                .success();
+            if !ok {
+                return Err("打开 IntelliJ IDEA 失败".into());
+            }
         }
         Ok(())
     }
@@ -350,7 +419,17 @@ fn copy_wide_to_clipboard(wide: &[u16]) -> Result<()> {
     const CF_UNICODETEXT: u32 = 13;
     let bytes = std::mem::size_of_val(wide);
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for attempt in 0..5u8 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        if !opened {
             return Err("无法打开剪贴板".into());
         }
         let result = (|| -> Result<()> {
@@ -441,6 +520,20 @@ mod tests {
         assert!(open_url("https://example.com").is_err());
         assert!(open_url("http://127.0.0.1:8080").is_err());
         assert!(open_url("file:///etc/passwd").is_err());
+        assert!(open_url("http://localhost:8080@evil.example/login").is_err());
+        assert!(open_url("http://localhost:8080.evil.example/").is_err());
+        assert!(open_url("http://localhost:0/").is_err());
+        assert!(open_url("http://localhost:99999/").is_err());
+        assert!(open_url("http://localhost:8080//evil.example/").is_err());
+        assert_eq!(
+            normalize_localhost_url("http://localhost:8080/demo").as_deref(),
+            Some("http://localhost:8080/demo/")
+        );
+        assert_eq!(
+            extract_localhost_url("8080/epoint-web\x1b[0m").as_deref(),
+            Some("http://localhost:8080/epoint-web/")
+        );
+        assert_eq!(extract_localhost_url("8080@evil.example/login"), None);
     }
 
     #[test]

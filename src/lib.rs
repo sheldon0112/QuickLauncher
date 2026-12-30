@@ -310,6 +310,8 @@ pub fn discover_visible_with_cancel(
     if is_cancelled() {
         return (paths, warnings);
     }
+    let canonical = canonicalize_clean(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = canonical.as_path();
     inspect_project_dir(
         root,
         root,
@@ -1445,6 +1447,11 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
             .get_envs()
             .any(|(k, v)| k == "JAVA_HOME" && v == Some(tools_dir.as_os_str()))
     );
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "JAVACMD" && v.is_none())
+    );
     let retained_args: Vec<_> = command
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
@@ -1473,5 +1480,30 @@ fn module_plan_uses_idea_user_settings_and_explicit_override() -> Result<()> {
     assert!(args.windows(2).any(|w| w == ["-pl", "g:lib-b,g:lib-c"]));
     assert_eq!(&args[args.len() - 2..], ["-T", "2"]);
     assert!(state.next_install(&mut steps).is_none());
+    Ok(())
+}
+
+#[test]
+fn discover_canonicalizes_non_canonical_root() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = canonicalize_clean(tmp.path())?;
+    let project = root.join("demo");
+    let web = project.join("web");
+    fs::create_dir_all(project.join(".idea"))?;
+    fs::create_dir_all(&web)?;
+    fs::write(web.join("pom.xml"), "<project><artifactId>web</artifactId></project>")?;
+    fs::write(
+        project.join(".idea/workspace.xml"),
+        r#"<project><component name="RunManager"><configuration type="MavenRunConfiguration">
+            <MavenSettings><option name="myRunnerParameters"><MavenRunnerParameters>
+                <option name="workingDirPath" value="$PROJECT_DIR$/web"/>
+                <option name="goals"><list><option value="tomcat7:run"/></list></option>
+            </MavenRunnerParameters></option></MavenSettings>
+        </configuration></component></project>"#,
+    )?;
+    let non_canonical = root.join("demo").join("..");
+    let (paths, warnings) = discover(&non_canonical);
+    assert!(warnings.is_empty(), "{:?}", warnings.iter().map(|w| (&w.kind, &w.detail)).collect::<Vec<_>>());
+    assert_eq!(paths, BTreeSet::from([web]));
     Ok(())
 }

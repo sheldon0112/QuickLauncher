@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from "vue";
+import { computed, ref, onMounted, onUnmounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Globe, RotateCw, Square, Terminal, X } from "lucide-vue-next";
 import { canOpenBrowser, formatModuleTiming, formatPort, type Module, type Timing } from "./modules";
-import { baseName } from "./platform";
+import { baseName, createFocusRestorer } from "./platform";
 
 const props = defineProps<{
   items: Module[];
@@ -26,9 +26,13 @@ const dialog = ref<HTMLDialogElement>();
 const stoppingAll = ref(false);
 const confirmStopAll = ref(false);
 const acting = ref(new Set<string>());
+const browserActing = ref(new Set<string>());
+const hasPending = computed(() => stoppingAll.value || acting.value.size > 0);
 const error = ref("");
 const feedback = ref("");
 let confirmTimer: number | undefined;
+let inspecting = false;
+const focus = createFocusRestorer();
 
 function resetStopAllConfirm() {
   confirmStopAll.value = false;
@@ -43,8 +47,20 @@ watch(
   () => resetStopAllConfirm(),
 );
 
-onMounted(() => dialog.value?.showModal());
-onUnmounted(() => resetStopAllConfirm());
+onMounted(() => {
+  focus.capture();
+  dialog.value?.showModal();
+});
+onUnmounted(() => {
+  resetStopAllConfirm();
+  if (!inspecting) focus.restore();
+});
+
+function inspectItem(m: Module) {
+  if (hasPending.value) return;
+  inspecting = true;
+  emit("inspect", m);
+}
 
 function isItemBusy(id: string): boolean {
   return (
@@ -56,8 +72,14 @@ function isItemBusy(id: string): boolean {
 }
 
 async function runItem(op: "browser" | "restart" | "stop", id: string) {
-  if (isItemBusy(id)) return;
-  acting.value.add(id);
+  if (op === "browser") {
+    if (browserActing.value.has(id) || isItemBusy(id)) return;
+    browserActing.value.add(id);
+  } else {
+    if (isItemBusy(id)) return;
+    resetStopAllConfirm();
+    acting.value.add(id);
+  }
   error.value = "";
   feedback.value = "";
   try {
@@ -67,12 +89,13 @@ async function runItem(op: "browser" | "restart" | "stop", id: string) {
     error.value = `${baseName(id)}：${String(e)}`;
     emit("refresh");
   } finally {
-    acting.value.delete(id);
+    if (op === "browser") browserActing.value.delete(id);
+    else acting.value.delete(id);
   }
 }
 
 function requestStopAll() {
-  if (stoppingAll.value || !props.items.length) return;
+  if (hasPending.value || !props.items.length) return;
   if (props.items.length > 1 && !confirmStopAll.value) {
     confirmStopAll.value = true;
     error.value = "";
@@ -85,7 +108,7 @@ function requestStopAll() {
 }
 
 async function stopAll() {
-  if (stoppingAll.value || !props.items.length) return;
+  if (hasPending.value || !props.items.length) return;
   stoppingAll.value = true;
   error.value = "";
   feedback.value = "";
@@ -107,12 +130,12 @@ async function stopAll() {
     ref="dialog"
     aria-label="运行中服务总览"
     @keydown.stop
-    @cancel.prevent="!stoppingAll && emit('close')"
+    @cancel.prevent="!hasPending && emit('close')"
   >
     <div class="row">
       <h2>运行中服务（{{ items.length }}）</h2>
       <div class="actions">
-        <button title="关闭" :disabled="stoppingAll" @click="emit('close')">
+        <button title="关闭" :disabled="hasPending" @click="emit('close')">
           <X />
         </button>
       </div>
@@ -145,14 +168,14 @@ async function stopAll() {
         <div class="actions">
           <button
             title="定位并查看日志"
-            :disabled="stoppingAll"
-            @click="emit('inspect', m)"
+            :disabled="hasPending"
+            @click="inspectItem(m)"
           >
             <Terminal />日志
           </button>
           <button
             title="打开浏览器"
-            :disabled="!canOpenBrowser(states[m.id], urls[m.id], isItemBusy(m.id))"
+            :disabled="!canOpenBrowser(states[m.id], urls[m.id], isItemBusy(m.id) || browserActing.has(m.id))"
             @click="runItem('browser', m.id)"
           >
             <Globe />
@@ -179,7 +202,7 @@ async function stopAll() {
       <div class="actions">
         <button
           class="danger"
-          :disabled="stoppingAll"
+          :disabled="hasPending"
           @click="requestStopAll"
         >
           <Square fill="currentColor" />{{
