@@ -60,7 +60,7 @@ fn nt_resume_process_fn() -> Option<NtResumeProcessFn> {
         if module.is_null() {
             return None;
         }
-        let proc = GetProcAddress(module, b"NtResumeProcess\0".as_ptr());
+        let proc = GetProcAddress(module, c"NtResumeProcess".as_ptr().cast());
         if proc.is_null() {
             None
         } else {
