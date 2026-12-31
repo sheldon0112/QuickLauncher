@@ -16,6 +16,22 @@ pub fn decode_output_line(bytes: &[u8]) -> String {
             }
         }
     };
+    // 在诊断和归档前统一去掉 SGR 样式，保留普通文本及其他转义序列。
+    if text.contains("\x1b[") {
+        let mut parts = text.split("\x1b[");
+        let mut plain = String::with_capacity(text.len());
+        plain.push_str(parts.next().unwrap());
+        for part in parts {
+            let suffix = part.trim_start_matches(|c| matches!(c, '0'..='9' | ';' | ':'));
+            if let Some(rest) = suffix.strip_prefix('m') {
+                plain.push_str(rest);
+            } else {
+                plain.push_str("\x1b[");
+                plain.push_str(part);
+            }
+        }
+        text = plain;
+    }
     text.truncate(text.trim_end_matches('\r').len());
     text
 }
@@ -507,6 +523,25 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_output_line_strips_ansi_styles_only() {
+        assert_eq!(
+            decode_output_line(b"[\x1b[1;31mERROR\x1b[m] \x1b[0mBUILD FAILURE\r"),
+            "[ERROR] BUILD FAILURE"
+        );
+        assert_eq!(
+            decode_output_line(
+                "\x1b[38;5;196m中文\x1b[0m [31m \x1b[38:2::1:2:3m日志\x1b[m".as_bytes()
+            ),
+            "中文 [31m 日志"
+        );
+        assert_eq!(decode_output_line(b"\x1b[0m"), "");
+        assert_eq!(
+            decode_output_line(b"\x1b[broken message"),
+            "\x1b[broken message"
+        );
+    }
 
     #[test]
     fn decode_output_line_handles_utf8_and_crlf() {
