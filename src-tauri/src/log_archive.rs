@@ -410,7 +410,10 @@ mod tests {
         let snap = read_snapshot(&jobs, "web");
         assert!(snap.log_error.is_none());
         assert_eq!(snap.log_start, Some(floor as u64));
-        assert_eq!(snap.lines.first().map(String::as_str), Some(format!("line-{floor}").as_str()));
+        assert_eq!(
+            snap.lines.first().map(String::as_str),
+            Some(format!("line-{floor}").as_str())
+        );
         assert_eq!(snap.lines.last().map(String::as_str), Some("line-199"));
         assert_eq!(snap.log_end, Some(200));
         // 已被淘汰的诊断行号必须置空，避免前端按绝对行号越界或错位定位

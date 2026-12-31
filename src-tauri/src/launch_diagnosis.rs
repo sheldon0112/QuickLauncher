@@ -839,10 +839,7 @@ mod tests {
         assert_eq!(jdk8.code, "ENV005");
         assert!(jdk8.summary.contains("Java 11"));
 
-        assert_eq!(
-            analyze(&["javac: invalid flag: --release"]).code,
-            "ENV006"
-        );
+        assert_eq!(analyze(&["javac: invalid flag: --release"]).code, "ENV006");
         assert_eq!(
             analyze(&["Fatal error compiling: invalid source release: 17"]).code,
             "ENV006"
@@ -861,7 +858,10 @@ mod tests {
         // 跨 >100 行栈帧的 Caused by 仍保留数据库异常上下文
         let mut deep = Evidence::default();
         deep.record(10, "BeanCreationException: DataSource jdbc:mysql://db");
-        deep.record(160, "Caused by: java.net.ConnectException: Connection refused");
+        deep.record(
+            160,
+            "Caused by: java.net.ConnectException: Connection refused",
+        );
         let deep_report = deep.snapshot(true, true, false, 4).unwrap().resolve();
         assert_eq!(deep_report.code, "NET002");
         assert_eq!(deep_report.title, "数据库连接被拒绝");
@@ -873,7 +873,9 @@ mod tests {
         assert_eq!(location("at pkg.Demo.f(Demo.java:42)"), None);
 
         // 含 .401/.403 或普通 status 的 INFO 日志不得进入预过滤，也不得在 >100 行后抹除真实根因
-        assert!(!relevant("2026-01-01 10:00:01.401 INFO Tomcat shutdown complete"));
+        assert!(!relevant(
+            "2026-01-01 10:00:01.401 INFO Tomcat shutdown complete"
+        ));
         assert!(!relevant("2026-01-01 10:00:01.403 INFO port 8403 closed"));
         assert!(!relevant("2026-01-01 10:00:02 INFO Health check status OK"));
         let mut oom = Evidence::default();
@@ -885,6 +887,9 @@ mod tests {
                 oom.record(i, line);
             }
         }
-        assert_eq!(oom.snapshot(true, true, false, 7).unwrap().resolve().code, "JVM001");
+        assert_eq!(
+            oom.snapshot(true, true, false, 7).unwrap().resolve().code,
+            "JVM001"
+        );
     }
 }

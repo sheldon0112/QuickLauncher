@@ -404,7 +404,10 @@ fn pom_properties_ignores_timestamp_comments_only_in_maven_descriptor() {
     let mut dup_bytes = dup_old.into_inner();
     let needle = b"Demx.class";
     let mut pos = 0;
-    while let Some(found) = dup_bytes[pos..].windows(needle.len()).position(|w| w == needle) {
+    while let Some(found) = dup_bytes[pos..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
         let idx = pos + found;
         dup_bytes[idx..idx + needle.len()].copy_from_slice(b"Demo.class");
         pos = idx + needle.len();

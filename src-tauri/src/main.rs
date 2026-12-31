@@ -223,9 +223,8 @@ fn pump(pipe: impl Read + Send + 'static, output: Arc<Mutex<Output>>, detect_ser
                         || line.contains(
                             "Failed to initialize end point associated with ProtocolHandler",
                         )
-                        || line.contains(
-                            "Failed to start end point associated with ProtocolHandler",
-                        )
+                        || line
+                            .contains("Failed to start end point associated with ProtocolHandler")
                     {
                         out.evidence.preflight = None;
                         out.failed = true;

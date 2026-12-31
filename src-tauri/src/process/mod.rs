@@ -867,7 +867,11 @@ fn advance_pipeline(jobs: Jobs, id: String, expected_instance: u64) {
                     out.failed = true;
                     out.exited = true;
                     out.evidence.begin(!is_serve);
-                    let stage = if is_serve { "Tomcat 启动" } else { "依赖构建" };
+                    let stage = if is_serve {
+                        "Tomcat 启动"
+                    } else {
+                        "依赖构建"
+                    };
                     record_stage_failure(&mut out, stage, &e);
                     out.push_line(format!("[QuickLauncher] 启动后续阶段失败：{e}"));
                 });
@@ -1175,10 +1179,17 @@ mod tests {
             .snapshot(true, true, false, out.epoch)
             .unwrap()
             .resolve();
-        assert_eq!((port_report.code, port_report.stage), ("NET001", "Tomcat 启动"));
+        assert_eq!(
+            (port_report.code, port_report.stage),
+            ("NET001", "Tomcat 启动")
+        );
 
         let mut out_cfg = Output::default();
-        record_stage_failure(&mut out_cfg, "依赖构建", "Maven 配置文件无效 /a/settings.xml：错误");
+        record_stage_failure(
+            &mut out_cfg,
+            "依赖构建",
+            "Maven 配置文件无效 /a/settings.xml：错误",
+        );
         let cfg_report = out_cfg
             .evidence
             .snapshot(true, true, false, out_cfg.epoch)

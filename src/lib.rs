@@ -1491,7 +1491,10 @@ fn discover_canonicalizes_non_canonical_root() -> Result<()> {
     let web = project.join("web");
     fs::create_dir_all(project.join(".idea"))?;
     fs::create_dir_all(&web)?;
-    fs::write(web.join("pom.xml"), "<project><artifactId>web</artifactId></project>")?;
+    fs::write(
+        web.join("pom.xml"),
+        "<project><artifactId>web</artifactId></project>",
+    )?;
     fs::write(
         project.join(".idea/workspace.xml"),
         r#"<project><component name="RunManager"><configuration type="MavenRunConfiguration">
@@ -1503,7 +1506,14 @@ fn discover_canonicalizes_non_canonical_root() -> Result<()> {
     )?;
     let non_canonical = root.join("demo").join("..");
     let (paths, warnings) = discover(&non_canonical);
-    assert!(warnings.is_empty(), "{:?}", warnings.iter().map(|w| (&w.kind, &w.detail)).collect::<Vec<_>>());
+    assert!(
+        warnings.is_empty(),
+        "{:?}",
+        warnings
+            .iter()
+            .map(|w| (&w.kind, &w.detail))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(paths, BTreeSet::from([web]));
     Ok(())
 }

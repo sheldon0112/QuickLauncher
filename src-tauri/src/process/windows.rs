@@ -355,11 +355,7 @@ fn fetch_tcp_table(family: u32) -> Option<Vec<u32>> {
 }
 
 /// 按 `offset_of!` 安全切片解析 IP Helper TCP 监听表，避免 0 监听时对小缓冲区构造越界表引用与切片溯源 UB。
-fn collect_tcp_rows<Row>(
-    family: u32,
-    header_offset: usize,
-    mut inspect: impl FnMut(&Row),
-) {
+fn collect_tcp_rows<Row>(family: u32, header_offset: usize, mut inspect: impl FnMut(&Row)) {
     let Some(buf) = fetch_tcp_table(family) else {
         return;
     };
@@ -871,10 +867,9 @@ mod tests {
             "demo/web".into(),
             test_job("demo/web", web.clone(), Some(port1)),
         );
-        jobs.lock().unwrap().insert(
-            "demo/web2".into(),
-            test_job("demo/web2", web2, Some(port2)),
-        );
+        jobs.lock()
+            .unwrap()
+            .insert("demo/web2".into(), test_job("demo/web2", web2, Some(port2)));
 
         // 1. 依赖构建失败必须中止，不得拉起服务且保留 pending 记录
         fs::write(&fail_flag, b"1").unwrap();
@@ -954,7 +949,12 @@ mod tests {
         res.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if jobs.lock().unwrap()["demo/web2"].output.lock().unwrap().ready {
+            if jobs.lock().unwrap()["demo/web2"]
+                .output
+                .lock()
+                .unwrap()
+                .ready
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "等待跳过依赖直启就绪超时");

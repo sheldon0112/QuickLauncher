@@ -18,7 +18,10 @@ pub fn installing() -> bool {
 
 #[cfg(any(windows, test))]
 fn is_dev_build_path(exe: &std::path::Path) -> bool {
-    let text = exe.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let text = exe
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
     text.contains(r"\target\") && (text.contains(r"\debug\") || text.contains(r"\release\"))
 }
 
@@ -37,7 +40,10 @@ fn ensure_installed_binary() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         if !is_valid_macos_install_path(&exe) {
-            return Err("请从已安装的 QuickLauncher.app 更新（勿直接在 DMG、临时目录或构建产物中运行）".into());
+            return Err(
+                "请从已安装的 QuickLauncher.app 更新（勿直接在 DMG、临时目录或构建产物中运行）"
+                    .into(),
+            );
         }
     }
     #[cfg(windows)]

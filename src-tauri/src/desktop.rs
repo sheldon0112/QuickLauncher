@@ -559,12 +559,7 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                         entries.get(&module_id).and_then(|j| j.instance)
                     };
                     if let Err(e) = crate::run_job_action_with_notify(
-                        &app,
-                        &module_id,
-                        &op,
-                        instance,
-                        None,
-                        false,
+                        &app, &module_id, &op, instance, None, false,
                     ) {
                         let display = tray_display_name(&jobs, &module_id);
                         let title = if op == "stop" {

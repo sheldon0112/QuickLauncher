@@ -220,7 +220,10 @@ pub(crate) fn normalize_localhost_url(url: &str) -> Option<String> {
     if tail.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
-            || matches!(c, '@' | '\\' | '"' | '<' | '>' | '`' | '|' | '^' | '{' | '}')
+            || matches!(
+                c,
+                '@' | '\\' | '"' | '<' | '>' | '`' | '|' | '^' | '{' | '}'
+            )
     }) {
         return None;
     }
