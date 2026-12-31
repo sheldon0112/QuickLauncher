@@ -547,9 +547,11 @@ mod tests {
 
     #[test]
     fn output_notice_prefers_failure_over_ready_and_load_strips_utf8_bom() {
-        let mut out = crate::Output::default();
-        out.failed = true;
-        out.ready = true;
+        let mut out = crate::Output {
+            failed: true,
+            ready: true,
+            ..Default::default()
+        };
         assert_eq!(out.notice(), Some(Notice::Failure));
         assert_eq!(out.notice(), None);
 

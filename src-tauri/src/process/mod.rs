@@ -1164,9 +1164,11 @@ mod tests {
 
     #[test]
     fn record_stage_failure_classifies_preflight_errors_and_preserves_shared_build_line() {
-        let mut out = Output::default();
-        out.failed = true;
-        out.exited = true;
+        let mut out = Output {
+            failed: true,
+            exited: true,
+            ..Default::default()
+        };
         record_stage_failure(&mut out, "Tomcat 启动", "端口 8080 已被占用：java (PID 42)");
         let port_report = out
             .evidence
