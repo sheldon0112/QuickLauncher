@@ -4661,11 +4661,11 @@ mod tests {
         fixture_module(&root, "web", &web_deps)?;
 
         let common_jar = repo.join("g/common/1/common-1.jar");
-        fs::write(&common_jar, minimal_jar(0x04))?;
         fs::create_dir_all(root.join("common/src/main/java"))?;
         fs::write(root.join("common/src/main/java/C.java"), "v1")?;
 
-        // 建立成功基线
+        // 从缺失 JAR 建立基线，避免源码与仓库时间戳相同时改写未计划安装的产物。
+        fs::remove_file(&common_jar)?;
         let mut base = plan_dependencies(&web, &repo, Some(&root))?;
         base.state.begin()?;
         fs::write(&common_jar, minimal_jar(0x04))?;
