@@ -93,6 +93,7 @@ git diff --cached --check
 - `only_used_broken_poms_block_launch` 分别损坏已引用、无关及已移除模块的 POM。核对相关错误路径及首次扫描可读取坐标时的诊断。
 - `added_old_source_detected_even_from_empty_baseline` 在已记录的空目录添加旧时间戳文件，确认产生构建计划。
 - `build_lock_protects_pending_and_rejects_stale_plans` 验证另一计划不能提交或覆盖持锁者的记录。实际用两个进程启动同一模块，检查后发请求被拒绝、原记录不变、锁释放后可重试。
+- Unix 上用 `cargo test --locked build_lock_releases_with_duplicate_descriptor` 验证共享锁与独占锁。保留文件描述符副本时，持锁期间应拒绝其他写入，持锁者退出作用域后应能立即重新加锁。只关闭原文件会让副本延长锁的寿命，导致下一次构建误报占用。
 - `builds_provided_with_own_and_inherited_revision` 覆盖编译期依赖和模块、父 POM 定义的版本占位符。
 - `deletion_rename_and_failed_rebuild_preserve_last_success` 验证删除 Java 文件、重命名 XML、跨两级传播清理和失败重试。安装前写入 Web 模块的 `target/quicklauncher-sources.pending`，全部安装成功才替换文件清单并移除待重试记录。跳过依赖时不更新记录。
 - 连续重启时让旧构建在收到停止信号后读取聚合 POM，应仍能看到旧内容。预检仅生成内存中的 XML，旧进程停止后才原子写入。

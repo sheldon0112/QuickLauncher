@@ -1744,7 +1744,7 @@ pub struct BuildState {
     artifacts: Vec<Artifact>,
     previous: String,
     previous_pending: String,
-    locks: Vec<fs::File>,
+    locks: Vec<BuildLock>,
     // 只比较首批中的直接变更，消费者必须覆盖所有变化的上游。
     reuse: BTreeMap<PathBuf, Vec<u8>>,
     consumers: Edges,
@@ -1780,8 +1780,18 @@ fn artifact_stamp(path: &Path) -> Option<String> {
     Some(format!("{}:{}", time.as_nanos(), meta.len()))
 }
 
+#[derive(Debug)]
+struct BuildLock(fs::File);
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // 并行创建子进程时可能短暂共享文件描述符，不能只依赖最后一个副本关闭。
+        let _ = self.0.unlock();
+    }
+}
+
 // 锁文件保留在原位置，删除后其他进程可能锁定不同的文件。
-fn acquire_lock(path: &Path, shared: bool, message: &str) -> Result<fs::File> {
+fn acquire_lock(path: &Path, shared: bool, message: &str) -> Result<BuildLock> {
     fs::create_dir_all(path.parent().unwrap())?;
     let file = fs::File::options()
         .create(true)
@@ -1795,7 +1805,7 @@ fn acquire_lock(path: &Path, shared: bool, message: &str) -> Result<fs::File> {
         file.try_lock()
     };
     match result {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(BuildLock(file)),
         Err(fs::TryLockError::WouldBlock) => Err(message.into()),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -3773,6 +3783,26 @@ mod tests {
             )?
             .is_empty()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_lock_releases_with_duplicate_descriptor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("build.lock");
+        for shared in [false, true] {
+            let owner = acquire_lock(&path, shared, "持锁失败")?;
+            // 模拟并行启动子进程时仍存活的描述符副本。
+            let duplicate = owner.0.try_clone()?;
+            assert_eq!(
+                acquire_lock(&path, false, "占用").unwrap_err().to_string(),
+                "占用"
+            );
+            drop(owner);
+            let _next = acquire_lock(&path, false, "锁未释放")?;
+            drop(duplicate);
+        }
         Ok(())
     }
 
