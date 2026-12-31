@@ -1381,8 +1381,8 @@ impl Hasher for StableHasher {
             total_len: self.total_len,
         };
         let mut tail = ((h.total_len as u64) & 0xff) << 56;
-        for i in 0..h.buf_len {
-            tail |= (h.buf[i] as u64) << (i * 8);
+        for (i, &byte) in h.buf[..h.buf_len].iter().enumerate() {
+            tail |= (byte as u64) << (i * 8);
         }
         h.compress(tail);
         h.v2 ^= 0xff;
